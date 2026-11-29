@@ -19,6 +19,11 @@ const ICP = (
   "https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io"
 ).replace(/\/+$/, "");
 
+const ICP_BUDGET = (
+  process.env.ICP_BUDGET_GUARD_URL ||
+  "https://7m2nf-oiaaa-aaaab-qhriq-cai.raw.icp0.io"
+).replace(/\/+$/, "");
+
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "";
 
 const PAID_ENDPOINTS = [
@@ -96,6 +101,26 @@ async function main() {
     writeProtected401: icpProbeRes.status === 401,
   };
 
+  // 4b. Gen-3 ICP Budget Guard canister health + 401 lock verification
+  const bgHealthRes = await fetch(`${ICP_BUDGET}/api/health`);
+  const bgProbeRes = await fetch(`${ICP_BUDGET}/api/spend-check`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      vaultId: "pulse",
+      agentId: "pulse",
+      nonce: "pulse",
+      action: "probe",
+      amountMicroUsd: 1,
+      budgetCapMicroUsd: 10,
+    }),
+  });
+  report.icpBudgetGuard = {
+    healthStatus: bgHealthRes.status,
+    health: await bgHealthRes.json().catch(() => null),
+    writeProtected401: bgProbeRes.status === 401,
+  };
+
   // 5. Optional natural selection metrics (when ADMIN_SECRET is supplied)
   if (ADMIN_SECRET) {
     const mRes = await fetch(`${BASE}/admin/metrics`, {
@@ -110,7 +135,7 @@ async function main() {
   const all402Ok = report.x402PaywallChecks.every((c) => c.ok);
   console.log(JSON.stringify(report, null, 2));
 
-  if (!all402Ok || !report.icpOracle.writeProtected401) {
+  if (!all402Ok || !report.icpOracle.writeProtected401 || !report.icpBudgetGuard.writeProtected401) {
     console.error("PULSE ALERT: One or more x402/ICP checks failed.");
     process.exit(1);
   }

@@ -21,6 +21,7 @@
     "PRICE_SOLVE_SCHEDULE": "$0.01",
     "PRICE_ATTEST_BUNDLE": "$0.05",
     "PRICE_BUDGET_GUARD": "$0.015",
-    "ICP_ORACLE_BASE_URL": "https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io"
+    "ICP_ORACLE_BASE_URL": "https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io",
+    "ICP_BUDGET_GUARD_BASE_URL": "https://7m2nf-oiaaa-aaaab-qhriq-cai.raw.icp0.io"
   }
 }
