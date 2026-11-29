@@ -1,10 +1,12 @@
 /**
- * Upgraded OpenAPI 3.x Breaking-Change Diff Auditor (v1.0).
+ * Hardened OpenAPI 3.x Breaking-Change Diff Auditor (v1.0.1).
  *
- * Audit fixes:
- *  - Full local JSON Pointer `$ref` resolution (`#/components/schemas/...`, `#/components/parameters/...`)
- *    with cycle protection and hard recursion depth cap (16) to defeat CPU exhaustion.
- *  - Merges `allOf` subschemas deterministically before diffing properties & required fields.
+ * Security & Performance upgrades:
+ *  - Per-document `$ref` memoization cache prevents exponential re-traversal on
+ *    large 2 MB specs with shared `#/components/schemas/*` references, staying
+ *    safely inside Cloudflare Workers' 10ms CPU budget.
+ *  - Hard node-visit budget (`MAX_VISITED_NODES = 15000`) + depth cap (`32`).
+ *  - Supports path-level shared `parameters` inheritance and `200`/`201`/`202`/`204` responses.
  */
 
 type JsonObject = Record<string, unknown>;
@@ -25,12 +27,24 @@ export interface OpenApiDiffResult {
   hasBreakingChanges: boolean;
   breakingCount: number;
   nonBreakingCount: number;
+  truncatedByBudget?: boolean;
   changes: ContractChange[];
   summary: string;
 }
 
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete", "head", "options"];
-const MAX_DIFF_DEPTH = 16;
+const SUCCESS_CODES = ["200", "201", "202", "204"];
+const MAX_DIFF_DEPTH = 32;
+const MAX_VISITED_NODES = 15000;
+
+interface TraversalContext {
+  oldRoot: JsonObject;
+  newRoot: JsonObject;
+  oldRefCache: Map<string, JsonObject | null>;
+  newRefCache: Map<string, JsonObject | null>;
+  visitedNodes: number;
+  truncated: boolean;
+}
 
 function isObj(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -53,6 +67,7 @@ function resolveJsonPointer(root: JsonObject, ref: string): unknown {
 function derefSchema(
   node: unknown,
   root: JsonObject,
+  refCache: Map<string, JsonObject | null>,
   seenRefs: Set<string>,
   depth: number,
 ): JsonObject | null {
@@ -60,25 +75,34 @@ function derefSchema(
 
   let resolved: JsonObject = node;
   if (typeof node.$ref === "string") {
-    if (seenRefs.has(node.$ref)) return null; // Cycle guard
-    const target = resolveJsonPointer(root, node.$ref);
-    if (!isObj(target)) return null;
+    const ref = node.$ref;
+    if (seenRefs.has(ref)) return null; // Cycle guard
+    if (refCache.has(ref)) {
+      return refCache.get(ref) ?? null;
+    }
+    const target = resolveJsonPointer(root, ref);
+    if (!isObj(target)) {
+      refCache.set(ref, null);
+      return null;
+    }
     const nextSeen = new Set(seenRefs);
-    nextSeen.add(node.$ref);
-    const inner = derefSchema(target, root, nextSeen, depth + 1);
+    nextSeen.add(ref);
+    const inner = derefSchema(target, root, refCache, nextSeen, depth + 1);
+    refCache.set(ref, inner);
     if (!inner) return null;
     resolved = inner;
   }
 
-  // Merge `allOf` deterministically into a single flat schema view
   if (Array.isArray(resolved.allOf)) {
     const mergedProps: JsonObject = isObj(resolved.properties) ? { ...resolved.properties } : {};
     const mergedReq = new Set<string>(
       Array.isArray(resolved.required) ? resolved.required.map(String) : [],
     );
+    let inferredType = resolved.type;
     for (const sub of resolved.allOf) {
-      const subObj = derefSchema(sub, root, seenRefs, depth + 1);
+      const subObj = derefSchema(sub, root, refCache, seenRefs, depth + 1);
       if (!subObj) continue;
+      if (!inferredType && subObj.type) inferredType = subObj.type;
       if (isObj(subObj.properties)) {
         Object.assign(mergedProps, subObj.properties);
       }
@@ -88,6 +112,7 @@ function derefSchema(
     }
     return {
       ...resolved,
+      ...(inferredType ? { type: inferredType } : {}),
       properties: mergedProps,
       required: Array.from(mergedReq),
     };
@@ -99,16 +124,21 @@ function derefSchema(
 function diffSchemaNode(
   oldRaw: unknown,
   newRaw: unknown,
-  oldRoot: JsonObject,
-  newRoot: JsonObject,
+  ctx: TraversalContext,
   location: string,
   direction: "request" | "response",
   changes: ContractChange[],
   depth = 0,
 ): void {
   if (depth > MAX_DIFF_DEPTH) return;
-  const oldNode = derefSchema(oldRaw, oldRoot, new Set(), depth);
-  const newNode = derefSchema(newRaw, newRoot, new Set(), depth);
+  ctx.visitedNodes += 1;
+  if (ctx.visitedNodes > MAX_VISITED_NODES) {
+    ctx.truncated = true;
+    return;
+  }
+
+  const oldNode = derefSchema(oldRaw, ctx.oldRoot, ctx.oldRefCache, new Set(), depth);
+  const newNode = derefSchema(newRaw, ctx.newRoot, ctx.newRefCache, new Set(), depth);
   if (!oldNode || !newNode) return;
 
   if (oldNode.type && newNode.type && oldNode.type !== newNode.type) {
@@ -165,6 +195,7 @@ function diffSchemaNode(
   const newProps = isObj(newNode.properties) ? newNode.properties : {};
 
   for (const propName of Object.keys(oldProps)) {
+    if (ctx.truncated) return;
     if (!(propName in newProps)) {
       changes.push({
         severity: "BREAKING",
@@ -177,8 +208,7 @@ function diffSchemaNode(
       diffSchemaNode(
         oldProps[propName],
         newProps[propName],
-        oldRoot,
-        newRoot,
+        ctx,
         `${location}.${propName}`,
         direction,
         changes,
@@ -198,12 +228,11 @@ function diffSchemaNode(
     }
   }
 
-  if (oldNode.items && newNode.items) {
+  if (oldNode.items && newNode.items && !ctx.truncated) {
     diffSchemaNode(
       oldNode.items,
       newNode.items,
-      oldRoot,
-      newRoot,
+      ctx,
       `${location}[]`,
       direction,
       changes,
@@ -216,10 +245,41 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
   const changes: ContractChange[] = [];
   const oldRoot = isObj(req.previous) ? req.previous : {};
   const newRoot = isObj(req.current) ? req.current : {};
+  const ctx: TraversalContext = {
+    oldRoot,
+    newRoot,
+    oldRefCache: new Map(),
+    newRefCache: new Map(),
+    visitedNodes: 0,
+    truncated: false,
+  };
+
   const oldPaths = isObj(oldRoot.paths) ? oldRoot.paths : {};
   const newPaths = isObj(newRoot.paths) ? newRoot.paths : {};
 
+  const collectParams = (
+    pathItem: JsonObject,
+    op: JsonObject,
+    root: JsonObject,
+    cache: Map<string, JsonObject | null>,
+  ): Map<string, JsonObject> => {
+    const map = new Map<string, JsonObject>();
+    const rawList = [
+      ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
+      ...(Array.isArray(op.parameters) ? op.parameters : []),
+    ];
+    for (const p of rawList) {
+      const resolved = derefSchema(p, root, cache, new Set(), 0);
+      if (isObj(resolved)) {
+        const key = `${String(resolved.in ?? "")}:${String(resolved.name ?? "")}`;
+        map.set(key, resolved); // Operation-level overrides path-level
+      }
+    }
+    return map;
+  };
+
   for (const pathKey of Object.keys(oldPaths)) {
+    if (ctx.truncated) break;
     if (!(pathKey in newPaths)) {
       changes.push({
         severity: "BREAKING",
@@ -234,6 +294,7 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
     const newPathItem = isObj(newPaths[pathKey]) ? newPaths[pathKey] : {};
 
     for (const method of HTTP_METHODS) {
+      if (ctx.truncated) break;
       const oldOp = oldPathItem[method];
       const newOp = newPathItem[method];
       const opLoc = `${method.toUpperCase()} ${pathKey}`;
@@ -260,18 +321,8 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
 
       if (!isObj(oldOp) || !isObj(newOp)) continue;
 
-      const resolveParam = (p: unknown, root: JsonObject) =>
-        derefSchema(p, root, new Set(), 0);
-
-      const oldParams = Array.isArray(oldOp.parameters)
-        ? oldOp.parameters.map((p) => resolveParam(p, oldRoot)).filter(isObj)
-        : [];
-      const newParams = Array.isArray(newOp.parameters)
-        ? newOp.parameters.map((p) => resolveParam(p, newRoot)).filter(isObj)
-        : [];
-      const paramKey = (p: JsonObject) => `${String(p.in ?? "")}:${String(p.name ?? "")}`;
-      const oldParamMap = new Map(oldParams.map((p) => [paramKey(p), p]));
-      const newParamMap = new Map(newParams.map((p) => [paramKey(p), p]));
+      const oldParamMap = collectParams(oldPathItem, oldOp, oldRoot, ctx.oldRefCache);
+      const newParamMap = collectParams(newPathItem, newOp, newRoot, ctx.newRefCache);
 
       for (const [k, oldP] of oldParamMap.entries()) {
         const newP = newParamMap.get(k);
@@ -294,8 +345,7 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
           diffSchemaNode(
             oldP.schema,
             newP.schema,
-            oldRoot,
-            newRoot,
+            ctx,
             `${opLoc} param(${k})`,
             "request",
             changes,
@@ -314,25 +364,26 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
         }
       }
 
+      const oldReqBody = derefSchema(oldOp.requestBody, oldRoot, ctx.oldRefCache, new Set(), 0);
+      const newReqBody = derefSchema(newOp.requestBody, newRoot, ctx.newRefCache, new Set(), 0);
       const oldReqSchema =
-        isObj(oldOp.requestBody) &&
-        isObj(oldOp.requestBody.content) &&
-        isObj(oldOp.requestBody.content["application/json"])
-          ? (oldOp.requestBody.content["application/json"] as JsonObject).schema
+        oldReqBody &&
+        isObj(oldReqBody.content) &&
+        isObj(oldReqBody.content["application/json"])
+          ? (oldReqBody.content["application/json"] as JsonObject).schema
           : undefined;
       const newReqSchema =
-        isObj(newOp.requestBody) &&
-        isObj(newOp.requestBody.content) &&
-        isObj(newOp.requestBody.content["application/json"])
-          ? (newOp.requestBody.content["application/json"] as JsonObject).schema
+        newReqBody &&
+        isObj(newReqBody.content) &&
+        isObj(newReqBody.content["application/json"])
+          ? (newReqBody.content["application/json"] as JsonObject).schema
           : undefined;
 
       if (oldReqSchema && newReqSchema) {
         diffSchemaNode(
           oldReqSchema,
           newReqSchema,
-          oldRoot,
-          newRoot,
+          ctx,
           `${opLoc} requestBody`,
           "request",
           changes,
@@ -341,9 +392,9 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
 
       const oldResponses = isObj(oldOp.responses) ? oldOp.responses : {};
       const newResponses = isObj(newOp.responses) ? newOp.responses : {};
-      for (const statusCode of ["200", "201"]) {
-        const oldResp = oldResponses[statusCode];
-        const newResp = newResponses[statusCode];
+      for (const statusCode of SUCCESS_CODES) {
+        const oldResp = derefSchema(oldResponses[statusCode], oldRoot, ctx.oldRefCache, new Set(), 0);
+        const newResp = derefSchema(newResponses[statusCode], newRoot, ctx.newRefCache, new Set(), 0);
         if (oldResp && !newResp) {
           changes.push({
             severity: "BREAKING",
@@ -351,7 +402,7 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
             location: `${opLoc} response(${statusCode})`,
             message: `Success response status ${statusCode} was removed`,
           });
-        } else if (isObj(oldResp) && isObj(newResp)) {
+        } else if (oldResp && newResp) {
           const oldRespSchema =
             isObj(oldResp.content) && isObj(oldResp.content["application/json"])
               ? (oldResp.content["application/json"] as JsonObject).schema
@@ -364,8 +415,7 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
             diffSchemaNode(
               oldRespSchema,
               newRespSchema,
-              oldRoot,
-              newRoot,
+              ctx,
               `${opLoc} response(${statusCode})`,
               "response",
               changes,
@@ -394,6 +444,7 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
     hasBreakingChanges: breakingCount > 0,
     breakingCount,
     nonBreakingCount,
+    ...(ctx.truncated ? { truncatedByBudget: true } : {}),
     changes,
     summary:
       breakingCount > 0

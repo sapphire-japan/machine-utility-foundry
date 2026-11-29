@@ -1,18 +1,26 @@
-import { assertSafePublicHttpsUrl } from "../security.js";
+import {
+  assertSafePublicHttpsUrlAsync,
+  readBoundedText,
+  PayloadLimitError,
+  type SsrfCheckOptions,
+} from "../security.js";
 import { canonicalHash } from "./canonical.js";
 
 /**
- * Killer Engine 1 ($0.01): Live x402 Counterparty Trust & Liveness Oracle.
+ * Hardened Killer Engine 1 ($0.01): Live x402 Counterparty Trust & Liveness Oracle.
  *
- * Probes an unknown x402 paid endpoint with strict SSRF protection and scores
- * whether it is safe for an autonomous AI agent to pay USDC to:
- *  - Verifies live HTTP 402 challenge & decodable PAYMENT-REQUIRED header
- *  - Validates CAIP-2 network, official Base USDC asset contract, and payTo format
- *  - Checks Bazaar input/output schema declaration & domain /.well-known/x402
- *  - Measures live latency and outputs a deterministic 0-100 trust score + verdict
+ * Security fixes from Red-Team v2 Audit:
+ *  1. Bounded response stream reader (`readBoundedText` 64 KB cap) defeats 200 MB
+ *     malicious HTTP 402 body memory bombs that previously OOM-crashed Worker isolates.
+ *  2. Full async SSRF + DNS-rebinding protection (`assertSafePublicHttpsUrlAsync`)
+ *     blocking `.icp0.io`, `.ic0.app`, `.caffeine.xyz`, self-origin loops, non-443
+ *     ports, wildcard DNS services (`nip.io` etc.), and private A/AAAA resolutions.
+ *  3. Multi-chain `accepts[]` scanning: evaluates all entries in `accepts` and selects
+ *     official Base Mainnet USDC even when listed after Solana or other networks.
  */
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 export interface CounterpartyProbeRequest {
   targetUrl: string;
@@ -62,8 +70,33 @@ async function fetchWithTimeout(
   }
 }
 
+function selectPreferredAcceptEntry(
+  acceptsRaw: unknown[],
+): Record<string, unknown> | undefined {
+  const entries = acceptsRaw.filter(
+    (item): item is Record<string, unknown> =>
+      typeof item === "object" && item !== null && !Array.isArray(item),
+  );
+  if (entries.length === 0) return undefined;
+
+  // Prefer official Base Mainnet USDC entry if the endpoint supports multi-chain accepts
+  const baseOfficial = entries.find((e) => {
+    const net = typeof e.network === "string" ? e.network.toLowerCase() : "";
+    const asset = typeof e.asset === "string" ? e.asset.toLowerCase() : "";
+    return (net === "eip155:8453" || net === "base") && asset === OFFICIAL_BASE_USDC;
+  });
+  if (baseOfficial) return baseOfficial;
+
+  const anyBase = entries.find((e) => {
+    const net = typeof e.network === "string" ? e.network.toLowerCase() : "";
+    return net === "eip155:8453" || net === "base";
+  });
+  return anyBase ?? entries[0];
+}
+
 export async function probeX402Counterparty(
   req: CounterpartyProbeRequest,
+  ssrfOptions?: SsrfCheckOptions,
 ): Promise<CounterpartyProbeResult> {
   const probedAtUtc = new Date().toISOString();
   const findings: CounterpartyFinding[] = [];
@@ -71,11 +104,15 @@ export async function probeX402Counterparty(
 
   let parsedUrl: URL;
   try {
-    parsedUrl = assertSafePublicHttpsUrl(req.targetUrl);
+    parsedUrl = await assertSafePublicHttpsUrlAsync(req.targetUrl, ssrfOptions);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Invalid target URL";
     findings.push({ code: "SSRF_OR_INVALID_URL", severity: "CRITICAL", message: msg });
-    const { sha256 } = await canonicalHash({ targetUrl: req.targetUrl, verdict: "DO_NOT_PAY", findings });
+    const { sha256 } = await canonicalHash({
+      targetUrl: req.targetUrl,
+      verdict: "DO_NOT_PAY",
+      findings,
+    });
     return {
       verdict: "DO_NOT_PAY",
       trustScore: 0,
@@ -123,12 +160,12 @@ export async function probeX402Counterparty(
     });
     latencyMs = Date.now() - start;
     httpStatus = targetRes.status;
-  } catch (err) {
+  } catch {
     latencyMs = Date.now() - start;
     findings.push({
       code: "ENDPOINT_UNREACHABLE",
       severity: "CRITICAL",
-      message: err instanceof Error ? err.message : "Target endpoint timed out or unreachable",
+      message: "Target endpoint timed out or refused HTTPS connection",
     });
   }
 
@@ -155,42 +192,61 @@ export async function probeX402Counterparty(
 
     let decoded: Record<string, unknown> | null = null;
     if (rawHeader) {
-      try {
-        decoded = JSON.parse(atob(rawHeader)) as Record<string, unknown>;
-        score += 15;
-      } catch {
+      // Drain unread response body cleanly so underlying socket is released
+      await targetRes.body?.cancel().catch(() => {});
+      if (rawHeader.length > 65536) {
         findings.push({
-          code: "MALFORMED_PAYMENT_HEADER",
+          code: "OVERSIZED_PAYMENT_HEADER",
           severity: "CRITICAL",
-          message: "PAYMENT-REQUIRED header is not valid base64 JSON",
+          message: "PAYMENT-REQUIRED header exceeds 64 KB safety bound",
         });
-      }
-    } else if (targetRes.status === 402) {
-      // Fallback: check JSON body for x402 v1 style payload
-      try {
-        const txt = await targetRes.text();
-        if (txt.length <= 65536) {
-          decoded = JSON.parse(txt) as Record<string, unknown>;
-          score += 10;
+      } else {
+        try {
+          const normB64 = rawHeader.trim().replace(/-/g, "+").replace(/_/g, "/");
+          decoded = JSON.parse(atob(normB64)) as Record<string, unknown>;
+          score += 15;
+        } catch {
           findings.push({
-            code: "LEGACY_V1_BODY_CHALLENGE",
-            severity: "WARN",
-            message: "Endpoint uses body-based 402 payload instead of x402 v2 PAYMENT-REQUIRED header",
+            code: "MALFORMED_PAYMENT_HEADER",
+            severity: "CRITICAL",
+            message: "PAYMENT-REQUIRED header is not valid base64 JSON",
           });
         }
-      } catch {
-        findings.push({
-          code: "MISSING_PAYMENT_METADATA",
-          severity: "CRITICAL",
-          message: "HTTP 402 returned without parseable payment metadata",
-        });
       }
+    } else if (targetRes.status === 402) {
+      // Bounded stream read (64 KB hard cap) for x402 v1 body challenges — prevents OOM bombs!
+      try {
+        const txt = await readBoundedText(targetRes, 65536);
+        decoded = JSON.parse(txt) as Record<string, unknown>;
+        score += 10;
+        findings.push({
+          code: "LEGACY_V1_BODY_CHALLENGE",
+          severity: "WARN",
+          message: "Endpoint uses body-based 402 payload instead of x402 v2 PAYMENT-REQUIRED header",
+        });
+      } catch (err) {
+        if (err instanceof PayloadLimitError) {
+          findings.push({
+            code: "OVERSIZED_402_RESPONSE_BODY",
+            severity: "CRITICAL",
+            message: "HTTP 402 response body exceeded 64 KB stream limit (aborted)",
+          });
+        } else {
+          findings.push({
+            code: "MISSING_PAYMENT_METADATA",
+            severity: "CRITICAL",
+            message: "HTTP 402 returned without parseable payment metadata",
+          });
+        }
+      }
+    } else {
+      await targetRes.body?.cancel().catch(() => {});
     }
 
-    if (decoded) {
+    if (decoded && typeof decoded === "object") {
       x402Version = typeof decoded.x402Version === "number" ? decoded.x402Version : null;
       const accepts = Array.isArray(decoded.accepts)
-        ? (decoded.accepts[0] as Record<string, unknown> | undefined)
+        ? selectPreferredAcceptEntry(decoded.accepts)
         : undefined;
 
       if (accepts) {
@@ -200,8 +256,11 @@ export async function probeX402Counterparty(
         const amt = accepts.amount ?? accepts.maxAmountRequired;
         amountAtomic = typeof amt === "string" || typeof amt === "number" ? String(amt) : null;
 
-        if (payTo && /^0x[a-fA-F0-9]{40}$/.test(payTo) && payTo !== "0x0000000000000000000000000000000000000000") {
+        if (payTo && /^0x[a-fA-F0-9]{40}$/.test(payTo) && payTo.toLowerCase() !== ZERO_ADDRESS) {
           score += 15;
+        } else if (network && !network.startsWith("eip155:") && network !== "base" && payTo && payTo.length >= 20) {
+          // Non-EVM address (e.g. Solana base58) when endpoint is purely non-Base
+          score += 10;
         } else {
           findings.push({
             code: "INVALID_PAYTO_ADDRESS",
@@ -226,7 +285,7 @@ export async function probeX402Counterparty(
           findings.push({
             code: "NON_BASE_NETWORK",
             severity: "INFO",
-            message: `Endpoint settles on network "${network}"`,
+            message: `Endpoint settles on network "${network}" (no Base Mainnet option advertised)`,
           });
         }
 
@@ -242,6 +301,12 @@ export async function probeX402Counterparty(
             score += 5;
           }
         }
+      } else {
+        findings.push({
+          code: "EMPTY_ACCEPTS_ARRAY",
+          severity: "CRITICAL",
+          message: "402 metadata does not advertise any valid 'accepts' payment option",
+        });
       }
 
       const ext = decoded.extensions as Record<string, unknown> | undefined;
@@ -258,9 +323,14 @@ export async function probeX402Counterparty(
     }
   }
 
-  // 2. Check domain-level /.well-known/x402 manifest
+  // 2. Check domain-level /.well-known/x402 manifest (cancelling unread body stream)
   try {
-    const wkRes = await fetchWithTimeout(`${parsedUrl.origin}/.well-known/x402`, { method: "GET" }, 2500);
+    const wkRes = await fetchWithTimeout(
+      `${parsedUrl.origin}/.well-known/x402`,
+      { method: "GET" },
+      2500,
+    );
+    await wkRes.body?.cancel().catch(() => {});
     if (wkRes.status === 200) {
       hasWellKnownX402 = true;
       score += 5;
@@ -270,7 +340,7 @@ export async function probeX402Counterparty(
   }
 
   // Latency bonus
-  if (httpStatus === 402 && latencyMs > 0 && latencyMs <= 1500) {
+  if (httpStatus === 402 && latencyMs >= 0 && latencyMs <= 1500) {
     score += 5;
   } else if (latencyMs > 3000) {
     findings.push({

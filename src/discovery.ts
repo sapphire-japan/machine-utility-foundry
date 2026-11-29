@@ -120,8 +120,8 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.0 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.0.0",
+      title: "Machine Utility Foundry v1.0.1 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.0.1",
       description:
         "6 hardened, pre-settled x402 services built exclusively for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP): payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight simulator, tamper-proof attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
       contact: {
@@ -315,8 +315,8 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://modelcontextprotocol.io/schema/server.json",
     name: "dev.workers.meritoriousmatrix00/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.0 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.0.0",
+    title: "Machine Utility Foundry v1.0.1 (x402 + ICP Trust & Stateful Oracles)",
+    version: "1.0.1",
     description:
       "6 pre-settled x402 services for autonomous AI agents: ICP payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight safety gate, IC Mainnet attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
@@ -338,14 +338,14 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.0.0)",
+    "# Machine Utility Foundry (v1.0.1)",
     "",
-    "> 6 hardened, pre-settled, non-locally-replaceable x402 utilities for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
+    "> 6 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
     "",
     `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, pre-settled before execution)`,
     `- OpenAPI Spec: ${cfg.origin}/openapi.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
-    `- MCP Discovery Hub: POST ${cfg.origin}/mcp (catalog & x402 routing only; paid execution on /v1/*)`,
+    `- MCP Hub & Paid Bridge: POST ${cfg.origin}/mcp (catalog + direct PAYMENT-SIGNATURE execution bridge)`,
     `- Public Receipt Verifier Proxy: GET ${cfg.origin}/v1/verify/{receiptId}`,
     "",
     "## Paid Endpoints (HTTP 402 -> 200 OK)",

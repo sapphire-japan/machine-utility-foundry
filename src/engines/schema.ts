@@ -1,5 +1,6 @@
 import { Validator, type Schema } from "@cfworker/json-schema";
 import { canonicalHash } from "./canonical.js";
+import { assertSafeJsonSchema } from "../security.js";
 
 export type SchemaDraft = "4" | "7" | "2019-09" | "2020-12";
 
@@ -32,6 +33,9 @@ export interface SchemaValidationResult {
 export async function validateJsonSchema(
   req: SchemaValidationRequest,
 ): Promise<SchemaValidationResult> {
+  // Enforce ReDoS & remote-$ref safety before compiling schema
+  assertSafeJsonSchema(req.schema);
+
   const draft: SchemaDraft = req.draft ?? "2020-12";
   const shortCircuit = req.shortCircuit ?? false;
 

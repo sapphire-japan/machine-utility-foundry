@@ -1,29 +1,33 @@
-name: Foundry Weekly Autonomous Pulse & On-Chain Revenue Audit
+name: Foundry Autonomous Pulse & Continuous On-Chain Revenue Audit
 
 on:
   schedule:
-    # Every Monday 00:00 UTC (09:00 JST)
-    - cron: "0 0 * * 1"
+    # Every 6 hours with an 8-hour paginated Base block window = 100% 24/7 coverage (0 blind spots)
+    - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      scan_hours:
+        description: "Hours of Base Mainnet USDC Transfer history to scan (1..168)"
+        required: false
+        default: "168"
 
 jobs:
-  weekly-pulse:
+  autonomous-pulse:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run Live Pulse & Base On-Chain USDC Revenue Audit
+      - name: Run Live Pulse & Paginated Base On-Chain USDC Audit
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
-          ICP_ORACLE_URL: https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io
-          ICP_BUDGET_GUARD_URL: https://7m2nf-oiaaa-aaaab-qhriq-cai.raw.icp0.io
+          SCAN_HOURS: ${{ github.event.inputs.scan_hours || '8' }}
         run: |
           set +e
           node scripts/foundry-pulse.mjs > pulse-report.json 2> pulse-error.log
           EXIT_CODE=$?
-          echo "## Foundry Weekly Pulse & On-Chain Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Foundry Pulse & On-Chain Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat pulse-report.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

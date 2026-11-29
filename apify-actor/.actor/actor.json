@@ -1,9 +1,9 @@
 {
   "actorSpecification": 1,
   "name": "machine-utility-foundry-verifier",
-  "title": "Deterministic AI Agent Verifier & Exact Math Oracle (MCP + PPE)",
-  "description": "Zero-LLM deterministic verification suite for AI agents: JSON Schema Draft 2020-12 validation with LLM repair hints, exact 5-field UTC Cron scheduling, zero-float BigInt double-entry ledger & Hamilton proportional allocation, plus optional tamper-proof ICP on-chain attestation.",
-  "version": "0.1",
+  "title": "x402 Counterparty Trust Oracle, Base EVM Preflight & OpenAPI Auditor (MCP + PPE)",
+  "description": "Zero-LLM deterministic safety & contract audit tools for autonomous AI agents: (1) Live x402 counterparty liveness, 402 header & official Base USDC verification oracle, (2) Fail-closed Base Mainnet EVM transaction preflight simulator (eth_call + approve/Permit2/EIP-3009 drain guard), and (3) $ref/allOf-resolving OpenAPI 3.x breaking-change auditor.",
+  "version": "1.0",
   "buildTag": "latest",
   "minMemoryMbytes": 128,
   "maxMemoryMbytes": 512,

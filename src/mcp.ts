@@ -1,14 +1,11 @@
 /**
- * Hardened Streamable HTTP MCP Discovery & Routing Hub (v1.0).
+ * Hardened Streamable HTTP MCP Discovery & Paid x402 Execution Bridge (v1.0.1).
  *
- * Audit fix (CRITICAL-1):
- *  - Completely removes free bypass execution of paid engines.
- *  - `initialize`, `ping`, and `tools/list` expose full machine-readable schemas
- *    for all 6 non-locally-replaceable x402 tools.
- *  - `tools/call` returns structured x402 payment routing instructions (exact URL,
- *    network, USDC price, and curl/x402-fetch invocation spec) so autonomous
- *    agents seamlessly pay via HTTP 402 without any free cannibalization or
- *    unauthenticated CPU exhaustion.
+ * Security & Conversion Upgrade:
+ *  - Blocks all unauthenticated/free execution on `tools/call` (CRITICAL-1 stays 100% locked).
+ *  - When an MCP client attaches `PAYMENT-SIGNATURE` (or `X-Settlement-Recovery-Token`),
+ *    bridges `tools/call` directly through the internal pre-settled `/v1/*` x402 route
+ *    so x402-capable MCP clients convert seamlessly without hitting a dead-end wall.
  */
 
 export interface JsonRpcRequest {
@@ -18,7 +15,7 @@ export interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-interface McpToolRoute {
+export interface McpToolRoute {
   name: string;
   path: string;
   price: string;
@@ -26,7 +23,7 @@ interface McpToolRoute {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_TOOL_ROUTES: McpToolRoute[] = [
+export const MCP_TOOL_ROUTES: McpToolRoute[] = [
   {
     name: "stateful_budget_guard_icp",
     path: "/v1/state/budget-guard",
@@ -68,7 +65,7 @@ const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/guard/evm-preflight",
     price: "$0.02",
     description:
-      "[x402 Paid: $0.02 Base USDC] Base Mainnet transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited ERC-20 approve / setApprovalForAll / counterfeit USDC detection).",
+      "[x402 Paid: $0.02 Base USDC] Base Mainnet fail-closed transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited ERC-20 approve / Permit2 / EIP-3009 / counterfeit USDC detection).",
     inputSchema: {
       type: "object",
       properties: {
@@ -125,7 +122,7 @@ const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/diff/breaking-openapi",
     price: "$0.02",
     description:
-      "[x402 Paid: $0.02 Base USDC] Exhaustive OpenAPI 3.x breaking-change auditor with full local $ref/allOf resolution (up to 2 MB specs).",
+      "[x402 Paid: $0.02 Base USDC] Exhaustive OpenAPI 3.x breaking-change auditor with memoized local $ref/allOf resolution (up to 2 MB specs).",
     inputSchema: {
       type: "object",
       properties: {
@@ -137,11 +134,15 @@ const MCP_TOOL_ROUTES: McpToolRoute[] = [
   },
 ];
 
-function rpcResult(id: string | number | null | undefined, result: unknown) {
+export function findMcpToolRoute(name: string): McpToolRoute | undefined {
+  return MCP_TOOL_ROUTES.find((t) => t.name === name);
+}
+
+export function rpcResult(id: string | number | null | undefined, result: unknown) {
   return { jsonrpc: "2.0", id: id ?? null, result };
 }
 
-function rpcError(id: string | number | null | undefined, code: number, message: string) {
+export function rpcError(id: string | number | null | undefined, code: number, message: string) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
@@ -166,10 +167,10 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.0.0",
+            version: "1.0.1",
           },
           instructions:
-            "All 6 production tools are x402-monetized on Base Mainnet (eip155:8453 USDC) with pre-settlement guarantees. Use `tools/list` to inspect schemas and invoke the corresponding POST /v1/* endpoint with an x402-capable client.",
+            "All 6 production tools are x402-monetized on Base Mainnet (eip155:8453 USDC) with pre-settlement guarantees. Attach `PAYMENT-SIGNATURE` directly on `POST /mcp` (`tools/call`) or invoke the corresponding `POST /v1/*` endpoint with an x402 client.",
         }),
       };
 
@@ -190,7 +191,7 @@ export function handleMcpRequest(
 
     case "tools/call": {
       const name = typeof req.params?.name === "string" ? req.params.name : "";
-      const route = MCP_TOOL_ROUTES.find((t) => t.name === name);
+      const route = findMcpToolRoute(name);
       if (!route) {
         return {
           status: 200,
@@ -207,10 +208,11 @@ export function handleMcpRequest(
         asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
         price: route.price,
         endpoint: `${origin}${route.path}`,
+        mcpDirectPaymentSupported: true,
         method: "POST",
         manifestUrl: `${origin}/.well-known/x402`,
         message:
-          "Direct free execution via /mcp is disabled. Invoke the x402 endpoint above with an x402 payment client (e.g. @x402/fetch or AgentCash) to settle USDC on Base Mainnet.",
+          "Unpaid execution via /mcp is disabled. Retry `POST /mcp` with a valid `PAYMENT-SIGNATURE` header for the endpoint above, or invoke `endpoint` directly with an x402 payment client (e.g. @x402/fetch).",
       };
 
       return {

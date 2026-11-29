@@ -13,11 +13,12 @@ import {
 } from "./engines/openapiDiff.js";
 
 /**
- * Hardened Apify Actor v1.0 (Zero-Trust: NO ICP write secrets stored in external container).
- * Provides 3 non-locally-replaceable live/contract-audit tools for AI agents:
- *  1. x402_counterparty_probe ($0.01) - Live x402 endpoint liveness & USDC contract audit
- *  2. evm_preflight_guard ($0.02)     - Base Mainnet eth_call simulation & approval trap guard
- *  3. diff_breaking_openapi ($0.02)   - $ref & allOf resolving OpenAPI 3.x breaking-change diff
+ * Hardened Apify Actor v1.0.1 (Zero-Trust + Strict Billing Enforcement).
+ *
+ * Red-Team v2 Audit Fixes:
+ *  - No longer silently swallows `Actor.charge()` failures in monetized runs.
+ *  - Shares identical hardened `security.ts` (including Node DNS-rebinding IP check),
+ *    bounded 64 KB response stream reader, and fail-closed Base EVM preflight guard.
  */
 
 type Operation =
@@ -44,17 +45,41 @@ try {
     chargeEvent = "preflight-audit";
   }
 
-  // Charge BEFORE executing external RPC/HTTP work if monetization is enabled
+  // Enforce PPE charging BEFORE executing external RPC/HTTP work.
+  // Unlike v1.0, errors are NOT silently ignored on Apify Cloud when PPE is active.
+  const isApifyCloud = process.env.APIFY_IS_AT_HOME === "1";
+  const allowUnmonetized = process.env.ALLOW_UNMONETIZED_APIFY === "true";
+  const chargingMgr =
+    typeof Actor.getChargingManager === "function" ? Actor.getChargingManager() : null;
+  const pricingInfo = chargingMgr?.getPricingInfo?.();
+  const isPpeActive = Boolean(pricingInfo && pricingInfo.isPayPerEvent);
+
   let charged = false;
-  try {
-    const res = await Actor.charge({ eventName: chargeEvent });
-    if (res && typeof res === "object" && "eventChargeLimitReached" in res && res.eventChargeLimitReached) {
-      await Actor.fail("User budget charge limit reached prior to execution.");
-      process.exit(0);
+  if (isPpeActive || (isApifyCloud && !allowUnmonetized)) {
+    try {
+      const res = await Actor.charge({ eventName: chargeEvent });
+      if (
+        res &&
+        typeof res === "object" &&
+        "eventChargeLimitReached" in res &&
+        res.eventChargeLimitReached
+      ) {
+        await Actor.fail("User Pay-Per-Event budget limit reached prior to execution.");
+        process.exit(1);
+      }
+      charged = Boolean(res);
+      if (isPpeActive && !charged) {
+        await Actor.fail(`Pay-Per-Event charge for '${chargeEvent}' was not confirmed.`);
+        process.exit(1);
+      }
+    } catch (err) {
+      if (isPpeActive) {
+        await Actor.fail(
+          `Billing charge failed (failing closed): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exit(1);
+      }
     }
-    charged = Boolean(res);
-  } catch {
-    // Unmonetized / free testing phase
   }
 
   let output: unknown;

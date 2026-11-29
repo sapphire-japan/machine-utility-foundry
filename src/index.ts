@@ -15,14 +15,25 @@ import {
 } from "./discovery.js";
 import { getFaviconIcoBytes, FAVICON_SVG } from "./favicon.js";
 import { StructuredTelemetryLogger, parseUsdPrice } from "./telemetry.js";
-import { handleMcpRequest, type JsonRpcRequest } from "./mcp.js";
+import {
+  handleMcpRequest,
+  findMcpToolRoute,
+  rpcResult,
+  rpcError,
+  type JsonRpcRequest,
+} from "./mcp.js";
 import {
   readBoundedJson,
   PayloadLimitError,
   PayloadParseError,
+  assertSafeJsonSchema,
   sha256TimingSafeEqual,
 } from "./security.js";
-import { createPreSettlementX402Middleware } from "./x402Gate.js";
+import {
+  createPreSettlementX402Middleware,
+  normalizeEvmPayerAddress,
+} from "./x402Gate.js";
+import { canonicalHash } from "./engines/canonical.js";
 import {
   enforceStatefulBudgetGuard,
   type BudgetGuardRequest,
@@ -69,6 +80,7 @@ export interface Bindings {
 
 type Variables = {
   parsedBody?: unknown;
+  bodySha256?: string;
   x402Payer?: string;
   x402Settled?: boolean;
 };
@@ -77,13 +89,10 @@ const DEFAULT_MAX_BODY_BYTES = 512 * 1024; // 512 KB
 const OPENAPI_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB for real-world OpenAPI specs
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const PUBLIC_CACHE = "public, max-age=3600";
+const VAULT_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 
 function isValidEvmAddress(addr?: string): addr is `0x${string}` {
-  return (
-    typeof addr === "string" &&
-    /^0x[a-fA-F0-9]{40}$/.test(addr) &&
-    addr.toLowerCase() !== ZERO_ADDRESS
-  );
+  return normalizeEvmPayerAddress(addr) !== null;
 }
 
 function getPrices(env?: Bindings) {
@@ -97,10 +106,19 @@ function getPrices(env?: Bindings) {
   };
 }
 
+function getRecoverySecret(env?: Bindings): string | undefined {
+  return (
+    env?.ADMIN_METRICS_SECRET?.trim() ||
+    env?.ICP_BUDGET_GUARD_SECRET?.trim() ||
+    env?.ICP_ORACLE_SHARED_SECRET?.trim() ||
+    undefined
+  );
+}
+
 /**
- * Validates required payload fields and backend readiness BEFORE x402 payment
- * settlement so clients are never charged for malformed requests or missing
- * ICP canister configuration (fixes MEDIUM-1 & CRITICAL-3).
+ * Validates required payload fields, length bounds, ReDoS safety, and backend
+ * readiness BEFORE x402 payment settlement so clients are never charged for
+ * malformed inputs, ReDoS schemas, vaultId collisions, or missing ICP config.
  */
 function preValidatePaidRequest(
   path: string,
@@ -114,26 +132,32 @@ function preValidatePaidRequest(
       }
       if (
         typeof body.vaultId !== "string" ||
-        !body.vaultId.trim() ||
+        !VAULT_ID_RE.test(body.vaultId) ||
         typeof body.agentId !== "string" ||
         !body.agentId.trim() ||
+        body.agentId.length > 128 ||
         typeof body.nonce !== "string" ||
         !body.nonce.trim() ||
+        body.nonce.length > 128 ||
         typeof body.action !== "string" ||
+        !body.action.trim() ||
+        body.action.length > 128 ||
         typeof body.amountMicroUsd !== "number" ||
-        typeof body.budgetCapMicroUsd !== "number"
+        !Number.isFinite(body.amountMicroUsd) ||
+        typeof body.budgetCapMicroUsd !== "number" ||
+        !Number.isFinite(body.budgetCapMicroUsd)
       ) {
         return {
           status: 400,
           error:
-            "Required fields: vaultId, agentId, nonce, action (non-empty strings), amountMicroUsd, budgetCapMicroUsd (numbers).",
+            "Invalid fields: vaultId must match [a-zA-Z0-9._:-]{1,64}; agentId, nonce, action must be 1..128 chars; amountMicroUsd and budgetCapMicroUsd must be finite numbers.",
         };
       }
       return null;
     }
     case "/v1/oracle/x402-counterparty": {
-      if (typeof body.targetUrl !== "string" || !body.targetUrl.trim()) {
-        return { status: 400, error: "Required field: targetUrl (https:// string)." };
+      if (typeof body.targetUrl !== "string" || !body.targetUrl.trim() || body.targetUrl.length > 2048) {
+        return { status: 400, error: "Required field: targetUrl (https:// string, max 2048 chars)." };
       }
       return null;
     }
@@ -149,10 +173,22 @@ function preValidatePaidRequest(
       }
       if (
         typeof body.agentId !== "string" ||
+        !body.agentId.trim() ||
         typeof body.artifactType !== "string" ||
+        !body.artifactType.trim() ||
         !("payload" in body)
       ) {
         return { status: 400, error: "Required fields: agentId, artifactType, payload." };
+      }
+      if (body.schema !== undefined) {
+        if (typeof body.schema !== "object" || body.schema === null || Array.isArray(body.schema)) {
+          return { status: 400, error: "'schema' must be a JSON Schema object." };
+        }
+        try {
+          assertSafeJsonSchema(body.schema);
+        } catch (err) {
+          return { status: 400, error: err instanceof Error ? err.message : "Unsafe JSON Schema" };
+        }
       }
       return null;
     }
@@ -162,15 +198,20 @@ function preValidatePaidRequest(
       }
       if (
         typeof body.agentId !== "string" ||
+        !body.agentId.trim() ||
         typeof body.artifactType !== "string" ||
+        !body.artifactType.trim() ||
         !("payload" in body)
       ) {
         return { status: 400, error: "Required fields: agentId, artifactType, payload." };
       }
-      const hasSchema = Boolean(body.schema && typeof body.schema === "object");
+      const hasSchema = Boolean(
+        body.schema && typeof body.schema === "object" && !Array.isArray(body.schema),
+      );
       const hasPolicy = Boolean(
         body.policy &&
           typeof body.policy === "object" &&
+          !Array.isArray(body.policy) &&
           Object.keys(body.policy as Record<string, unknown>).length > 0,
       );
       const hasLedger = Array.isArray(body.ledgerEntries) && body.ledgerEntries.length > 0;
@@ -181,14 +222,23 @@ function preValidatePaidRequest(
             "Bundle requires at least one non-empty check: 'schema', 'policy', or 'ledgerEntries'.",
         };
       }
+      if (hasSchema) {
+        try {
+          assertSafeJsonSchema(body.schema);
+        } catch (err) {
+          return { status: 400, error: err instanceof Error ? err.message : "Unsafe JSON Schema" };
+        }
+      }
       return null;
     }
     case "/v1/diff/breaking-openapi": {
       if (
         typeof body.previous !== "object" ||
         body.previous === null ||
+        Array.isArray(body.previous) ||
         typeof body.current !== "object" ||
-        body.current === null
+        body.current === null ||
+        Array.isArray(body.current)
       ) {
         return { status: 400, error: "Required fields: previous, current (OpenAPI objects)." };
       }
@@ -212,10 +262,15 @@ function buildApp() {
         "Content-Type",
         "PAYMENT-SIGNATURE",
         "X-PAYMENT",
+        "X-Settlement-Recovery-Token",
         "X-Admin-Secret",
         "Authorization",
       ],
-      exposeHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE"],
+      exposeHeaders: [
+        "PAYMENT-REQUIRED",
+        "PAYMENT-RESPONSE",
+        "X-Settlement-Recovery-Token",
+      ],
     }),
   );
 
@@ -245,23 +300,39 @@ function buildApp() {
     });
   });
 
-  // Stream-measured body limit + pre-payment structural validation for POST /v1/*
-  // Note: When unpaid (no PAYMENT-SIGNATURE / X-PAYMENT header) and x402 is enabled,
-  // allow the request through to the x402 gate so scanners & clients receive the
-  // standard HTTP 402 Payment Required challenge even when probing with `{}`.
+  // Zero-Parse Unpaid Protection + Pre-Payment Structural Validation:
+  // If x402 is enabled and the caller did NOT attach a payment or recovery header,
+  // skip reading/parsing the body stream completely so 2MB unpaid spam costs 0 CPU/RAM!
   app.use("/v1/*", async (c, next) => {
     if (c.req.method !== "POST") {
       await next();
       return;
     }
 
+    const x402Enabled = (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false";
+    const hasPaymentAttempt = Boolean(
+      c.req.header("payment-signature") ||
+        c.req.header("x-payment") ||
+        c.req.header("x-settlement-recovery-token"),
+    );
+
+    if (x402Enabled && !hasPaymentAttempt) {
+      // Drain/cancel unread stream and let x402Gate immediately issue HTTP 402
+      await c.req.raw.body?.cancel().catch(() => {});
+      await next();
+      return;
+    }
+
     const path = new URL(c.req.url).pathname;
-    const maxBytes =
-      path === "/v1/diff/breaking-openapi" ? OPENAPI_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
+    const isOpenApiRoute = path === "/v1/diff/breaking-openapi";
+    const maxBytes = isOpenApiRoute ? OPENAPI_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
+    const bounds = isOpenApiRoute
+      ? { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 }
+      : { maxDepth: 24, maxKeys: 2000, maxArrayLen: 5000 };
 
     let parsed: unknown;
     try {
-      parsed = await readBoundedJson(c.req.raw, maxBytes, 24);
+      parsed = await readBoundedJson(c.req.raw, maxBytes, bounds);
     } catch (err) {
       if (err instanceof PayloadLimitError) {
         return c.json({ error: err.message, maxBytes }, 413);
@@ -275,26 +346,20 @@ function buildApp() {
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return c.json({ error: "JSON body must be an object" }, 400);
     }
-    c.set("parsedBody", parsed);
 
-    const x402Enabled = (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false";
-    const hasPaymentHeader = Boolean(
-      c.req.header("payment-signature") || c.req.header("x-payment"),
-    );
-
-    // Fail closed BEFORE payment settlement when a payment is actually being attempted
-    // (or in local X402_ENABLED=false test mode)
-    if (!x402Enabled || hasPaymentHeader) {
-      const preErr = preValidatePaidRequest(path, parsed as Record<string, unknown>, c.env);
-      if (preErr) {
-        return c.json({ error: preErr.error }, preErr.status);
-      }
+    const preErr = preValidatePaidRequest(path, parsed as Record<string, unknown>, c.env);
+    if (preErr) {
+      return c.json({ error: preErr.error }, preErr.status);
     }
+
+    const { sha256 } = await canonicalHash(parsed);
+    c.set("parsedBody", parsed);
+    c.set("bodySha256", sha256);
 
     await next();
   });
 
-  // Hardened Pre-Settlement x402 Gate (Settle BEFORE Side-Effect + Payer Binding)
+  // Hardened Pre-Settlement x402 Gate (Settle BEFORE Side-Effect + Payer Binding + Recovery)
   let cachedGateKey = "";
   let cachedGate: ReturnType<typeof createPreSettlementX402Middleware> | null = null;
 
@@ -306,10 +371,9 @@ function buildApp() {
 
     const enabled = (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false";
     if (!enabled) {
-      // In local test mode only, allow optional X-Test-Payer header for multi-tenant tests
-      const testPayer = c.req.header("x-test-payer");
-      if (testPayer && /^0x[a-fA-F0-9]{40}$/.test(testPayer)) {
-        c.set("x402Payer", testPayer.toLowerCase());
+      const testPayer = normalizeEvmPayerAddress(c.req.header("x-test-payer"));
+      if (testPayer) {
+        c.set("x402Payer", testPayer);
       }
       await next();
       return;
@@ -413,7 +477,7 @@ function buildApp() {
           "POST /v1/guard/evm-preflight": {
             accepts: accept(p.evmPreflight),
             description:
-              "Base Mainnet EVM transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited approval & counterfeit USDC detection).",
+              "Fail-closed Base Mainnet EVM transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited approval, Permit2/EIP-3009 & counterfeit USDC detection).",
             mimeType: "application/json",
             extensions: {
               ...declareDiscoveryExtension({
@@ -502,7 +566,7 @@ function buildApp() {
           "POST /v1/diff/breaking-openapi": {
             accepts: accept(p.diffOpenApi),
             description:
-              "Exhaustive deterministic OpenAPI 3.x breaking-change auditor with full $ref and allOf resolution (up to 2 MB specs).",
+              "Exhaustive deterministic OpenAPI 3.x breaking-change auditor with memoized $ref and allOf resolution (up to 2 MB specs).",
             mimeType: "application/json",
             extensions: {
               ...declareDiscoveryExtension({
@@ -522,6 +586,10 @@ function buildApp() {
           },
         },
         resourceServer,
+        {
+          getRecoverySecret: (ctx) => getRecoverySecret(ctx.env as Bindings | undefined),
+          requireVerifiedPayerPaths: ["/v1/state/budget-guard"],
+        },
       );
       cachedGateKey = gateKey;
     }
@@ -529,7 +597,7 @@ function buildApp() {
     return cachedGate(c, next);
   });
 
-  // --- Cached Public Discovery & Static Assets (protects free-tier quota) ---
+  // --- Cached Public Discovery & Static Assets ---
   const getDiscoveryConfig = (c: { req: { url: string }; env?: Bindings }) => ({
     origin: new URL(c.req.url).origin,
     network: c.env?.X402_NETWORK || "eip155:8453",
@@ -581,11 +649,21 @@ function buildApp() {
     return c.text(buildLlmsTxt(getDiscoveryConfig(c)));
   });
 
-  // Hardened Remote MCP Discovery Hub (NO free bypass execution)
+  // Hardened Remote MCP Hub + Paid x402 Bridge (NO free bypass execution)
   app.post("/mcp", async (c) => {
+    const hasPaymentHeader = Boolean(
+      c.req.header("payment-signature") ||
+        c.req.header("x-payment") ||
+        c.req.header("x-settlement-recovery-token"),
+    );
+    const maxMcpBytes = hasPaymentHeader ? OPENAPI_MAX_BODY_BYTES : 64 * 1024;
+    const mcpBounds = hasPaymentHeader
+      ? { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 }
+      : { maxDepth: 12, maxKeys: 500, maxArrayLen: 500 };
+
     let body: JsonRpcRequest;
     try {
-      body = await readBoundedJson<JsonRpcRequest>(c.req.raw, 64 * 1024, 12);
+      body = await readBoundedJson<JsonRpcRequest>(c.req.raw, maxMcpBytes, mcpBounds);
     } catch (err) {
       if (err instanceof PayloadLimitError) {
         return c.json({ error: err.message }, 413);
@@ -595,7 +673,60 @@ function buildApp() {
         400,
       );
     }
+
     const origin = new URL(c.req.url).origin;
+
+    // If caller supplied an x402 payment/recovery header on `tools/call`, bridge directly
+    // through the hardened pre-settled `/v1/*` route so paid MCP calls execute seamlessly!
+    if (body?.jsonrpc === "2.0" && body.method === "tools/call" && hasPaymentHeader) {
+      const toolName = typeof body.params?.name === "string" ? body.params.name : "";
+      const route = findMcpToolRoute(toolName);
+      if (!route) {
+        return c.json(rpcError(body.id, -32602, `Unknown tool: "${toolName}"`), 200);
+      }
+      const forwardHeaders = new Headers({ "Content-Type": "application/json" });
+      for (const h of ["payment-signature", "x-payment", "x-settlement-recovery-token", "user-agent"]) {
+        const val = c.req.header(h);
+        if (val) forwardHeaders.set(h, val);
+      }
+      const subRes = await app.request(
+        `${origin}${route.path}`,
+        {
+          method: "POST",
+          headers: forwardHeaders,
+          body: JSON.stringify(body.params?.arguments ?? {}),
+        },
+        c.env,
+      );
+
+      for (const expose of ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-Settlement-Recovery-Token"]) {
+        const hv = subRes.headers.get(expose);
+        if (hv) c.header(expose, hv);
+      }
+
+      const subPayload = (await subRes
+        .json()
+        .catch(() => ({ error: "Upstream parse error" }))) as Record<string, unknown>;
+      if (subRes.status === 200) {
+        return c.json(
+          rpcResult(body.id, {
+            content: [{ type: "text", text: JSON.stringify(subPayload) }],
+            structuredContent: subPayload,
+            isError: false,
+          }),
+          200,
+        );
+      }
+      return c.json(
+        rpcResult(body.id, {
+          content: [{ type: "text", text: JSON.stringify(subPayload) }],
+          structuredContent: { httpStatus: subRes.status, ...subPayload },
+          isError: true,
+        }),
+        subRes.status === 402 ? 402 : 200,
+      );
+    }
+
     const outcome = handleMcpRequest(body, origin);
     if (outcome.body === null) {
       return c.body(null, 202);
@@ -608,7 +739,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.0.0",
+      version: "1.0.1",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -632,7 +763,7 @@ function buildApp() {
   app.get("/health", (c) =>
     c.json({
       status: "ok",
-      version: "1.0.0",
+      version: "1.0.1",
       endpointCount: 6,
       preSettled: true,
       x402Enabled: (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false",
@@ -641,7 +772,7 @@ function buildApp() {
     }),
   );
 
-  // Isolated Admin Diagnostics (strictly separated ADMIN_METRICS_SECRET + SHA-256 constant-time check)
+  // Isolated Admin Diagnostics
   app.get("/admin/metrics", async (c) => {
     const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
     if (!expected) {
@@ -656,7 +787,7 @@ function buildApp() {
     return c.json(telemetry.getIsolateDiagnosticSummary());
   });
 
-  // Public Cached ICP Receipt Verification Proxy (hides raw ICP canister URL from clients)
+  // Public Cached ICP Receipt Verification Proxy
   app.get("/v1/verify/:receiptId", async (c) => {
     const receiptId = c.req.param("receiptId");
     if (!/^[a-zA-Z0-9_-]{4,64}$/.test(receiptId)) {
@@ -685,7 +816,14 @@ function buildApp() {
   // 1. Stateful ICP Shared Budget & Atomic Replay-Nonce Guard ($0.015)
   app.post("/v1/state/budget-guard", async (c) => {
     const body = c.get("parsedBody") as BudgetGuardRequest;
-    const payer = c.get("x402Payer") ?? "0x0000000000000000000000000000000000000000";
+    const payer = normalizeEvmPayerAddress(c.get("x402Payer"));
+    if (!payer) {
+      // Fail closed: NEVER fall back to a shared 0x0000...0000 namespace
+      return c.json(
+        { error: "Verified non-zero x402 payer address is required for vault isolation" },
+        401,
+      );
+    }
     try {
       const res = await enforceStatefulBudgetGuard(body, {
         icpBudgetGuardBaseUrl: c.env.ICP_BUDGET_GUARD_BASE_URL!,
@@ -701,7 +839,8 @@ function buildApp() {
   // 2. Live x402 Counterparty Trust & Liveness Oracle ($0.01)
   app.post("/v1/oracle/x402-counterparty", async (c) => {
     const body = c.get("parsedBody") as CounterpartyProbeRequest;
-    const res = await probeX402Counterparty(body);
+    const selfOriginHost = new URL(c.req.url).hostname;
+    const res = await probeX402Counterparty(body, { selfOriginHost });
     return c.json(res, 200);
   });
 
@@ -746,7 +885,7 @@ function buildApp() {
     }
   });
 
-  // 6. Exhaustive $ref-Resolving OpenAPI 3.x Breaking-Change Auditor ($0.02, up to 2 MB)
+  // 6. Exhaustive Memoized $ref-Resolving OpenAPI 3.x Breaking-Change Auditor ($0.02, up to 2 MB)
   app.post("/v1/diff/breaking-openapi", (c) => {
     const body = c.get("parsedBody") as OpenApiDiffRequest;
     return c.json(diffOpenApiContracts(body), 200);

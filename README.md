@@ -1,47 +1,31 @@
-# Machine Utility Foundry (Phase 1)
+# Machine Utility Foundry (v1.0.1 — Hardened Production)
 
-Autonomous, deterministic, LLM-free verification & attestation APIs built for AI agents, monetized via **x402** (HTTP 402 USDC micropayments on Base) and optionally anchored on the **Internet Computer (ICP Caffeine)**.
+Pre-settled, fail-closed, LLM-free safety gates, trust oracles, and stateful guardrails built exclusively for autonomous AI agents, monetized via **x402 v2** (Base Mainnet USDC `eip155:8453`) and backed by **Internet Computer (ICP)** orthogonal persistence.
 
-## Endpoints
+## Production Endpoints
 
-- `GET /` — Service metadata (JSON)
+- `GET /` — Machine-readable service metadata
 - `GET /health` — Health & configuration check
-- `GET /.well-known/agent-tools.json` — Machine-readable tool catalog
-- `POST /v1/validate/schema` — Deterministic JSON Schema (Draft 4/7/2019-09/2020-12) validator + compact LLM repair hints + SHA-256 digests (`$0.005`)
-- `POST /v1/validate/cron` — Deterministic 5-field UTC Cron validator & exact next-occurrence calculator (`$0.002`)
-- `POST /v1/validate/ledger` — Exact BigInt double-entry ledger balance verifier (`$0.005`)
-- `POST /v1/allocate/proportional` — Exact BigInt Hamilton largest-remainder proportional allocator (`$0.005`)
-- `POST /v1/attest/artifact` — Deterministic artifact verification + ICP on-chain attestation oracle (`$0.01`)
+- `GET /.well-known/x402` — x402 v2 service manifest
+- `GET /.well-known/mcp.json` — SEP-2127 MCP Server Card
+- `POST /mcp` — Streamable HTTP MCP Hub & direct x402 paid execution bridge
+- `GET /v1/verify/:receiptId` — Cached ICP on-chain attestation verification proxy
+- `POST /v1/state/budget-guard` (`$0.015`) — Payer-isolated HMAC-keyed ICP shared budget cap & atomic nonce replay guard
+- `POST /v1/oracle/x402-counterparty` (`$0.01`) — Live x402 counterparty liveness, 402 header, SSRF/DNS-rebinding-safe probe & official Base USDC audit
+- `POST /v1/guard/evm-preflight` (`$0.02`) — Fail-closed Base Mainnet `eth_call` simulator & unlimited approve / Permit2 / EIP-3009 / counterfeit USDC guard
+- `POST /v1/attest/artifact` (`$0.01`) — Payer-bound deterministic artifact verifier + IC Mainnet attestation proof
+- `POST /v1/attest/bundle` (`$0.05`) — Atomic JSON Schema + Pre-Action Policy + BigInt Ledger compliance bundle + `rulesCommitmentSha256` on IC Mainnet
+- `POST /v1/diff/breaking-openapi` (`$0.02`) — Memoized `$ref` & `allOf` OpenAPI 3.x breaking-change contract auditor (up to 2 MB)
 
-## Local Development & Verification
+## Verification & Sync
 
 ```powershell
-# Typecheck
+# Sync Apify Actor modules & typecheck both Worker and Apify Actor
 npm.cmd run typecheck
 
-# Unit & HTTP tests
+# Run full unit & adversarial red-team test suite
 npm.cmd test
 
-# Local dev server (copy .dev.vars.example -> .dev.vars first)
-npm.cmd run dev
+# Live pulse & paginated Base Mainnet USDC revenue audit
+npm.cmd run pulse
 ```
-
-## Production Deploy (Cloudflare Workers Free Tier)
-
-1. Authenticate Wrangler once:
-   ```powershell
-   npx.cmd wrangler login
-   ```
-2. Set your **public Base USDC receiving address** (`0x...`, NEVER a private key):
-   ```powershell
-   npx.cmd wrangler secret put EVM_PAY_TO
-   ```
-3. (Optional, after Step 2 ICP Caffeine publish) Connect your new Caffeine canister:
-   ```powershell
-   npx.cmd wrangler secret put ICP_ORACLE_BASE_URL
-   npx.cmd wrangler secret put ICP_ORACLE_SHARED_SECRET
-   ```
-4. Deploy:
-   ```powershell
-   npm.cmd run deploy
-   ```

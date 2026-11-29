@@ -1,22 +1,24 @@
 {
   "name": "machine-utility-foundry",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "Autonomous machine-facing deterministic verification & attestation utilities gated by x402 (Cloudflare Workers + ICP Caffeine)",
+  "description": "Hardened autonomous machine-facing x402 pre-settled trust oracles, Base EVM preflight safety gate, & ICP stateful guardrails",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "node scripts/sync-apify.mjs && wrangler deploy",
+    "sync:apify": "node scripts/sync-apify.mjs",
+    "pretest": "node scripts/sync-apify.mjs",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node scripts/sync-apify.mjs && tsc --noEmit",
     "pulse": "node scripts/foundry-pulse.mjs"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
-    "@x402/core": "latest",
-    "@x402/evm": "latest",
-    "@x402/extensions": "latest",
-    "@x402/hono": "latest",
+    "@x402/core": "^2.32.0",
+    "@x402/evm": "^2.32.0",
+    "@x402/extensions": "^2.32.0",
+    "@x402/hono": "^2.32.0",
     "hono": "^4.7.0"
   },
   "devDependencies": {

@@ -1,14 +1,20 @@
-import { canonicalHash } from "./canonical.js";
+import { canonicalHash, sha256Hex } from "./canonical.js";
+import { hmacSha256Hex } from "../security.js";
 
 /**
- * Hardened Gen-3 Stateful Multi-Agent Shared Budget & Nonce Replay Guard.
+ * Hardened Gen-3 Stateful Multi-Agent Shared Budget & Nonce Replay Guard (v1.0.1).
  *
- * Security upgrades from Red-Team Audit (CRITICAL-4 & HIGH-1):
- *  - Strictly namespaces every `vaultId` by the cryptographically verified
- *    x402 `payer` wallet address (`${payer}:${vaultId}`), making cross-tenant
- *    vault destruction, squatting, or budget snooping impossible.
- *  - Hides raw ICP canister URL behind Cloudflare Worker origin.
+ * Security invariants:
+ *  1. Rejects missing or zero-address `payerAddress` (never falls back to shared 0x000...000).
+ *  2. Enforces strict `vaultId` format (`1..64` chars) to eliminate truncation collisions.
+ *  3. Derives a fixed-length HMAC-SHA256 opaque canister key (`v1-<48 hex>`) from
+ *     `(icpBudgetGuardSecret, payerNamespace, vaultId)` so external attackers CANNOT
+ *     enumerate or snoop vault balances even on public canister query endpoints.
  */
+
+const VALID_PAYER_RE = /^0x[a-fA-F0-9]{40}$/;
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const VALID_VAULT_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 
 export interface BudgetGuardRequest {
   vaultId: string;
@@ -26,6 +32,7 @@ export interface BudgetGuardResult {
   stateAnchoredOnChain: boolean;
   payerNamespace: string;
   vaultId: string;
+  opaqueVaultKey: string;
   nonce: string;
   cumulativeSpentMicroUsd: number;
   remainingMicroUsd: number;
@@ -37,6 +44,18 @@ export interface BudgetGuardResult {
   } | null;
 }
 
+export async function deriveOpaqueVaultKey(
+  payerNamespace: string,
+  vaultId: string,
+  secret?: string,
+): Promise<string> {
+  const material = `${payerNamespace.toLowerCase()}:${vaultId}`;
+  const hex = secret?.trim()
+    ? await hmacSha256Hex(secret.trim(), `vault:${material}`)
+    : await sha256Hex(`vault:${material}`);
+  return `v1-${hex.slice(0, 48)}`;
+}
+
 export async function enforceStatefulBudgetGuard(
   req: BudgetGuardRequest,
   config: {
@@ -45,8 +64,21 @@ export async function enforceStatefulBudgetGuard(
     payerAddress: string;
   },
 ): Promise<BudgetGuardResult> {
-  const payerNamespace = config.payerAddress.toLowerCase();
-  const namespacedVaultId = `${payerNamespace}:${req.vaultId}`.slice(0, 128);
+  const rawPayer = (config.payerAddress ?? "").trim().toLowerCase();
+  if (!VALID_PAYER_RE.test(rawPayer) || rawPayer === ZERO_ADDRESS) {
+    throw new Error("Verified non-zero EVM payerAddress is required for vault isolation");
+  }
+  if (typeof req.vaultId !== "string" || !VALID_VAULT_ID_RE.test(req.vaultId)) {
+    throw new Error("vaultId must match /^[a-zA-Z0-9._:-]{1,64}$/");
+  }
+
+  const payerNamespace = rawPayer;
+  const opaqueVaultKey = await deriveOpaqueVaultKey(
+    payerNamespace,
+    req.vaultId,
+    config.icpBudgetGuardSecret,
+  );
+
   const amount = Math.trunc(req.amountMicroUsd);
   const cap = Math.trunc(req.budgetCapMicroUsd);
   const maxSingle =
@@ -54,7 +86,7 @@ export async function enforceStatefulBudgetGuard(
 
   if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(cap) || cap <= 0) {
     const { sha256 } = await canonicalHash({
-      namespacedVaultId,
+      opaqueVaultKey,
       decision: "DENY",
       reason: "INVALID_NUMERIC_BOUNDS",
     });
@@ -64,6 +96,7 @@ export async function enforceStatefulBudgetGuard(
       stateAnchoredOnChain: false,
       payerNamespace,
       vaultId: req.vaultId,
+      opaqueVaultKey,
       nonce: req.nonce,
       cumulativeSpentMicroUsd: 0,
       remainingMicroUsd: 0,
@@ -83,7 +116,7 @@ export async function enforceStatefulBudgetGuard(
     method: "POST",
     headers,
     body: JSON.stringify({
-      vaultId: namespacedVaultId,
+      vaultId: opaqueVaultKey,
       agentId: req.agentId.slice(0, 128),
       nonce: req.nonce.slice(0, 128),
       action: req.action.slice(0, 128),
@@ -110,6 +143,7 @@ export async function enforceStatefulBudgetGuard(
   const { sha256 } = await canonicalHash({
     payerNamespace,
     vaultId: req.vaultId,
+    opaqueVaultKey,
     agentId: req.agentId,
     nonce: req.nonce,
     amountMicroUsd: amount,
@@ -125,6 +159,7 @@ export async function enforceStatefulBudgetGuard(
     stateAnchoredOnChain: true,
     payerNamespace,
     vaultId: req.vaultId,
+    opaqueVaultKey,
     nonce: req.nonce,
     cumulativeSpentMicroUsd: data.cumulativeSpentMicroUsd,
     remainingMicroUsd: data.remainingMicroUsd,
