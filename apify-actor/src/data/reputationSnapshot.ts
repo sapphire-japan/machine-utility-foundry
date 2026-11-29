@@ -52,12 +52,12 @@ export interface ReputationSnapshot {
 
 export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
   "schemaVersion": 1,
-  "updatedAtUtc": "2026-11-29T10:52:29.602Z",
-  "totalSweeps": 1,
-  "totalObservationsCum": 40,
-  "endpointCount": 40,
-  "walletCount": 35,
-  "snapshotSha256": "2f522afda2d854d61a76b4e9d8d4e66d8480c38c32c453228b6a50c85f4eb99f",
+  "updatedAtUtc": "2026-11-29T20:21:11.303Z",
+  "totalSweeps": 2,
+  "totalObservationsCum": 80,
+  "endpointCount": 41,
+  "walletCount": 36,
+  "snapshotSha256": "53abe954a810ce2124604eebd13ad785e23e6d0063ae4d51eea6070a0546c3da",
   "icpAnchorReceiptId": null,
   "endpoints": {
     "https://keyring-agent.blockchhub.link/api/send-native": {
@@ -66,10 +66,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x17cd53C04D707eF0Dd615EF56c633f02915a7905",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 130,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 219,
       "catalogUsd": 0.05,
       "lastLiveUsd": 0.05,
       "minLiveUsd": 0.05,
@@ -77,7 +77,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://keyring-agent.blockchhub.link/api/send-token": {
       "url": "https://keyring-agent.blockchhub.link/api/send-token",
@@ -85,10 +85,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x17cd53C04D707eF0Dd615EF56c633f02915a7905",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 140,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 225,
       "catalogUsd": 0.05,
       "lastLiveUsd": 0.05,
       "minLiveUsd": 0.05,
@@ -96,7 +96,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://www.api-xpay.com/x402/quote": {
       "url": "https://www.api-xpay.com/x402/quote",
@@ -104,10 +104,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x589a2314a2E05F45e40C4823Da3Ba58D421dB3d8",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 302,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 370,
       "catalogUsd": 0.005,
       "lastLiveUsd": 0.005,
       "minLiveUsd": 0.005,
@@ -115,7 +115,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://ax1-new.vercel.app/api/dashboard/q-verdict/resource": {
       "url": "https://ax1-new.vercel.app/api/dashboard/q-verdict/resource",
@@ -123,10 +123,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x7284D41b5b852F2bd4c99bDf95043D84452d299C",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 455,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 442,
       "catalogUsd": 0.02,
       "lastLiveUsd": 0.02,
       "minLiveUsd": 0.02,
@@ -134,7 +134,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402.clashofcoins.com/shop/x402/buy": {
       "url": "https://x402.clashofcoins.com/shop/x402/buy",
@@ -142,10 +142,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x8b29DABD6fBb5A09DAcbC7978eaed66A8540721d",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 523,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 487,
       "catalogUsd": 0.02,
       "lastLiveUsd": 0.02,
       "minLiveUsd": 0.02,
@@ -153,7 +153,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.exa.ai/search": {
       "url": "https://api.exa.ai/search",
@@ -161,10 +161,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x6d6E695b09861467c7d462f5AAF31cF3540B9192",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 399,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 316,
       "catalogUsd": 0.007,
       "lastLiveUsd": 0.007,
       "minLiveUsd": 0.007,
@@ -172,7 +172,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://www.api-xpay.com/x402/ping": {
       "url": "https://www.api-xpay.com/x402/ping",
@@ -180,10 +180,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x589a2314a2E05F45e40C4823Da3Ba58D421dB3d8",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 101,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 187,
       "catalogUsd": 0.005,
       "lastLiveUsd": 0.005,
       "minLiveUsd": 0.005,
@@ -191,7 +191,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.agents-trust.com/recommend": {
       "url": "https://api.agents-trust.com/recommend",
@@ -199,10 +199,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x96368628b679a459FE69815bacCa5CB0232AC397",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 480,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 419,
       "catalogUsd": 0.01,
       "lastLiveUsd": 0.01,
       "minLiveUsd": 0.01,
@@ -210,7 +210,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://blockrun.ai/api/v1/chat/completions": {
       "url": "https://blockrun.ai/api/v1/chat/completions",
@@ -218,10 +218,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0xe9030014F5DAe217d0A152f02A043567b16c1aBf",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 353,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 322,
       "catalogUsd": 0.002,
       "lastLiveUsd": 0.002,
       "minLiveUsd": 0.002,
@@ -229,7 +229,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402.telnyx.com/v1/chat/completions/_t/deepseek-v4.1-flash": {
       "url": "https://x402.telnyx.com/v1/chat/completions/_t/deepseek-v4.1-flash",
@@ -237,18 +237,18 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x19a78B27a28eD93C3c914878bde7f2f843AfAEa8",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 379,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 300,
       "catalogUsd": 0.002,
       "lastLiveUsd": 0.013389,
       "minLiveUsd": 0.013389,
       "maxLiveUsd": 0.013389,
-      "baitAndSwitchCount": 1,
+      "baitAndSwitchCount": 2,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://cheaptokens.ai/api/buy": {
       "url": "https://cheaptokens.ai/api/buy",
@@ -256,18 +256,18 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x213c8d7434E2ae7AA1C392767c5120778D413215",
       "network": "eip155:8453",
-      "observations": 1,
+      "observations": 2,
       "valid402Count": 0,
       "officialBaseUsdcCount": 0,
-      "emaLatencyMs": 322,
+      "emaLatencyMs": 279,
       "catalogUsd": 1,
       "lastLiveUsd": null,
       "minLiveUsd": null,
       "maxLiveUsd": null,
       "baitAndSwitchCount": 0,
-      "consecutiveFailures": 1,
+      "consecutiveFailures": 2,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402.tbs-digital.com/weather/current": {
       "url": "https://x402.tbs-digital.com/weather/current",
@@ -275,10 +275,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0xd6fCE15298Fc9D60f867d9455D497177Da9BFB0a",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 962,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 832,
       "catalogUsd": 0.002,
       "lastLiveUsd": 0.002,
       "minLiveUsd": 0.002,
@@ -286,7 +286,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://www.blockchainiq.co/api/x402/v1/brief": {
       "url": "https://www.blockchainiq.co/api/x402/v1/brief",
@@ -294,10 +294,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x617dA9383fbA67e86137BC4924b8b7E400fB7C9e",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 328,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 307,
       "catalogUsd": 0.01,
       "lastLiveUsd": 0.01,
       "minLiveUsd": 0.01,
@@ -305,7 +305,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://skycast.clawca.sh/weather": {
       "url": "https://skycast.clawca.sh/weather",
@@ -313,10 +313,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x9acfDC5A3D6Bfbb127615751E0F0e44014E32abF",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 339,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 347,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -324,7 +324,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://agi.apify.com/protocols/x402/prepaid-tokens": {
       "url": "https://agi.apify.com/protocols/x402/prepaid-tokens",
@@ -332,10 +332,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x4aAbE17C239eF71c3A26bA7C2b3e0AeBbfC1DF26",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 663,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 501,
       "catalogUsd": 1,
       "lastLiveUsd": 1,
       "minLiveUsd": 1,
@@ -343,7 +343,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://crypto.apitoll.cloud/v1/crypto/price": {
       "url": "https://crypto.apitoll.cloud/v1/crypto/price",
@@ -351,10 +351,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x3dA40A9aD36640a2C0F533BAC368490095574664",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 834,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 722,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -362,7 +362,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://glim.sh/api/v1/twitter/search": {
       "url": "https://glim.sh/api/v1/twitter/search",
@@ -370,10 +370,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0xC751344Ee09B5159160173F77D4a1169bCd386A1",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 867,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 735,
       "catalogUsd": 0.005,
       "lastLiveUsd": 0.005,
       "minLiveUsd": 0.005,
@@ -381,7 +381,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://stableupload.dev/api/upload": {
       "url": "https://stableupload.dev/api/upload",
@@ -389,18 +389,18 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x06dFF3c8380b5D1799874adA903fc3422882FD6f",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 442,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 387,
       "catalogUsd": 0.005,
       "lastLiveUsd": 2,
       "minLiveUsd": 2,
       "maxLiveUsd": 2,
-      "baitAndSwitchCount": 1,
+      "baitAndSwitchCount": 2,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://pro-api.coingecko.com/api/v3/x402/onchain/search/pools": {
       "url": "https://pro-api.coingecko.com/api/v3/x402/onchain/search/pools",
@@ -408,10 +408,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 290,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 247,
       "catalogUsd": 0.005,
       "lastLiveUsd": 0.005,
       "minLiveUsd": 0.005,
@@ -419,7 +419,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://laso.finance/auth": {
       "url": "https://laso.finance/auth",
@@ -427,10 +427,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 363,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 356,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -438,7 +438,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402tap.com/api/weather": {
       "url": "https://x402tap.com/api/weather",
@@ -446,10 +446,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0xB810B599bc730Aa85800BABe7f5d160524322C86",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 420,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 354,
       "catalogUsd": 0.01,
       "lastLiveUsd": 0.01,
       "minLiveUsd": 0.01,
@@ -457,7 +457,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://stableenrich.dev/api/fullenrich/people-search": {
       "url": "https://stableenrich.dev/api/fullenrich/people-search",
@@ -465,10 +465,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x325bdF6F7efAB24a2210c48c1b64cAb2eAe1d430",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 583,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 491,
       "catalogUsd": 0.15,
       "lastLiveUsd": 0.15,
       "minLiveUsd": 0.15,
@@ -476,7 +476,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://edgar.apitoll.cloud/v1/edgar/filings": {
       "url": "https://edgar.apitoll.cloud/v1/edgar/filings",
@@ -484,10 +484,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x58BdAD5e654691aC5eD4631758f3d8DA00666B6c",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 845,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 747,
       "catalogUsd": 0.003,
       "lastLiveUsd": 0.003,
       "minLiveUsd": 0.003,
@@ -495,7 +495,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.bitrefill.com/x402/gift-cards/search": {
       "url": "https://api.bitrefill.com/x402/gift-cards/search",
@@ -503,10 +503,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 947,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 821,
       "catalogUsd": 0.002,
       "lastLiveUsd": 0.002,
       "minLiveUsd": 0.002,
@@ -514,7 +514,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.onesource.io/api/chain/erc20-balance": {
       "url": "https://api.onesource.io/api/chain/erc20-balance",
@@ -522,10 +522,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x52E29e0d2Aa49bfBfC548C0A9F2196F4aa51f3ea",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 1015,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 780,
       "catalogUsd": 0.003,
       "lastLiveUsd": 0.003,
       "minLiveUsd": 0.003,
@@ -533,7 +533,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.onesource.io/api/chain/block-number": {
       "url": "https://api.onesource.io/api/chain/block-number",
@@ -541,10 +541,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x52E29e0d2Aa49bfBfC548C0A9F2196F4aa51f3ea",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 987,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 730,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -552,7 +552,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://win.oneshotagent.com/v1/tools/search": {
       "url": "https://win.oneshotagent.com/v1/tools/search",
@@ -560,10 +560,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x9fb365E4E9385E2a39FeBAd70368267e6f571d9A",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 387,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 320,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -571,7 +571,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://twitter.use.x402atlas.com/search": {
       "url": "https://twitter.use.x402atlas.com/search",
@@ -579,10 +579,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x51D577C8CBB8b3fB1BA0CE31c7923cC27a07F78B",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 691,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 536,
       "catalogUsd": 0.005,
       "lastLiveUsd": 0.005,
       "minLiveUsd": 0.005,
@@ -590,7 +590,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://vibesprings.net/api/price/btc-usd": {
       "url": "https://vibesprings.net/api/price/btc-usd",
@@ -598,10 +598,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x38C063312719220c676E988f0DEE14B4ec0e44C8",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 326,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 343,
       "catalogUsd": 0.002,
       "lastLiveUsd": 0.002,
       "minLiveUsd": 0.002,
@@ -609,7 +609,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402.clashofcoins.com/x402/cheap-health": {
       "url": "https://x402.clashofcoins.com/x402/cheap-health",
@@ -617,10 +617,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x8b29DABD6fBb5A09DAcbC7978eaed66A8540721d",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 143,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 130,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -628,7 +628,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://web.cyberwarex.com/fetch": {
       "url": "https://web.cyberwarex.com/fetch",
@@ -636,10 +636,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x058D0Cc5CC97e61e8A9f38D6d6365bce525921B2",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 856,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 781,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -647,7 +647,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.kadec0.xyz/v1/token-price": {
       "url": "https://api.kadec0.xyz/v1/token-price",
@@ -655,10 +655,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0x4df66B6c140778fe0717880A7c6dDE5Ea53AcDeA",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 318,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 281,
       "catalogUsd": 0.02,
       "lastLiveUsd": 0.02,
       "minLiveUsd": 0.02,
@@ -666,7 +666,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.402rates.com/v1/ping": {
       "url": "https://api.402rates.com/v1/ping",
@@ -674,10 +674,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0xf567Cfe0FDb87A1D6Ca330e3f30f0D3DA0F7cb98",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 846,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 781,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -685,7 +685,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://websearch.use.x402atlas.com/search": {
       "url": "https://websearch.use.x402atlas.com/search",
@@ -693,10 +693,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "GET",
       "payTo": "0xF752eEB75d3Bea24AA867ad93bfd8EF5a2F431B9",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 615,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 487,
       "catalogUsd": 0.01,
       "lastLiveUsd": 0.01,
       "minLiveUsd": 0.01,
@@ -704,7 +704,7 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://api.exa.ai/contents": {
       "url": "https://api.exa.ai/contents",
@@ -712,10 +712,10 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "method": "POST",
       "payTo": "0x6d6E695b09861467c7d462f5AAF31cF3540B9192",
       "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 464,
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 349,
       "catalogUsd": 0.001,
       "lastLiveUsd": 0.001,
       "minLiveUsd": 0.001,
@@ -723,7 +723,102 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "baitAndSwitchCount": 0,
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "https://api.clawfetch.ai/fetch": {
+      "url": "https://api.clawfetch.ai/fetch",
+      "origin": "https://api.clawfetch.ai",
+      "method": "POST",
+      "payTo": "0xc2afB91833f4dE19542A025872C6085cC29185eB",
+      "network": "eip155:8453",
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 733,
+      "catalogUsd": 0.001,
+      "lastLiveUsd": 0.001,
+      "minLiveUsd": 0.001,
+      "maxLiveUsd": 0.001,
+      "baitAndSwitchCount": 0,
+      "consecutiveFailures": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "https://api.gondola-ai.com/v1/chat/completions": {
+      "url": "https://api.gondola-ai.com/v1/chat/completions",
+      "origin": "https://api.gondola-ai.com",
+      "method": "POST",
+      "payTo": "0x8180A3CB090815D50dE7D786fA98f4a908E70cD0",
+      "network": "eip155:8453",
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 628,
+      "catalogUsd": 0.01,
+      "lastLiveUsd": 0.01,
+      "minLiveUsd": 0.01,
+      "maxLiveUsd": 0.01,
+      "baitAndSwitchCount": 0,
+      "consecutiveFailures": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "https://api.hyperextend.xyz/v1/candles/BTC/1m/latest": {
+      "url": "https://api.hyperextend.xyz/v1/candles/BTC/1m/latest",
+      "origin": "https://api.hyperextend.xyz",
+      "method": "GET",
+      "payTo": "0x548fC289526ab2F0391D562a723cdA64Bbf1abc4",
+      "network": "eip155:8453",
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 935,
+      "catalogUsd": 0.002,
+      "lastLiveUsd": 0.002,
+      "minLiveUsd": 0.002,
+      "maxLiveUsd": 0.002,
+      "baitAndSwitchCount": 0,
+      "consecutiveFailures": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "https://theartillerist.com/api/v1/x402-trial": {
+      "url": "https://theartillerist.com/api/v1/x402-trial",
+      "origin": "https://theartillerist.com",
+      "method": "GET",
+      "payTo": "0xf69586f5E0e5B3b105A1937364D8B299877c9735",
+      "network": "eip155:8453",
+      "observations": 2,
+      "valid402Count": 2,
+      "officialBaseUsdcCount": 2,
+      "emaLatencyMs": 636,
+      "catalogUsd": 0.001,
+      "lastLiveUsd": 0.001,
+      "minLiveUsd": 0.001,
+      "maxLiveUsd": 0.001,
+      "baitAndSwitchCount": 0,
+      "consecutiveFailures": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "https://proxy.aproxpay.com/v1/session": {
+      "url": "https://proxy.aproxpay.com/v1/session",
+      "origin": "https://proxy.aproxpay.com",
+      "method": "POST",
+      "payTo": "0xcE48d4C2914C9E22A920883622cC04b1f6a5856c",
+      "network": "eip155:8453",
+      "observations": 1,
+      "valid402Count": 1,
+      "officialBaseUsdcCount": 1,
+      "emaLatencyMs": 416,
+      "catalogUsd": 0.05,
+      "lastLiveUsd": 0.05,
+      "minLiveUsd": 0.05,
+      "maxLiveUsd": 0.05,
+      "baitAndSwitchCount": 0,
+      "consecutiveFailures": 0,
+      "firstSeenUtc": "2026-11-29T20:21:11.303Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "https://x402.asterpay.io/v1/agent/deep-analysis/:address": {
       "url": "https://x402.asterpay.io/v1/agent/deep-analysis/:address",
@@ -743,393 +838,326 @@ export const REPUTATION_SNAPSHOT: ReputationSnapshot = {
       "consecutiveFailures": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
       "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "https://api.clawfetch.ai/fetch": {
-      "url": "https://api.clawfetch.ai/fetch",
-      "origin": "https://api.clawfetch.ai",
-      "method": "POST",
-      "payTo": "0xc2afB91833f4dE19542A025872C6085cC29185eB",
-      "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 867,
-      "catalogUsd": 0.001,
-      "lastLiveUsd": 0.001,
-      "minLiveUsd": 0.001,
-      "maxLiveUsd": 0.001,
-      "baitAndSwitchCount": 0,
-      "consecutiveFailures": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "https://api.gondola-ai.com/v1/chat/completions": {
-      "url": "https://api.gondola-ai.com/v1/chat/completions",
-      "origin": "https://api.gondola-ai.com",
-      "method": "POST",
-      "payTo": "0x8180A3CB090815D50dE7D786fA98f4a908E70cD0",
-      "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 691,
-      "catalogUsd": 0.01,
-      "lastLiveUsd": 0.01,
-      "minLiveUsd": 0.01,
-      "maxLiveUsd": 0.01,
-      "baitAndSwitchCount": 0,
-      "consecutiveFailures": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "https://api.hyperextend.xyz/v1/candles/BTC/1m/latest": {
-      "url": "https://api.hyperextend.xyz/v1/candles/BTC/1m/latest",
-      "origin": "https://api.hyperextend.xyz",
-      "method": "GET",
-      "payTo": "0x548fC289526ab2F0391D562a723cdA64Bbf1abc4",
-      "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 1094,
-      "catalogUsd": 0.002,
-      "lastLiveUsd": 0.002,
-      "minLiveUsd": 0.002,
-      "maxLiveUsd": 0.002,
-      "baitAndSwitchCount": 0,
-      "consecutiveFailures": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "https://theartillerist.com/api/v1/x402-trial": {
-      "url": "https://theartillerist.com/api/v1/x402-trial",
-      "origin": "https://theartillerist.com",
-      "method": "GET",
-      "payTo": "0xf69586f5E0e5B3b105A1937364D8B299877c9735",
-      "network": "eip155:8453",
-      "observations": 1,
-      "valid402Count": 1,
-      "officialBaseUsdcCount": 1,
-      "emaLatencyMs": 721,
-      "catalogUsd": 0.001,
-      "lastLiveUsd": 0.001,
-      "minLiveUsd": 0.001,
-      "maxLiveUsd": 0.001,
-      "baitAndSwitchCount": 0,
-      "consecutiveFailures": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
     }
   },
   "wallets": {
     "0x17cd53c04d707ef0dd615ef56c633f02915a7905": {
       "payTo": "0x17cd53C04D707eF0Dd615EF56c633f02915a7905",
       "endpointCount": 2,
-      "totalObservations": 2,
-      "healthyCount": 2,
+      "totalObservations": 4,
+      "healthyCount": 4,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x589a2314a2e05f45e40c4823da3ba58d421db3d8": {
       "payTo": "0x589a2314a2E05F45e40C4823Da3Ba58D421dB3d8",
       "endpointCount": 2,
-      "totalObservations": 2,
-      "healthyCount": 2,
+      "totalObservations": 4,
+      "healthyCount": 4,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x7284d41b5b852f2bd4c99bdf95043d84452d299c": {
       "payTo": "0x7284D41b5b852F2bd4c99bDf95043D84452d299C",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x8b29dabd6fbb5a09dacbc7978eaed66a8540721d": {
       "payTo": "0x8b29DABD6fBb5A09DAcbC7978eaed66A8540721d",
       "endpointCount": 2,
-      "totalObservations": 2,
-      "healthyCount": 2,
+      "totalObservations": 4,
+      "healthyCount": 4,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x6d6e695b09861467c7d462f5aaf31cf3540b9192": {
       "payTo": "0x6d6E695b09861467c7d462f5AAF31cF3540B9192",
       "endpointCount": 2,
-      "totalObservations": 2,
-      "healthyCount": 2,
+      "totalObservations": 4,
+      "healthyCount": 4,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x96368628b679a459fe69815bacca5cb0232ac397": {
       "payTo": "0x96368628b679a459FE69815bacCa5CB0232AC397",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0xe9030014f5dae217d0a152f02a043567b16c1abf": {
-      "payTo": "0xe9030014F5DAe217d0A152f02A043567b16c1aBf",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x19a78b27a28ed93c3c914878bde7f2f843afaea8": {
-      "payTo": "0x19a78B27a28eD93C3c914878bde7f2f843AfAEa8",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 1,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x213c8d7434e2ae7aa1c392767c5120778d413215": {
-      "payTo": "0x213c8d7434E2ae7AA1C392767c5120778D413215",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 0,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0xd6fce15298fc9d60f867d9455d497177da9bfb0a": {
-      "payTo": "0xd6fCE15298Fc9D60f867d9455D497177Da9BFB0a",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x617da9383fba67e86137bc4924b8b7e400fb7c9e": {
-      "payTo": "0x617dA9383fbA67e86137BC4924b8b7E400fB7C9e",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x9acfdc5a3d6bfbb127615751e0f0e44014e32abf": {
-      "payTo": "0x9acfDC5A3D6Bfbb127615751E0F0e44014E32abF",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x4aabe17c239ef71c3a26ba7c2b3e0aebbfc1df26": {
-      "payTo": "0x4aAbE17C239eF71c3A26bA7C2b3e0AeBbfC1DF26",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x3da40a9ad36640a2c0f533bac368490095574664": {
-      "payTo": "0x3dA40A9aD36640a2C0F533BAC368490095574664",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0xc751344ee09b5159160173f77d4a1169bcd386a1": {
-      "payTo": "0xC751344Ee09B5159160173F77D4a1169bCd386A1",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x06dff3c8380b5d1799874ada903fc3422882fd6f": {
-      "payTo": "0x06dFF3c8380b5D1799874adA903fc3422882FD6f",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 1,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x110cdbba7fe6434ec4ce3464cc523942ad6fb784": {
-      "payTo": "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37": {
-      "payTo": "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0xb810b599bc730aa85800babe7f5d160524322c86": {
-      "payTo": "0xB810B599bc730Aa85800BABe7f5d160524322C86",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x325bdf6f7efab24a2210c48c1b64cab2eae1d430": {
-      "payTo": "0x325bdF6F7efAB24a2210c48c1b64cAb2eAe1d430",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x58bdad5e654691ac5ed4631758f3d8da00666b6c": {
-      "payTo": "0x58BdAD5e654691aC5eD4631758f3d8DA00666B6c",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x480cd46e6fade651a0437deadda53d5c8e7d846a": {
-      "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0x52e29e0d2aa49bfbfc548c0a9f2196f4aa51f3ea": {
-      "payTo": "0x52E29e0d2Aa49bfBfC548C0A9F2196F4aa51f3ea",
-      "endpointCount": 2,
       "totalObservations": 2,
       "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xe9030014f5dae217d0a152f02a043567b16c1abf": {
+      "payTo": "0xe9030014F5DAe217d0A152f02A043567b16c1aBf",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x19a78b27a28ed93c3c914878bde7f2f843afaea8": {
+      "payTo": "0x19a78B27a28eD93C3c914878bde7f2f843AfAEa8",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 2,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x213c8d7434e2ae7aa1c392767c5120778d413215": {
+      "payTo": "0x213c8d7434E2ae7AA1C392767c5120778D413215",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 0,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xd6fce15298fc9d60f867d9455d497177da9bfb0a": {
+      "payTo": "0xd6fCE15298Fc9D60f867d9455D497177Da9BFB0a",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x617da9383fba67e86137bc4924b8b7e400fb7c9e": {
+      "payTo": "0x617dA9383fbA67e86137BC4924b8b7E400fB7C9e",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x9acfdc5a3d6bfbb127615751e0f0e44014e32abf": {
+      "payTo": "0x9acfDC5A3D6Bfbb127615751E0F0e44014E32abF",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x4aabe17c239ef71c3a26ba7c2b3e0aebbfc1df26": {
+      "payTo": "0x4aAbE17C239eF71c3A26bA7C2b3e0AeBbfC1DF26",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x3da40a9ad36640a2c0f533bac368490095574664": {
+      "payTo": "0x3dA40A9aD36640a2C0F533BAC368490095574664",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xc751344ee09b5159160173f77d4a1169bcd386a1": {
+      "payTo": "0xC751344Ee09B5159160173F77D4a1169bCd386A1",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x06dff3c8380b5d1799874ada903fc3422882fd6f": {
+      "payTo": "0x06dFF3c8380b5D1799874adA903fc3422882FD6f",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 2,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x110cdbba7fe6434ec4ce3464cc523942ad6fb784": {
+      "payTo": "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37": {
+      "payTo": "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xb810b599bc730aa85800babe7f5d160524322c86": {
+      "payTo": "0xB810B599bc730Aa85800BABe7f5d160524322C86",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x325bdf6f7efab24a2210c48c1b64cab2eae1d430": {
+      "payTo": "0x325bdF6F7efAB24a2210c48c1b64cAb2eAe1d430",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x58bdad5e654691ac5ed4631758f3d8da00666b6c": {
+      "payTo": "0x58BdAD5e654691aC5eD4631758f3d8DA00666B6c",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x480cd46e6fade651a0437deadda53d5c8e7d846a": {
+      "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0x52e29e0d2aa49bfbfc548c0a9f2196f4aa51f3ea": {
+      "payTo": "0x52E29e0d2Aa49bfBfC548C0A9F2196F4aa51f3ea",
+      "endpointCount": 2,
+      "totalObservations": 4,
+      "healthyCount": 4,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x9fb365e4e9385e2a39febad70368267e6f571d9a": {
       "payTo": "0x9fb365E4E9385E2a39FeBAd70368267e6f571d9A",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x51d577c8cbb8b3fb1ba0ce31c7923cc27a07f78b": {
       "payTo": "0x51D577C8CBB8b3fB1BA0CE31c7923cC27a07F78B",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x38c063312719220c676e988f0dee14b4ec0e44c8": {
       "payTo": "0x38C063312719220c676E988f0DEE14B4ec0e44C8",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x058d0cc5cc97e61e8a9f38d6d6365bce525921b2": {
       "payTo": "0x058D0Cc5CC97e61e8A9f38D6d6365bce525921B2",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x4df66b6c140778fe0717880a7c6dde5ea53acdea": {
       "payTo": "0x4df66B6c140778fe0717880A7c6dDE5Ea53AcDeA",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0xf567cfe0fdb87a1d6ca330e3f30f0d3da0f7cb98": {
       "payTo": "0xf567Cfe0FDb87A1D6Ca330e3f30f0D3DA0F7cb98",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0xf752eeb75d3bea24aa867ad93bfd8ef5a2f431b9": {
       "payTo": "0xF752eEB75d3Bea24AA867ad93bfd8EF5a2F431B9",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
-    },
-    "0xd5f8481d8f25d3966d2010dbf9b47ffbdf745a9e": {
-      "payTo": "0xd5f8481D8F25d3966d2010DBf9B47fFbdf745A9E",
-      "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
-      "baitAndSwitchCount": 0,
-      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0xc2afb91833f4de19542a025872c6085cc29185eb": {
       "payTo": "0xc2afB91833f4dE19542A025872C6085cC29185eB",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x8180a3cb090815d50de7d786fa98f4a908e70cd0": {
       "payTo": "0x8180A3CB090815D50dE7D786fA98f4a908E70cD0",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0x548fc289526ab2f0391d562a723cda64bbf1abc4": {
       "payTo": "0x548fC289526ab2F0391D562a723cdA64Bbf1abc4",
       "endpointCount": 1,
-      "totalObservations": 1,
-      "healthyCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
       "baitAndSwitchCount": 0,
       "firstSeenUtc": "2026-11-29T10:52:29.602Z",
-      "lastSeenUtc": "2026-11-29T10:52:29.602Z"
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
     },
     "0xf69586f5e0e5b3b105a1937364d8b299877c9735": {
       "payTo": "0xf69586f5E0e5B3b105A1937364D8B299877c9735",
+      "endpointCount": 1,
+      "totalObservations": 2,
+      "healthyCount": 2,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T10:52:29.602Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xce48d4c2914c9e22a920883622cc04b1f6a5856c": {
+      "payTo": "0xcE48d4C2914C9E22A920883622cC04b1f6a5856c",
+      "endpointCount": 1,
+      "totalObservations": 1,
+      "healthyCount": 1,
+      "baitAndSwitchCount": 0,
+      "firstSeenUtc": "2026-11-29T20:21:11.303Z",
+      "lastSeenUtc": "2026-11-29T20:21:11.303Z"
+    },
+    "0xd5f8481d8f25d3966d2010dbf9b47ffbdf745a9e": {
+      "payTo": "0xd5f8481D8F25d3966d2010DBf9B47fFbdf745A9E",
       "endpointCount": 1,
       "totalObservations": 1,
       "healthyCount": 1,
