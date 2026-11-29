@@ -1,0 +1,47 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "operation": {
+        "type": "string",
+        "title": "Operation",
+        "description": "Executed deterministic operation name"
+      },
+      "chargedEvent": {
+        "type": "string",
+        "title": "Charged Event",
+        "description": "Pay-Per-Event billing event name"
+      },
+      "result": {
+        "type": "object",
+        "title": "Result",
+        "description": "Structured deterministic verification or calculation payload"
+      },
+      "executedAtUtc": {
+        "type": "string",
+        "title": "Executed At (UTC)",
+        "description": "ISO-8601 UTC execution timestamp"
+      }
+    },
+    "required": ["operation", "result", "executedAtUtc"]
+  },
+  "views": {
+    "overview": {
+      "title": "Verification Results",
+      "transformation": {
+        "fields": ["operation", "chargedEvent", "executedAtUtc", "result"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "operation": { "label": "Operation", "format": "text" },
+          "chargedEvent": { "label": "Event", "format": "text" },
+          "executedAtUtc": { "label": "Executed At (UTC)", "format": "date" },
+          "result": { "label": "Result", "format": "object" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+name: Foundry Weekly Autonomous Pulse & Natural Selection Audit
+
+on:
+  schedule:
+    # Every Monday 00:00 UTC (09:00 JST)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+jobs:
+  weekly-pulse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Live Pulse & Natural Selection Audit
+        env:
+          FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
+          ICP_ORACLE_URL: https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+        run: |
+          node scripts/foundry-pulse.mjs > pulse-report.json
+          echo "## Foundry Weekly Pulse Report" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat pulse-report.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

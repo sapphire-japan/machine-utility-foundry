@@ -1,0 +1,15 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schema/server.json",
+  "name": "dev.workers.meritoriousmatrix00/machine-utility-foundry",
+  "title": "Machine Utility Foundry (Deterministic Verifier, Policy Guardrail & ICP Oracle)",
+  "version": "0.2.0",
+  "description": "Deterministic, LLM-free verification, pre-action policy & injection guardrails, OpenAPI 3.x breaking-change auditing, DAG/schedule constraint solvers, exact BigInt financial math, and tamper-proof Internet Computer (ICP) on-chain attestation utilities for autonomous AI agents.",
+  "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+  "remotes": [
+    {
+      "transport": "http",
+      "type": "streamable-http",
+      "url": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/mcp"
+    }
+  ]
+}

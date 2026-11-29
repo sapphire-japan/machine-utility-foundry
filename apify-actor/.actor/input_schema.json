@@ -1,0 +1,39 @@
+{
+  "title": "Deterministic Verifier, Guardrail & Solver Input (10 Operations)",
+  "description": "Invoke 10 deterministic, LLM-free verification, policy guardrail, OpenAPI breaking-change diff, DAG/schedule constraint solver, exact BigInt math, or IC Mainnet on-chain attestation tools for AI agents.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "operation": {
+      "title": "Operation",
+      "type": "string",
+      "description": "Deterministic operation: validate_schema | validate_cron | validate_ledger | allocate_proportional | attest_artifact | guard_policy | diff_breaking_openapi | solve_task_dag | solve_schedule_windows | attest_compliance_bundle",
+      "enum": [
+        "validate_schema",
+        "validate_cron",
+        "validate_ledger",
+        "allocate_proportional",
+        "attest_artifact",
+        "guard_policy",
+        "diff_breaking_openapi",
+        "solve_task_dag",
+        "solve_schedule_windows",
+        "attest_compliance_bundle"
+      ],
+      "default": "validate_cron",
+      "editor": "select"
+    },
+    "params": {
+      "title": "Operation Parameters (JSON)",
+      "type": "object",
+      "description": "JSON input object for the selected operation.",
+      "prefill": {
+        "expression": "0 9 * * MON-FRI",
+        "fromIso": "2026-11-29T00:00:00Z",
+        "count": 5
+      },
+      "editor": "json"
+    }
+  },
+  "required": ["operation", "params"]
+}

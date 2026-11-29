@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "machine-utility-foundry",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "X402_NETWORK": "eip155:8453",
+    "X402_FACILITATOR_URL": "https://facilitator.payai.network",
+    "X402_ENABLED": "true",
+    "PRICE_VALIDATE_SCHEMA": "$0.005",
+    "PRICE_VALIDATE_CRON": "$0.002",
+    "PRICE_VALIDATE_LEDGER": "$0.005",
+    "PRICE_ATTEST_ARTIFACT": "$0.01",
+    "PRICE_GUARD_POLICY": "$0.01",
+    "PRICE_DIFF_OPENAPI": "$0.02",
+    "PRICE_SOLVE_DAG": "$0.02",
+    "PRICE_SOLVE_SCHEDULE": "$0.01",
+    "PRICE_ATTEST_BUNDLE": "$0.05",
+    "PRICE_BUDGET_GUARD": "$0.015",
+    "ICP_ORACLE_BASE_URL": "https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io"
+  }
+}

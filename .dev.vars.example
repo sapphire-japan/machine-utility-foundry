@@ -1,0 +1,26 @@
+# Copy this file to .dev.vars for local testing (NEVER commit .dev.vars)
+# Public Base (EVM) wallet address ONLY (0x...). NEVER put private keys here.
+EVM_PAY_TO=0x0000000000000000000000000000000000000000
+
+# Set to "false" ONLY for local functional testing without x402 payment headers.
+# Always keep "true" in production (wrangler.jsonc).
+X402_ENABLED=false
+
+# Network: "eip155:84532" (Base Sepolia testnet) or "eip155:8453" (Base Mainnet)
+X402_NETWORK=eip155:84532
+
+# Facilitator URL:
+# - Testnet: https://x402.org/facilitator
+# - Mainnet (CDP): https://api.cdp.coinbase.com/platform/v2/x402 (requires CDP_API_KEY_ID & CDP_API_KEY_SECRET)
+# - Mainnet (PayAI public): https://facilitator.payai.network
+X402_FACILITATOR_URL=https://x402.org/facilitator
+
+# Optional: Only needed if using Coinbase CDP mainnet facilitator
+# CDP_API_KEY_ID=
+# CDP_API_KEY_SECRET=
+
+# Optional: Paste your new ICP Caffeine canister URL once published (Step 2)
+# Example: https://<canister-id>.icp0.io
+ICP_ORACLE_BASE_URL=
+# Optional shared secret header between Cloudflare Worker and your ICP Caffeine canister
+ICP_ORACLE_SHARED_SECRET=

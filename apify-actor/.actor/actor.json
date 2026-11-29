@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "machine-utility-foundry-verifier",
+  "title": "Deterministic AI Agent Verifier & Exact Math Oracle (MCP + PPE)",
+  "description": "Zero-LLM deterministic verification suite for AI agents: JSON Schema Draft 2020-12 validation with LLM repair hints, exact 5-field UTC Cron scheduling, zero-float BigInt double-entry ledger & Hamilton proportional allocation, plus optional tamper-proof ICP on-chain attestation.",
+  "version": "0.1",
+  "buildTag": "latest",
+  "minMemoryMbytes": 128,
+  "maxMemoryMbytes": 512,
+  "input": "./input_schema.json",
+  "output": "./output_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "dockerfile": "../Dockerfile"
+}
