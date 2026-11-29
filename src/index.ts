@@ -42,6 +42,7 @@ import {
   probeX402Counterparty,
   type CounterpartyProbeRequest,
 } from "./engines/x402Counterparty.js";
+import { REPUTATION_SNAPSHOT } from "./data/reputationSnapshot.js";
 import {
   runEvmPreflightGuard,
   type EvmPreflightRequest,
@@ -787,6 +788,100 @@ function buildApp() {
     return c.json(telemetry.getIsolateDiagnosticSummary());
   });
 
+  // Admin-authenticated ICP Reputation Snapshot Anchor (used by 6h autonomous crawler)
+  app.post("/admin/reputation-anchor", async (c) => {
+    const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
+    if (!expected) {
+      return c.json({ error: "ADMIN_METRICS_SECRET is not configured" }, 503);
+    }
+    const headerSecret = c.req.header("x-admin-secret")?.trim();
+    const bearer = c.req.header("authorization")?.replace(/^Bearer\s+/i, "").trim();
+    const supplied = headerSecret || bearer || "";
+    if (!supplied || !(await sha256TimingSafeEqual(supplied, expected))) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    if (!c.env?.ICP_ORACLE_BASE_URL?.trim()) {
+      return c.json({ error: "ICP_ORACLE_BASE_URL is not configured" }, 503);
+    }
+
+    let body: {
+      snapshotSha256?: string;
+      endpointCount?: number;
+      walletCount?: number;
+      totalObservationsCum?: number;
+      updatedAtUtc?: string;
+    };
+    try {
+      body = await readBoundedJson(c.req.raw, 16 * 1024, 6);
+    } catch {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    if (
+      !body ||
+      typeof body.snapshotSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(body.snapshotSha256)
+    ) {
+      return c.json({ error: "Valid 64-hex snapshotSha256 is required" }, 400);
+    }
+
+    const origin = new URL(c.req.url).origin;
+    try {
+      const receipt = await attestArtifact(
+        {
+          agentId: "foundry-reputation-crawler",
+          artifactType: "x402-reputation-ledger-v1",
+          payload: {
+            snapshotSha256: body.snapshotSha256,
+            endpointCount: Number(body.endpointCount ?? 0),
+            walletCount: Number(body.walletCount ?? 0),
+            totalObservationsCum: Number(body.totalObservationsCum ?? 0),
+            updatedAtUtc: String(body.updatedAtUtc ?? new Date().toISOString()),
+          },
+          policyVersion: "reputation-v1",
+        },
+        {
+          icpOracleBaseUrl: c.env.ICP_ORACLE_BASE_URL,
+          icpSharedSecret: c.env.ICP_ORACLE_SHARED_SECRET,
+          publicOrigin: origin,
+          schemaSha256Override: body.snapshotSha256,
+        },
+      );
+      return c.json(receipt, 200);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "ICP anchor failed" },
+        502,
+      );
+    }
+  });
+
+  // Public Cached Reputation Ledger Summary (discovery magnet -> funnels to paid $0.01 oracle)
+  app.get("/v1/oracle/reputation-stats", (c) => {
+    const origin = new URL(c.req.url).origin;
+    c.header("Cache-Control", "public, max-age=1800");
+    return c.json({
+      service: "machine-utility-foundry-reputation-ledger",
+      schemaVersion: REPUTATION_SNAPSHOT.schemaVersion,
+      updatedAtUtc: REPUTATION_SNAPSHOT.updatedAtUtc,
+      totalSweeps: REPUTATION_SNAPSHOT.totalSweeps,
+      totalObservationsCum: REPUTATION_SNAPSHOT.totalObservationsCum,
+      trackedEndpoints: REPUTATION_SNAPSHOT.endpointCount,
+      trackedMerchantWallets: REPUTATION_SNAPSHOT.walletCount,
+      snapshotSha256: REPUTATION_SNAPSHOT.snapshotSha256,
+      icpAnchorReceiptId: REPUTATION_SNAPSHOT.icpAnchorReceiptId,
+      icpVerifyUrl: REPUTATION_SNAPSHOT.icpAnchorReceiptId
+        ? `${origin}/v1/verify/${encodeURIComponent(REPUTATION_SNAPSHOT.icpAnchorReceiptId)}`
+        : null,
+      paidQueryEndpoint: {
+        method: "POST",
+        url: `${origin}/v1/oracle/x402-counterparty`,
+        price: getPrices(c.env).x402Oracle,
+        network: c.env?.X402_NETWORK || "eip155:8453",
+      },
+    });
+  });
+
   // Public Cached ICP Receipt Verification Proxy
   app.get("/v1/verify/:receiptId", async (c) => {
     const receiptId = c.req.param("receiptId");
@@ -836,11 +931,14 @@ function buildApp() {
     }
   });
 
-  // 2. Live x402 Counterparty Trust & Liveness Oracle ($0.01)
+  // 2. Stateful x402 Counterparty Trust & Reputation Oracle ($0.01)
   app.post("/v1/oracle/x402-counterparty", async (c) => {
     const body = c.get("parsedBody") as CounterpartyProbeRequest;
-    const selfOriginHost = new URL(c.req.url).hostname;
-    const res = await probeX402Counterparty(body, { selfOriginHost });
+    const reqUrl = new URL(c.req.url);
+    const res = await probeX402Counterparty(body, {
+      selfOriginHost: reqUrl.hostname,
+      publicOrigin: reqUrl.origin,
+    });
     return c.json(res, 200);
   });
 

@@ -5,18 +5,19 @@ import {
   type SsrfCheckOptions,
 } from "../security.js";
 import { canonicalHash } from "./canonical.js";
+import {
+  REPUTATION_SNAPSHOT,
+  type ReputationSnapshot,
+} from "../data/reputationSnapshot.js";
 
 /**
- * Hardened Killer Engine 1 ($0.01): Live x402 Counterparty Trust & Liveness Oracle.
+ * Hardened Killer Engine 1 ($0.01): Stateful x402 Counterparty Trust & Reputation Oracle.
  *
- * Security fixes from Red-Team v2 Audit:
- *  1. Bounded response stream reader (`readBoundedText` 64 KB cap) defeats 200 MB
- *     malicious HTTP 402 body memory bombs that previously OOM-crashed Worker isolates.
- *  2. Full async SSRF + DNS-rebinding protection (`assertSafePublicHttpsUrlAsync`)
- *     blocking `.icp0.io`, `.ic0.app`, `.caffeine.xyz`, self-origin loops, non-443
- *     ports, wildcard DNS services (`nip.io` etc.), and private A/AAAA resolutions.
- *  3. Multi-chain `accepts[]` scanning: evaluates all entries in `accepts` and selects
- *     official Base Mainnet USDC even when listed after Solana or other networks.
+ * Combines:
+ *  1. Live real-time probe (SSRF/DNS-rebinding safe, 64 KB bounded stream, multi-chain accepts)
+ *  2. Accumulated ICP-anchored time-series Reputation Ledger (historical 402 uptime,
+ *     EMA latency, Bazaar advertised-vs-live price bait-and-switch detection, historical
+ *     price spike anomalies, and merchant `payTo` wallet track record).
  */
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -26,12 +27,38 @@ export interface CounterpartyProbeRequest {
   targetUrl: string;
   method?: "GET" | "POST";
   maxAcceptableUsd?: number;
+  catalogQuotedUsd?: number;
 }
 
 export interface CounterpartyFinding {
   code: string;
   severity: "CRITICAL" | "WARN" | "INFO";
   message: string;
+}
+
+export interface HistoricalReputationSummary {
+  knownEndpoint: boolean;
+  knownMerchantWallet: boolean;
+  endpointObservations: number;
+  endpointUptime402Rate: number | null;
+  endpointEmaLatencyMs: number | null;
+  firstSeenUtc: string | null;
+  lastSeenUtc: string | null;
+  catalogAdvertisedUsd: number | null;
+  historicalMinUsd: number | null;
+  historicalMaxUsd: number | null;
+  baitAndSwitchDetected: boolean;
+  priceSpikeDetected: boolean;
+  merchantWalletEndpoints: number;
+  merchantHealthyRate: number | null;
+  ledgerProof: {
+    updatedAtUtc: string;
+    trackedEndpoints: number;
+    trackedWallets: number;
+    snapshotSha256: string;
+    icpAnchorReceiptId: string | null;
+    verifyUrl: string | null;
+  };
 }
 
 export interface CounterpartyProbeResult {
@@ -51,9 +78,26 @@ export interface CounterpartyProbeResult {
     hasBazaarSchema: boolean;
   };
   hasWellKnownX402: boolean;
+  historicalReputation: HistoricalReputationSummary;
   findings: CounterpartyFinding[];
   probeSha256: string;
   probedAtUtc: string;
+}
+
+export interface CounterpartyOracleOptions extends SsrfCheckOptions {
+  publicOrigin?: string;
+  snapshotOverride?: ReputationSnapshot;
+}
+
+export function normalizeEndpointLookupKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.protocol}//${u.hostname.toLowerCase()}${cleanPath}${u.search}`;
+  } catch {
+    return rawUrl.trim();
+  }
 }
 
 async function fetchWithTimeout(
@@ -79,7 +123,6 @@ function selectPreferredAcceptEntry(
   );
   if (entries.length === 0) return undefined;
 
-  // Prefer official Base Mainnet USDC entry if the endpoint supports multi-chain accepts
   const baseOfficial = entries.find((e) => {
     const net = typeof e.network === "string" ? e.network.toLowerCase() : "";
     const asset = typeof e.asset === "string" ? e.asset.toLowerCase() : "";
@@ -94,17 +137,51 @@ function selectPreferredAcceptEntry(
   return anyBase ?? entries[0];
 }
 
+function buildEmptyHistorical(
+  ledger: ReputationSnapshot,
+  publicOrigin?: string,
+): HistoricalReputationSummary {
+  const originBase = (publicOrigin || "https://machine-utility-foundry.meritoriousmatrix00.workers.dev").replace(/\/+$/, "");
+  return {
+    knownEndpoint: false,
+    knownMerchantWallet: false,
+    endpointObservations: 0,
+    endpointUptime402Rate: null,
+    endpointEmaLatencyMs: null,
+    firstSeenUtc: null,
+    lastSeenUtc: null,
+    catalogAdvertisedUsd: null,
+    historicalMinUsd: null,
+    historicalMaxUsd: null,
+    baitAndSwitchDetected: false,
+    priceSpikeDetected: false,
+    merchantWalletEndpoints: 0,
+    merchantHealthyRate: null,
+    ledgerProof: {
+      updatedAtUtc: ledger.updatedAtUtc,
+      trackedEndpoints: ledger.endpointCount,
+      trackedWallets: ledger.walletCount,
+      snapshotSha256: ledger.snapshotSha256,
+      icpAnchorReceiptId: ledger.icpAnchorReceiptId,
+      verifyUrl: ledger.icpAnchorReceiptId
+        ? `${originBase}/v1/verify/${encodeURIComponent(ledger.icpAnchorReceiptId)}`
+        : null,
+    },
+  };
+}
+
 export async function probeX402Counterparty(
   req: CounterpartyProbeRequest,
-  ssrfOptions?: SsrfCheckOptions,
+  options?: CounterpartyOracleOptions,
 ): Promise<CounterpartyProbeResult> {
   const probedAtUtc = new Date().toISOString();
   const findings: CounterpartyFinding[] = [];
-  const method = req.method === "GET" ? "GET" : "POST";
+  const ledger = options?.snapshotOverride ?? REPUTATION_SNAPSHOT;
+  const historical = buildEmptyHistorical(ledger, options?.publicOrigin);
 
   let parsedUrl: URL;
   try {
-    parsedUrl = await assertSafePublicHttpsUrlAsync(req.targetUrl, ssrfOptions);
+    parsedUrl = await assertSafePublicHttpsUrlAsync(req.targetUrl, options);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Invalid target URL";
     findings.push({ code: "SSRF_OR_INVALID_URL", severity: "CRITICAL", message: msg });
@@ -130,11 +207,20 @@ export async function probeX402Counterparty(
         hasBazaarSchema: false,
       },
       hasWellKnownX402: false,
+      historicalReputation: historical,
       findings,
       probeSha256: sha256,
       probedAtUtc,
     };
   }
+
+  // Look up historical endpoint record first so we can auto-select the endpoint's known HTTP method
+  const lookupKey = normalizeEndpointLookupKey(parsedUrl.toString());
+  const epHistory = ledger.endpoints[lookupKey];
+  const method: "GET" | "POST" =
+    req.method === "GET" || req.method === "POST"
+      ? req.method
+      : epHistory?.method ?? "POST";
 
   let score = 0;
   let httpStatus: number | null = null;
@@ -149,7 +235,7 @@ export async function probeX402Counterparty(
   let hasBazaarSchema = false;
   let hasWellKnownX402 = false;
 
-  // 1. Live probe target endpoint
+  // 1. Live probe target endpoint (if default POST gets 404/405 and caller didn't force POST, auto-try GET!)
   const start = Date.now();
   let targetRes: Response | null = null;
   try {
@@ -158,6 +244,14 @@ export async function probeX402Counterparty(
       headers: method === "POST" ? { "Content-Type": "application/json" } : {},
       body: method === "POST" ? "{}" : undefined,
     });
+    if (
+      !req.method &&
+      method === "POST" &&
+      (targetRes.status === 405 || targetRes.status === 404)
+    ) {
+      await targetRes.body?.cancel().catch(() => {});
+      targetRes = await fetchWithTimeout(parsedUrl.toString(), { method: "GET" }, 3000);
+    }
     latencyMs = Date.now() - start;
     httpStatus = targetRes.status;
   } catch {
@@ -192,7 +286,6 @@ export async function probeX402Counterparty(
 
     let decoded: Record<string, unknown> | null = null;
     if (rawHeader) {
-      // Drain unread response body cleanly so underlying socket is released
       await targetRes.body?.cancel().catch(() => {});
       if (rawHeader.length > 65536) {
         findings.push({
@@ -214,7 +307,6 @@ export async function probeX402Counterparty(
         }
       }
     } else if (targetRes.status === 402) {
-      // Bounded stream read (64 KB hard cap) for x402 v1 body challenges — prevents OOM bombs!
       try {
         const txt = await readBoundedText(targetRes, 65536);
         decoded = JSON.parse(txt) as Record<string, unknown>;
@@ -258,8 +350,13 @@ export async function probeX402Counterparty(
 
         if (payTo && /^0x[a-fA-F0-9]{40}$/.test(payTo) && payTo.toLowerCase() !== ZERO_ADDRESS) {
           score += 15;
-        } else if (network && !network.startsWith("eip155:") && network !== "base" && payTo && payTo.length >= 20) {
-          // Non-EVM address (e.g. Solana base58) when endpoint is purely non-Base
+        } else if (
+          network &&
+          !network.startsWith("eip155:") &&
+          network !== "base" &&
+          payTo &&
+          payTo.length >= 20
+        ) {
           score += 10;
         } else {
           findings.push({
@@ -323,7 +420,7 @@ export async function probeX402Counterparty(
     }
   }
 
-  // 2. Check domain-level /.well-known/x402 manifest (cancelling unread body stream)
+  // 2. Check domain-level /.well-known/x402 manifest
   try {
     const wkRes = await fetchWithTimeout(
       `${parsedUrl.origin}/.well-known/x402`,
@@ -350,6 +447,106 @@ export async function probeX402Counterparty(
     });
   }
 
+  // 3. Enrich with ICP-Anchored Time-Series Reputation Ledger (Data Moat!)
+  if (epHistory) {
+    historical.knownEndpoint = true;
+    historical.endpointObservations = epHistory.observations;
+    historical.endpointUptime402Rate =
+      epHistory.observations > 0
+        ? Number((epHistory.valid402Count / epHistory.observations).toFixed(4))
+        : null;
+    historical.endpointEmaLatencyMs = epHistory.emaLatencyMs;
+    historical.firstSeenUtc = epHistory.firstSeenUtc;
+    historical.lastSeenUtc = epHistory.lastSeenUtc;
+    historical.catalogAdvertisedUsd = epHistory.catalogUsd;
+    historical.historicalMinUsd = epHistory.minLiveUsd;
+    historical.historicalMaxUsd = epHistory.maxLiveUsd;
+
+    if (
+      historical.endpointUptime402Rate !== null &&
+      epHistory.observations >= 2 &&
+      historical.endpointUptime402Rate < 0.5
+    ) {
+      score -= 15;
+      findings.push({
+        code: "HISTORICAL_CHRONIC_INSTABILITY",
+        severity: "WARN",
+        message: `Historical 402 uptime is only ${(historical.endpointUptime402Rate * 100).toFixed(1)}% across ${epHistory.observations} observations`,
+      });
+    } else if (
+      historical.endpointUptime402Rate !== null &&
+      historical.endpointUptime402Rate >= 0.95 &&
+      epHistory.baitAndSwitchCount === 0
+    ) {
+      score += 5;
+    }
+
+    if (
+      estimatedUsd !== null &&
+      epHistory.minLiveUsd !== null &&
+      epHistory.minLiveUsd > 0 &&
+      estimatedUsd > epHistory.minLiveUsd * 3
+    ) {
+      historical.priceSpikeDetected = true;
+      findings.push({
+        code: "HISTORICAL_PRICE_SPIKE",
+        severity: "CRITICAL",
+        message: `Live price ($${estimatedUsd}) spiked >3x above historical baseline ($${epHistory.minLiveUsd})`,
+      });
+    }
+  }
+
+  const refCatalogUsd =
+    typeof req.catalogQuotedUsd === "number"
+      ? req.catalogQuotedUsd
+      : epHistory?.catalogUsd ?? null;
+
+  if (
+    estimatedUsd !== null &&
+    refCatalogUsd !== null &&
+    refCatalogUsd >= 0 &&
+    estimatedUsd > refCatalogUsd * 1.05 + 0.000001
+  ) {
+    historical.baitAndSwitchDetected = true;
+    findings.push({
+      code: "BAZAAR_PRICE_BAIT_AND_SWITCH",
+      severity: "CRITICAL",
+      message: `Live 402 challenge demands $${estimatedUsd}, exceeding advertised Bazaar price ($${refCatalogUsd})`,
+    });
+  } else if (epHistory && epHistory.baitAndSwitchCount > 0) {
+    historical.baitAndSwitchDetected = true;
+    findings.push({
+      code: "PAST_BAIT_AND_SWITCH_RECORDED",
+      severity: "CRITICAL",
+      message: `Endpoint has ${epHistory.baitAndSwitchCount} recorded price bait-and-switch incident(s) in ledger`,
+    });
+  }
+
+  const walletKey = (payTo ?? epHistory?.payTo ?? "").toLowerCase();
+  const walletHistory = walletKey ? ledger.wallets[walletKey] : undefined;
+  if (walletHistory) {
+    historical.knownMerchantWallet = true;
+    historical.merchantWalletEndpoints = walletHistory.endpointCount;
+    historical.merchantHealthyRate =
+      walletHistory.totalObservations > 0
+        ? Number((walletHistory.healthyCount / walletHistory.totalObservations).toFixed(4))
+        : null;
+
+    if (walletHistory.baitAndSwitchCount > 0) {
+      findings.push({
+        code: "MERCHANT_WALLET_TAINTED",
+        severity: "CRITICAL",
+        message: `Merchant wallet ${walletHistory.payTo} has ${walletHistory.baitAndSwitchCount} bait-and-switch incident(s) across endpoints`,
+      });
+    } else if (
+      historical.merchantHealthyRate !== null &&
+      historical.merchantHealthyRate >= 0.9 &&
+      walletHistory.totalObservations >= 2
+    ) {
+      score += 5;
+    }
+  }
+
   const hasCritical = findings.some((f) => f.severity === "CRITICAL");
   const finalScore = Math.min(100, Math.max(0, hasCritical ? Math.min(score, 45) : score));
   const verdict: "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY" = hasCritical
@@ -365,6 +562,7 @@ export async function probeX402Counterparty(
     payTo,
     asset,
     amountAtomic,
+    ledgerSnapshotSha256: ledger.snapshotSha256,
     probedAtUtc,
   });
 
@@ -385,6 +583,7 @@ export async function probeX402Counterparty(
       hasBazaarSchema,
     },
     hasWellKnownX402,
+    historicalReputation: historical,
     findings,
     probeSha256,
     probedAtUtc,

@@ -346,6 +346,7 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- OpenAPI Spec: ${cfg.origin}/openapi.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
     `- MCP Hub & Paid Bridge: POST ${cfg.origin}/mcp (catalog + direct PAYMENT-SIGNATURE execution bridge)`,
+    `- Live Reputation Ledger Stats: GET ${cfg.origin}/v1/oracle/reputation-stats`,
     `- Public Receipt Verifier Proxy: GET ${cfg.origin}/v1/verify/{receiptId}`,
     "",
     "## Paid Endpoints (HTTP 402 -> 200 OK)",

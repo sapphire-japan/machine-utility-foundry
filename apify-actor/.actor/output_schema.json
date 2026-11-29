@@ -1,12 +1,12 @@
 {
   "actorOutputSchemaVersion": 1,
-  "title": "Deterministic Verifier & Exact Math Output",
-  "description": "Structured deterministic verification, exact BigInt calculation, or ICP on-chain attestation result returned in the default dataset.",
+  "title": "x402 Counterparty Trust, Base EVM Preflight & OpenAPI Audit Output",
+  "description": "Structured deterministic verdict, risk findings, trust score, or OpenAPI contract diff returned in the default dataset.",
   "properties": {
     "results": {
       "type": "string",
-      "title": "Verification Results Dataset",
-      "description": "JSON dataset containing the deterministic operation output, charged event, and UTC timestamp.",
+      "title": "Audit & Preflight Results Dataset",
+      "description": "JSON dataset containing the deterministic operation verdict, findings, charged event, and UTC timestamp.",
       "template": "{{links.apiDefaultDatasetUrl}}/items"
     }
   }

@@ -11,7 +11,11 @@
     "pretest": "node scripts/sync-apify.mjs",
     "test": "vitest run",
     "typecheck": "node scripts/sync-apify.mjs && tsc --noEmit",
-    "pulse": "node scripts/foundry-pulse.mjs"
+    "pulse": "node scripts/foundry-pulse.mjs",
+    "crawl:reputation": "node scripts/crawl-x402-reputation.mjs",
+    "bazaar:check": "node scripts/bootstrap-bazaar.mjs --check",
+    "bazaar:new-wallet": "node scripts/bootstrap-bazaar.mjs --new-wallet",
+    "bazaar:bootstrap": "node scripts/bootstrap-bazaar.mjs"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",

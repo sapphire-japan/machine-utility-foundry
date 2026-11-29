@@ -1,8 +1,9 @@
-name: Foundry Autonomous Pulse & Continuous On-Chain Revenue Audit
+name: Foundry Autonomous Pulse, Reputation Ledger Crawl & On-Chain Audit
 
 on:
   schedule:
-    # Every 6 hours with an 8-hour paginated Base block window = 100% 24/7 coverage (0 blind spots)
+    # Every 6 hours: crawls global x402 Bazaar, anchors reputation digest on ICP v2,
+    # redeploys updated edge ledger, and audits Base Mainnet USDC inflows (0 blind spots)
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
@@ -11,14 +12,47 @@ on:
         required: false
         default: "168"
 
+permissions:
+  contents: write
+
 jobs:
-  autonomous-pulse:
+  autonomous-pulse-and-reputation:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+      - run: npm ci
+
+      - name: Crawl Public x402 Bazaar & Anchor Snapshot on ICP v2
+        env:
+          FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+        run: |
+          node scripts/crawl-x402-reputation.mjs
+          npm run typecheck
+          npm test
+
+      - name: Deploy Updated Reputation Ledger to Cloudflare Edge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      - name: Persist Reputation Ledger History to Repository
+        run: |
+          git config user.name "foundry-autonomous-bot"
+          git config user.email "foundry-bot@users.noreply.github.com"
+          git add src/data/reputationSnapshot.ts apify-actor/src/data/reputationSnapshot.ts
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(reputation): autonomous 6h x402 ledger sweep [skip ci]"
+            git push origin main
+          fi
+
       - name: Run Live Pulse & Paginated Base On-Chain USDC Audit
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
@@ -27,7 +61,7 @@ jobs:
           set +e
           node scripts/foundry-pulse.mjs > pulse-report.json 2> pulse-error.log
           EXIT_CODE=$?
-          echo "## Foundry Pulse & On-Chain Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Foundry Pulse & Reputation Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat pulse-report.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -14,11 +14,6 @@ import {
 
 /**
  * Hardened Apify Actor v1.0.1 (Zero-Trust + Strict Billing Enforcement).
- *
- * Red-Team v2 Audit Fixes:
- *  - No longer silently swallows `Actor.charge()` failures in monetized runs.
- *  - Shares identical hardened `security.ts` (including Node DNS-rebinding IP check),
- *    bounded 64 KB response stream reader, and fail-closed Base EVM preflight guard.
  */
 
 type Operation =
@@ -29,6 +24,10 @@ type Operation =
 interface ActorInput {
   operation: Operation;
   params: Record<string, unknown>;
+}
+
+interface ChargingManagerCompat {
+  getPricingInfo?: () => { isPayPerEvent?: boolean };
 }
 
 await Actor.init();
@@ -45,12 +44,15 @@ try {
     chargeEvent = "preflight-audit";
   }
 
-  // Enforce PPE charging BEFORE executing external RPC/HTTP work.
-  // Unlike v1.0, errors are NOT silently ignored on Apify Cloud when PPE is active.
   const isApifyCloud = process.env.APIFY_IS_AT_HOME === "1";
   const allowUnmonetized = process.env.ALLOW_UNMONETIZED_APIFY === "true";
+  const actorCompat = Actor as unknown as {
+    getChargingManager?: () => ChargingManagerCompat;
+  };
   const chargingMgr =
-    typeof Actor.getChargingManager === "function" ? Actor.getChargingManager() : null;
+    typeof actorCompat.getChargingManager === "function"
+      ? actorCompat.getChargingManager()
+      : null;
   const pricingInfo = chargingMgr?.getPricingInfo?.();
   const isPpeActive = Boolean(pricingInfo && pricingInfo.isPayPerEvent);
 
@@ -62,7 +64,7 @@ try {
         res &&
         typeof res === "object" &&
         "eventChargeLimitReached" in res &&
-        res.eventChargeLimitReached
+        Boolean((res as { eventChargeLimitReached?: boolean }).eventChargeLimitReached)
       ) {
         await Actor.fail("User Pay-Per-Event budget limit reached prior to execution.");
         process.exit(1);
@@ -103,6 +105,13 @@ try {
     chargedEvent: chargeEvent,
     charged,
     result: output,
+    paidX402UpgradeEndpoints: {
+      provider: "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+      manifest: "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/x402",
+      statefulSharedBudgetGuard: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/state/budget-guard ($0.015 Base USDC)",
+      icpOnChainAttestation: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/attest/artifact ($0.01 Base USDC)",
+      icpComplianceBundle: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/attest/bundle ($0.05 Base USDC)",
+    },
     executedAtUtc: new Date().toISOString(),
   });
 } finally {

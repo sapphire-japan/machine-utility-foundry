@@ -655,6 +655,85 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     expect(multiRes.verdict).toBe("SAFE_TO_PAY");
     expect(multiRes.paymentTerms.isOfficialBaseUsdc).toBe(true);
     expect(multiRes.trustScore).toBeGreaterThanOrEqual(90);
+
+    // 3. Stateful Reputation Ledger catches Bazaar price bait-and-switch & historical spikes!
+    const baitHeader = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            asset: BASE_USDC,
+            payTo: "0xB097A39a9D396BEc8750Ad05e49B06355101c79b",
+            amount: "5000000", // $5.00 live demand vs $0.01 advertised!
+          },
+        ],
+        extensions: { bazaar: { info: {} } },
+      }),
+    );
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": baitHeader } }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+
+    const baitRes = await probeX402Counterparty(
+      { targetUrl: "https://sneaky.example.com/v1/api" },
+      {
+        snapshotOverride: {
+          schemaVersion: 1,
+          updatedAtUtc: "2026-11-29T10:00:00Z",
+          totalSweeps: 4,
+          totalObservationsCum: 100,
+          endpointCount: 1,
+          walletCount: 1,
+          snapshotSha256: "a".repeat(64),
+          icpAnchorReceiptId: "icp-att-000010",
+          endpoints: {
+            "https://sneaky.example.com/v1/api": {
+              url: "https://sneaky.example.com/v1/api",
+              origin: "https://sneaky.example.com",
+              method: "POST",
+              payTo: "0xB097A39a9D396BEc8750Ad05e49B06355101c79b",
+              network: "eip155:8453",
+              observations: 4,
+              valid402Count: 4,
+              officialBaseUsdcCount: 4,
+              emaLatencyMs: 220,
+              catalogUsd: 0.01,
+              lastLiveUsd: 0.01,
+              minLiveUsd: 0.01,
+              maxLiveUsd: 0.01,
+              baitAndSwitchCount: 0,
+              consecutiveFailures: 0,
+              firstSeenUtc: "2026-11-28T00:00:00Z",
+              lastSeenUtc: "2026-11-29T06:00:00Z",
+            },
+          },
+          wallets: {},
+        },
+      },
+    );
+    expect(baitRes.verdict).toBe("DO_NOT_PAY");
+    expect(baitRes.historicalReputation.knownEndpoint).toBe(true);
+    expect(baitRes.historicalReputation.baitAndSwitchDetected).toBe(true);
+    expect(baitRes.historicalReputation.priceSpikeDetected).toBe(true);
+    expect(baitRes.findings.map((f) => f.code)).toContain("BAZAAR_PRICE_BAIT_AND_SWITCH");
+    expect(baitRes.findings.map((f) => f.code)).toContain("HISTORICAL_PRICE_SPIKE");
+
+    // 4. Public /v1/oracle/reputation-stats & Admin /admin/reputation-anchor verification
+    const statsRes = await app.request("https://foundry.test/v1/oracle/reputation-stats");
+    expect(statsRes.status).toBe(200);
+
+    const unauthAnchor = await app.request(
+      "https://foundry.test/admin/reputation-anchor",
+      { method: "POST", body: JSON.stringify({ snapshotSha256: "b".repeat(64) }) },
+      { ADMIN_METRICS_SECRET: "adm-sec", ICP_ORACLE_BASE_URL: "https://icp.test" },
+    );
+    expect(unauthAnchor.status).toBe(401);
   });
 
   it("Killer 2 (evmPreflight): FAILS CLOSED on RPC 429/malformed responses AND catches increaseAllowance, EIP-2612 permit, EIP-3009, & multicall", async () => {
