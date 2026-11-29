@@ -1,9 +1,9 @@
 {
   "$schema": "https://modelcontextprotocol.io/schema/server.json",
   "name": "dev.workers.meritoriousmatrix00/machine-utility-foundry",
-  "title": "Machine Utility Foundry (Deterministic Verifier, Policy Guardrail & ICP Oracle)",
-  "version": "0.2.0",
-  "description": "Deterministic, LLM-free verification, pre-action policy & injection guardrails, OpenAPI 3.x breaking-change auditing, DAG/schedule constraint solvers, exact BigInt financial math, and tamper-proof Internet Computer (ICP) on-chain attestation utilities for autonomous AI agents.",
+  "title": "Machine Utility Foundry v1.0 (x402 + ICP Trust & Stateful Oracles)",
+  "version": "1.0.0",
+  "description": "6 hardened, pre-settled x402 services for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP): payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight simulator, tamper-proof attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
   "remotes": [
     {

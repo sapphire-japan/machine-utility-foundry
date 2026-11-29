@@ -1,21 +1,14 @@
-import { validateJsonSchema, type SchemaValidationRequest } from "./engines/schema.js";
-import { validateAndComputeCron, type CronValidationRequest } from "./engines/cron.js";
-import {
-  verifyDoubleEntryLedger,
-  allocateExactProportional,
-  type LedgerVerifyRequest,
-  type AllocationRequest,
-} from "./engines/ledger.js";
-import { attestArtifact, type AttestArtifactRequest } from "./engines/icpBridge.js";
-import { evaluatePreActionPolicy, type PolicyCheckRequest } from "./engines/policy.js";
-import { diffOpenApiContracts, type OpenApiDiffRequest } from "./engines/openapiDiff.js";
-import { solveTaskDag, type DagSolveRequest } from "./engines/dagSolver.js";
-import { solveScheduleWindows, type ScheduleWindowsRequest } from "./engines/intervals.js";
-
 /**
- * Lightweight, zero-dependency Streamable HTTP MCP (JSON-RPC 2.0) server (v0.2).
- * Exposes all 9 deterministic LLM-free tools directly to MCP clients and
- * directs high-assurance ICP on-chain anchoring to the x402 paid routes.
+ * Hardened Streamable HTTP MCP Discovery & Routing Hub (v1.0).
+ *
+ * Audit fix (CRITICAL-1):
+ *  - Completely removes free bypass execution of paid engines.
+ *  - `initialize`, `ping`, and `tools/list` expose full machine-readable schemas
+ *    for all 6 non-locally-replaceable x402 tools.
+ *  - `tools/call` returns structured x402 payment routing instructions (exact URL,
+ *    network, USDC price, and curl/x402-fetch invocation spec) so autonomous
+ *    agents seamlessly pay via HTTP 402 without any free cannibalization or
+ *    unauthenticated CPU exhaustion.
  */
 
 export interface JsonRpcRequest {
@@ -25,126 +18,76 @@ export interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-const MCP_TOOLS = [
+interface McpToolRoute {
+  name: string;
+  path: string;
+  price: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const MCP_TOOL_ROUTES: McpToolRoute[] = [
   {
-    name: "validate_json_schema",
+    name: "stateful_budget_guard_icp",
+    path: "/v1/state/budget-guard",
+    price: "$0.015",
     description:
-      "Deterministic JSON Schema (Draft 4/7/2019-09/2020-12) validator returning compact LLM self-repair hints and RFC 8785 SHA-256 digests.",
+      "[x402 Paid: $0.015 Base USDC] Payer-isolated stateful shared budget cap & atomic nonce replay-protection gate on Internet Computer (ICP).",
     inputSchema: {
       type: "object",
       properties: {
-        schema: { type: "object" },
-        payload: {},
-        draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
-      },
-      required: ["schema", "payload"],
-    },
-  },
-  {
-    name: "validate_cron_utc",
-    description:
-      "Deterministic 5-field UTC Cron expression validator and exact next-occurrence calculator (leap years, DOM/DOW OR semantics, aliases).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        expression: { type: "string" },
-        fromIso: { type: "string" },
-        count: { type: "integer", minimum: 1, maximum: 50 },
-      },
-      required: ["expression"],
-    },
-  },
-  {
-    name: "verify_double_entry_ledger",
-    description:
-      "Zero floating-point error (BigInt fixed-point) double-entry ledger balance verifier across multi-currency entries.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        precision: { type: "integer", minimum: 0, maximum: 18 },
-        expectedTotal: { type: "string" },
-        entries: { type: "array", items: { type: "object" } },
-      },
-      required: ["entries"],
-    },
-  },
-  {
-    name: "allocate_exact_proportional",
-    description:
-      "Exact BigInt Largest Remainder Method (Hamilton) proportional allocation guaranteeing zero rounding drift.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        total: { type: "string" },
-        precision: { type: "integer", minimum: 0, maximum: 18 },
-        weights: { type: "array", items: { type: "object" } },
-      },
-      required: ["total", "weights"],
-    },
-  },
-  {
-    name: "guard_pre_action_policy",
-    description:
-      "Deterministic pre-action policy, budget-cap, and prompt-injection/destructive-command guardrail arbiter returning ALLOW/DENY and permission slip SHA-256.",
-    inputSchema: {
-      type: "object",
-      properties: {
+        vaultId: { type: "string" },
         agentId: { type: "string" },
-        action: { type: "string" },
         nonce: { type: "string" },
-        amountUsd: { type: "number" },
-        arguments: { type: "object" },
-        policy: { type: "object" },
+        action: { type: "string" },
+        amountMicroUsd: { type: "integer" },
+        budgetCapMicroUsd: { type: "integer" },
+        maxSingleMicroUsd: { type: "integer" },
       },
-      required: ["agentId", "action", "policy"],
+      required: ["vaultId", "agentId", "nonce", "action", "amountMicroUsd", "budgetCapMicroUsd"],
     },
   },
   {
-    name: "diff_breaking_openapi",
+    name: "oracle_x402_counterparty",
+    path: "/v1/oracle/x402-counterparty",
+    price: "$0.01",
     description:
-      "Exhaustive deterministic OpenAPI 3.x contract diff auditor detecting breaking changes (removed paths/methods, newly required fields, type narrowing, removed enum values).",
+      "[x402 Paid: $0.01 Base USDC] Live x402 counterparty liveness, 402 header integrity, official Base USDC asset check, and 0-100 trust scoring oracle.",
     inputSchema: {
       type: "object",
       properties: {
-        previous: { type: "object" },
-        current: { type: "object" },
+        targetUrl: { type: "string" },
+        method: { type: "string", enum: ["GET", "POST"] },
+        maxAcceptableUsd: { type: "number" },
       },
-      required: ["previous", "current"],
+      required: ["targetUrl"],
     },
   },
   {
-    name: "solve_task_dag",
+    name: "guard_evm_preflight_base",
+    path: "/v1/guard/evm-preflight",
+    price: "$0.02",
     description:
-      "Deterministic multi-agent task DAG solver computing cycle detection, parallel execution stages, critical path duration, and budget verification.",
+      "[x402 Paid: $0.02 Base USDC] Base Mainnet transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited ERC-20 approve / setApprovalForAll / counterfeit USDC detection).",
     inputSchema: {
       type: "object",
       properties: {
-        tasks: { type: "array", items: { type: "object" } },
-        maxBudgetUsd: { type: "number" },
+        from: { type: "string" },
+        to: { type: "string" },
+        data: { type: "string" },
+        valueWei: { type: "string" },
+        expectOfficialBaseUsdc: { type: "boolean" },
+        maxErc20AmountAtomic: { type: "string" },
       },
-      required: ["tasks"],
+      required: ["from", "to"],
     },
   },
   {
-    name: "solve_schedule_windows",
+    name: "attest_artifact_onchain_icp",
+    path: "/v1/attest/artifact",
+    price: "$0.01",
     description:
-      "Deterministic multi-timezone interval set algebra solver finding exact common available UTC time windows across busy blocks and buffer minutes.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        searchWindow: { type: "object" },
-        busyBlocks: { type: "array", items: { type: "object" } },
-        minDurationMinutes: { type: "number" },
-        bufferMinutes: { type: "number" },
-        maxResults: { type: "integer" },
-      },
-      required: ["searchWindow", "busyBlocks", "minDurationMinutes"],
-    },
-  },
-  {
-    name: "verify_artifact_digest",
-    description:
-      "Deterministic artifact schema verification & RFC 8785 canonical SHA-256 digest. For tamper-proof IC Mainnet on-chain anchoring, call x402 POST /v1/attest/artifact ($0.01) or POST /v1/attest/bundle ($0.05).",
+      "[x402 Paid: $0.01 Base USDC] Deterministic schema/digest verifier with payer-bound tamper-proof IC Mainnet attestation receipt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -156,24 +99,56 @@ const MCP_TOOLS = [
       required: ["agentId", "artifactType", "payload"],
     },
   },
+  {
+    name: "attest_compliance_bundle_icp",
+    path: "/v1/attest/bundle",
+    price: "$0.05",
+    description:
+      "[x402 Paid: $0.05 Base USDC] High-assurance atomic compliance bundle (JSON Schema + Pre-Action Policy + BigInt Ledger Audit + rulesCommitmentSha256 anchored on IC Mainnet).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agentId: { type: "string" },
+        artifactType: { type: "string" },
+        action: { type: "string" },
+        amountUsd: { type: "number" },
+        payload: {},
+        schema: { type: "object" },
+        policy: { type: "object" },
+        ledgerEntries: { type: "array" },
+      },
+      required: ["agentId", "artifactType", "payload"],
+    },
+  },
+  {
+    name: "diff_breaking_openapi",
+    path: "/v1/diff/breaking-openapi",
+    price: "$0.02",
+    description:
+      "[x402 Paid: $0.02 Base USDC] Exhaustive OpenAPI 3.x breaking-change auditor with full local $ref/allOf resolution (up to 2 MB specs).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        previous: { type: "object" },
+        current: { type: "object" },
+      },
+      required: ["previous", "current"],
+    },
+  },
 ];
 
 function rpcResult(id: string | number | null | undefined, result: unknown) {
   return { jsonrpc: "2.0", id: id ?? null, result };
 }
 
-function rpcError(
-  id: string | number | null | undefined,
-  code: number,
-  message: string,
-) {
+function rpcError(id: string | number | null | undefined, code: number, message: string) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
-export async function handleMcpRequest(
+export function handleMcpRequest(
   req: JsonRpcRequest,
   origin: string,
-): Promise<{ status: number; body: unknown | null; toolName?: string }> {
+): { status: number; body: unknown | null; toolName?: string } {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") {
     return { status: 400, body: rpcError(null, -32600, "Invalid JSON-RPC 2.0 request") };
   }
@@ -191,11 +166,10 @@ export async function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "0.2.0",
+            version: "1.0.0",
           },
           instructions:
-            "9 deterministic, LLM-free verification, guardrail, diff & solver tools. For tamper-proof IC Mainnet on-chain attestation receipts and high-assurance compliance bundles, use x402 paid endpoints at " +
-            `${origin}/.well-known/x402`,
+            "All 6 production tools are x402-monetized on Base Mainnet (eip155:8453 USDC) with pre-settlement guarantees. Use `tools/list` to inspect schemas and invoke the corresponding POST /v1/* endpoint with an x402-capable client.",
         }),
       };
 
@@ -203,82 +177,51 @@ export async function handleMcpRequest(
       return { status: 200, body: rpcResult(req.id, {}) };
 
     case "tools/list":
-      return { status: 200, body: rpcResult(req.id, { tools: MCP_TOOLS }) };
+      return {
+        status: 200,
+        body: rpcResult(req.id, {
+          tools: MCP_TOOL_ROUTES.map(({ name, description, inputSchema }) => ({
+            name,
+            description,
+            inputSchema,
+          })),
+        }),
+      };
 
     case "tools/call": {
       const name = typeof req.params?.name === "string" ? req.params.name : "";
-      const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
-
-      try {
-        let data: unknown;
-        switch (name) {
-          case "validate_json_schema":
-            data = await validateJsonSchema(args as unknown as SchemaValidationRequest);
-            break;
-          case "validate_cron_utc":
-            data = validateAndComputeCron(args as unknown as CronValidationRequest);
-            break;
-          case "verify_double_entry_ledger":
-            data = verifyDoubleEntryLedger(args as unknown as LedgerVerifyRequest);
-            break;
-          case "allocate_exact_proportional":
-            data = allocateExactProportional(args as unknown as AllocationRequest);
-            break;
-          case "guard_pre_action_policy":
-            data = await evaluatePreActionPolicy(args as unknown as PolicyCheckRequest);
-            break;
-          case "diff_breaking_openapi":
-            data = diffOpenApiContracts(args as unknown as OpenApiDiffRequest);
-            break;
-          case "solve_task_dag":
-            data = solveTaskDag(args as unknown as DagSolveRequest);
-            break;
-          case "solve_schedule_windows":
-            data = solveScheduleWindows(args as unknown as ScheduleWindowsRequest);
-            break;
-          case "verify_artifact_digest":
-            data = {
-              ...(await attestArtifact(args as unknown as AttestArtifactRequest, {})),
-              upgradeForOnChainProof: {
-                singleAttestEndpoint: `${origin}/v1/attest/artifact`,
-                complianceBundleEndpoint: `${origin}/v1/attest/bundle`,
-                protocol: "x402",
-                network: "eip155:8453",
-              },
-            };
-            break;
-          default:
-            return {
-              status: 200,
-              body: rpcError(req.id, -32602, `Unknown tool: "${name}"`),
-              toolName: name,
-            };
-        }
-
+      const route = MCP_TOOL_ROUTES.find((t) => t.name === name);
+      if (!route) {
         return {
           status: 200,
+          body: rpcError(req.id, -32602, `Unknown tool: "${name}"`),
           toolName: name,
-          body: rpcResult(req.id, {
-            content: [{ type: "text", text: JSON.stringify(data) }],
-            structuredContent: data,
-            isError: false,
-          }),
-        };
-      } catch (err) {
-        return {
-          status: 200,
-          toolName: name,
-          body: rpcResult(req.id, {
-            content: [
-              {
-                type: "text",
-                text: err instanceof Error ? err.message : "Tool execution failed",
-              },
-            ],
-            isError: true,
-          }),
         };
       }
+
+      const instruction = {
+        paymentRequired: true,
+        protocol: "x402",
+        x402Version: 2,
+        network: "eip155:8453",
+        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        price: route.price,
+        endpoint: `${origin}${route.path}`,
+        method: "POST",
+        manifestUrl: `${origin}/.well-known/x402`,
+        message:
+          "Direct free execution via /mcp is disabled. Invoke the x402 endpoint above with an x402 payment client (e.g. @x402/fetch or AgentCash) to settle USDC on Base Mainnet.",
+      };
+
+      return {
+        status: 200,
+        toolName: name,
+        body: rpcResult(req.id, {
+          content: [{ type: "text", text: JSON.stringify(instruction) }],
+          structuredContent: instruction,
+          isError: true,
+        }),
+      };
     }
 
     default:

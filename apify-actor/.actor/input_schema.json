@@ -1,26 +1,19 @@
 {
-  "title": "Deterministic Verifier, Guardrail & Solver Input (10 Operations)",
-  "description": "Invoke 10 deterministic, LLM-free verification, policy guardrail, OpenAPI breaking-change diff, DAG/schedule constraint solver, exact BigInt math, or IC Mainnet on-chain attestation tools for AI agents.",
+  "title": "AI Agent Trust Oracle & EVM Preflight Guard (v1.0)",
+  "description": "Execute non-locally-replaceable live agent safety & contract audits: x402 counterparty trust probe, Base Mainnet EVM preflight simulator, or $ref-resolving OpenAPI 3.x breaking-change diff.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "operation": {
       "title": "Operation",
       "type": "string",
-      "description": "Deterministic operation: validate_schema | validate_cron | validate_ledger | allocate_proportional | attest_artifact | guard_policy | diff_breaking_openapi | solve_task_dag | solve_schedule_windows | attest_compliance_bundle",
+      "description": "Operation to execute: x402_counterparty_probe | evm_preflight_guard | diff_breaking_openapi",
       "enum": [
-        "validate_schema",
-        "validate_cron",
-        "validate_ledger",
-        "allocate_proportional",
-        "attest_artifact",
-        "guard_policy",
-        "diff_breaking_openapi",
-        "solve_task_dag",
-        "solve_schedule_windows",
-        "attest_compliance_bundle"
+        "x402_counterparty_probe",
+        "evm_preflight_guard",
+        "diff_breaking_openapi"
       ],
-      "default": "validate_cron",
+      "default": "diff_breaking_openapi",
       "editor": "select"
     },
     "params": {
@@ -28,9 +21,16 @@
       "type": "object",
       "description": "JSON input object for the selected operation.",
       "prefill": {
-        "expression": "0 9 * * MON-FRI",
-        "fromIso": "2026-11-29T00:00:00Z",
-        "count": 5
+        "previous": {
+          "paths": {
+            "/v1/pay": { "post": {} }
+          }
+        },
+        "current": {
+          "paths": {
+            "/v1/pay": { "post": {} }
+          }
+        }
       },
       "editor": "json"
     }

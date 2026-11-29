@@ -1,46 +1,33 @@
 import { Actor } from "apify";
-import { validateJsonSchema, type SchemaValidationRequest } from "./engines/schema.js";
-import { validateAndComputeCron, type CronValidationRequest } from "./engines/cron.js";
 import {
-  verifyDoubleEntryLedger,
-  allocateExactProportional,
-  type LedgerVerifyRequest,
-  type AllocationRequest,
-} from "./engines/ledger.js";
-import { attestArtifact, type AttestArtifactRequest } from "./engines/icpBridge.js";
-import { evaluatePreActionPolicy, type PolicyCheckRequest } from "./engines/policy.js";
-import { diffOpenApiContracts, type OpenApiDiffRequest } from "./engines/openapiDiff.js";
-import { solveTaskDag, type DagSolveRequest } from "./engines/dagSolver.js";
-import { solveScheduleWindows, type ScheduleWindowsRequest } from "./engines/intervals.js";
+  probeX402Counterparty,
+  type CounterpartyProbeRequest,
+} from "./engines/x402Counterparty.js";
 import {
-  runComplianceAttestBundle,
-  type BundleAttestRequest,
-} from "./engines/bundleAttest.js";
+  runEvmPreflightGuard,
+  type EvmPreflightRequest,
+} from "./engines/evmPreflight.js";
+import {
+  diffOpenApiContracts,
+  type OpenApiDiffRequest,
+} from "./engines/openapiDiff.js";
+
+/**
+ * Hardened Apify Actor v1.0 (Zero-Trust: NO ICP write secrets stored in external container).
+ * Provides 3 non-locally-replaceable live/contract-audit tools for AI agents:
+ *  1. x402_counterparty_probe ($0.01) - Live x402 endpoint liveness & USDC contract audit
+ *  2. evm_preflight_guard ($0.02)     - Base Mainnet eth_call simulation & approval trap guard
+ *  3. diff_breaking_openapi ($0.02)   - $ref & allOf resolving OpenAPI 3.x breaking-change diff
+ */
 
 type Operation =
-  | "validate_schema"
-  | "validate_cron"
-  | "validate_ledger"
-  | "allocate_proportional"
-  | "attest_artifact"
-  | "guard_policy"
-  | "diff_breaking_openapi"
-  | "solve_task_dag"
-  | "solve_schedule_windows"
-  | "attest_compliance_bundle";
+  | "x402_counterparty_probe"
+  | "evm_preflight_guard"
+  | "diff_breaking_openapi";
 
 interface ActorInput {
   operation: Operation;
   params: Record<string, unknown>;
-}
-
-async function safeCharge(eventName: string): Promise<boolean> {
-  try {
-    const result = await Actor.charge({ eventName });
-    return Boolean(result);
-  } catch {
-    return false;
-  }
 }
 
 await Actor.init();
@@ -52,63 +39,44 @@ try {
     process.exit(1);
   }
 
-  const icpConfig = {
-    icpOracleBaseUrl: process.env.ICP_ORACLE_BASE_URL,
-    icpSharedSecret: process.env.ICP_ORACLE_SHARED_SECRET,
-  };
+  let chargeEvent = "oracle-probe";
+  if (input.operation === "evm_preflight_guard" || input.operation === "diff_breaking_openapi") {
+    chargeEvent = "preflight-audit";
+  }
+
+  // Charge BEFORE executing external RPC/HTTP work if monetization is enabled
+  let charged = false;
+  try {
+    const res = await Actor.charge({ eventName: chargeEvent });
+    if (res && typeof res === "object" && "eventChargeLimitReached" in res && res.eventChargeLimitReached) {
+      await Actor.fail("User budget charge limit reached prior to execution.");
+      process.exit(0);
+    }
+    charged = Boolean(res);
+  } catch {
+    // Unmonetized / free testing phase
+  }
 
   let output: unknown;
-  let chargeEvent = "verification-run";
-
   switch (input.operation) {
-    case "validate_schema":
-      output = await validateJsonSchema(input.params as unknown as SchemaValidationRequest);
+    case "x402_counterparty_probe":
+      output = await probeX402Counterparty(input.params as unknown as CounterpartyProbeRequest);
       break;
-    case "validate_cron":
-      output = validateAndComputeCron(input.params as unknown as CronValidationRequest);
-      break;
-    case "validate_ledger":
-      output = verifyDoubleEntryLedger(input.params as unknown as LedgerVerifyRequest);
-      break;
-    case "allocate_proportional":
-      output = allocateExactProportional(input.params as unknown as AllocationRequest);
-      break;
-    case "attest_artifact":
-      chargeEvent = "onchain-attestation";
-      output = await attestArtifact(input.params as unknown as AttestArtifactRequest, icpConfig);
-      break;
-    case "guard_policy":
-      chargeEvent = "verification-run";
-      output = await evaluatePreActionPolicy(input.params as unknown as PolicyCheckRequest);
+    case "evm_preflight_guard":
+      output = await runEvmPreflightGuard(input.params as unknown as EvmPreflightRequest);
       break;
     case "diff_breaking_openapi":
-      chargeEvent = "solver-run";
       output = diffOpenApiContracts(input.params as unknown as OpenApiDiffRequest);
-      break;
-    case "solve_task_dag":
-      chargeEvent = "solver-run";
-      output = solveTaskDag(input.params as unknown as DagSolveRequest);
-      break;
-    case "solve_schedule_windows":
-      chargeEvent = "solver-run";
-      output = solveScheduleWindows(input.params as unknown as ScheduleWindowsRequest);
-      break;
-    case "attest_compliance_bundle":
-      chargeEvent = "compliance-bundle";
-      output = await runComplianceAttestBundle(
-        input.params as unknown as BundleAttestRequest,
-        icpConfig,
-      );
       break;
     default:
       await Actor.fail(`Unsupported operation: ${String(input.operation)}`);
       process.exit(1);
   }
 
-  await safeCharge(chargeEvent);
   await Actor.pushData({
     operation: input.operation,
     chargedEvent: chargeEvent,
+    charged,
     result: output,
     executedAtUtc: new Date().toISOString(),
   });

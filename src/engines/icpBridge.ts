@@ -3,15 +3,12 @@ import { validateJsonSchema, type SchemaDraft } from "./schema.js";
 import type { Schema } from "@cfworker/json-schema";
 
 /**
- * Candidate A: Agent Artifact Verification & On-Chain Attestation Bridge.
+ * Hardened Agent Artifact Verifier & ICP On-Chain Attestation Oracle Bridge.
  *
- * 1. Deterministically validates an artifact payload (optional JSON Schema) and
- *    computes its RFC 8785 canonical SHA-256 digest.
- * 2. If ICP_ORACLE_BASE_URL is configured (the user's new ICP Caffeine canister),
- *    forwards the verified digest + metadata to the canister's inbound HTTP endpoint
- *    so it is immutably anchored on the Internet Computer and returns an on-chain receipt.
- * 3. If ICP_ORACLE_BASE_URL is not yet configured, returns a deterministic off-chain
- *    preview receipt with `anchoredOnChain: false` so the gateway can be tested cleanly.
+ * Security upgrades from Red-Team Audit:
+ *  - Never fakes 200 OK on missing ICP config in production (caller fails closed with 503 before payment).
+ *  - Binds verified x402 `payer` address into the anchored artifact provenance.
+ *  - Hides raw `raw.icp0.io` canister URL behind Cloudflare cached proxy (`${origin}/v1/verify/:receiptId`).
  */
 
 export interface AttestArtifactRequest {
@@ -27,13 +24,13 @@ export interface AttestationReceipt {
   valid: boolean;
   anchoredOnChain: boolean;
   receiptId: string;
+  payerAddress: string | null;
   artifactSha256: string;
   schemaSha256: string | null;
   verifiedAtUtc: string;
   validationErrors: { path: string; keyword: string; message: string }[];
   onChainProof: {
     network: "icp";
-    canisterUrl: string;
     verifyUrl: string;
     recordId: string;
     canisterTimestampNs?: string;
@@ -45,13 +42,16 @@ export async function attestArtifact(
   config: {
     icpOracleBaseUrl?: string;
     icpSharedSecret?: string;
+    publicOrigin: string;
+    payerAddress?: string | null;
+    schemaSha256Override?: string | null;
   },
 ): Promise<AttestationReceipt> {
   const verifiedAtUtc = new Date().toISOString();
-  const { sha256: artifactSha256 } = await canonicalHash(req.payload);
+  const payerAddress = config.payerAddress ?? null;
 
   let valid = true;
-  let schemaSha256: string | null = null;
+  let schemaSha256: string | null = config.schemaSha256Override ?? null;
   let validationErrors: { path: string; keyword: string; message: string }[] = [];
 
   if (req.schema) {
@@ -69,13 +69,16 @@ export async function attestArtifact(
     }));
   }
 
+  // Bind payer provenance into canonical payload hash if payer is present
+  const { sha256: artifactSha256 } = await canonicalHash({
+    payer: payerAddress,
+    payload: req.payload,
+  });
+
   const baseUrl = config.icpOracleBaseUrl?.trim().replace(/\/+$/, "");
 
-  // Anchor on ICP Caffeine canister when configured and payload passed validation
   if (baseUrl && valid) {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (config.icpSharedSecret) {
       headers["X-Oracle-Secret"] = config.icpSharedSecret;
     }
@@ -84,11 +87,11 @@ export async function attestArtifact(
       method: "POST",
       headers,
       body: JSON.stringify({
-        agentId: req.agentId,
-        artifactType: req.artifactType,
+        agentId: payerAddress ? `${payerAddress}:${req.agentId}`.slice(0, 200) : req.agentId.slice(0, 200),
+        artifactType: req.artifactType.slice(0, 128),
         artifactSha256,
         schemaSha256: schemaSha256 ?? "",
-        policyVersion: req.policyVersion ?? "v1",
+        policyVersion: (req.policyVersion ?? "v1").slice(0, 64),
         verdict: "PASS",
       }),
     });
@@ -96,7 +99,7 @@ export async function attestArtifact(
     if (!canisterRes.ok) {
       const errText = await canisterRes.text().catch(() => "");
       throw new Error(
-        `ICP Caffeine canister anchoring failed (${canisterRes.status}): ${errText.slice(0, 200)}`,
+        `ICP attestation anchoring failed (${canisterRes.status}): ${errText.slice(0, 200)}`,
       );
     }
 
@@ -105,29 +108,30 @@ export async function attestArtifact(
       timestampNs?: string;
     };
 
+    const origin = config.publicOrigin.replace(/\/+$/, "");
     return {
       valid: true,
       anchoredOnChain: true,
       receiptId: anchored.receiptId,
+      payerAddress,
       artifactSha256,
       schemaSha256,
       verifiedAtUtc,
       validationErrors: [],
       onChainProof: {
         network: "icp",
-        canisterUrl: baseUrl,
-        verifyUrl: `${baseUrl}/api/verify/${encodeURIComponent(anchored.receiptId)}`,
+        verifyUrl: `${origin}/v1/verify/${encodeURIComponent(anchored.receiptId)}`,
         recordId: anchored.receiptId,
         canisterTimestampNs: anchored.timestampNs,
       },
     };
   }
 
-  const deterministicReceiptId = `local-${artifactSha256.slice(0, 16)}`;
   return {
     valid,
     anchoredOnChain: false,
-    receiptId: deterministicReceiptId,
+    receiptId: `unanchored-${artifactSha256.slice(0, 16)}`,
+    payerAddress,
     artifactSha256,
     schemaSha256,
     verifiedAtUtc,

@@ -1,19 +1,18 @@
 import type { Schema } from "@cfworker/json-schema";
+import { canonicalHash } from "./canonical.js";
 import { validateJsonSchema, type SchemaDraft } from "./schema.js";
 import { evaluatePreActionPolicy, type PolicyRuleSet } from "./policy.js";
 import { verifyDoubleEntryLedger, type LedgerEntry } from "./ledger.js";
 import { attestArtifact, type AttestationReceipt } from "./icpBridge.js";
 
 /**
- * Gen-2 Engine 5 (High-Ticket $0.05): All-in-One Deterministic Compliance &
- * ICP On-Chain Attestation Bundle.
+ * Hardened High-Assurance Compliance & ICP On-Chain Attestation Bundle ($0.05).
  *
- * Atomically executes:
- *  1. JSON Schema validation (optional)
- *  2. Pre-action Policy & Injection Guardrail check (optional)
- *  3. Exact BigInt Double-Entry Ledger check (optional)
- *  4. If ALL enabled checks pass, anchors the canonical bundle digest on
- *     the tamper-proof Internet Computer (ICP) attestation oracle.
+ * Audit fixes:
+ *  - Requires at least one active check (schema, policy, or ledger) so callers
+ *    cannot forge empty-policy "allPassed" certificates.
+ *  - Computes and anchors `rulesCommitmentSha256` (covering both schema & policy)
+ *    directly into the ICP on-chain record for third-party verifiability.
  */
 
 export interface BundleAttestRequest {
@@ -32,9 +31,10 @@ export interface BundleAttestRequest {
 
 export interface BundleAttestResult {
   allPassed: boolean;
+  rulesCommitmentSha256: string;
   checks: {
-    schema: { ran: boolean; passed: boolean; errorCount: number };
-    policy: { ran: boolean; passed: boolean; violationCount: number };
+    schema: { ran: boolean; passed: boolean; errorCount: number; schemaSha256: string | null };
+    policy: { ran: boolean; passed: boolean; violationCount: number; policySha256: string | null };
     ledger: { ran: boolean; passed: boolean; errorCount: number };
   };
   details: {
@@ -48,14 +48,26 @@ export interface BundleAttestResult {
 export async function runComplianceAttestBundle(
   req: BundleAttestRequest,
   icpConfig: {
-    icpOracleBaseUrl?: string;
+    icpOracleBaseUrl: string;
     icpSharedSecret?: string;
+    publicOrigin: string;
+    payerAddress?: string | null;
   },
 ): Promise<BundleAttestResult> {
+  const runSchema = Boolean(req.schema);
+  const runPolicy = Boolean(req.policy && Object.keys(req.policy).length > 0);
+  const runLedger = Array.isArray(req.ledgerEntries) && req.ledgerEntries.length > 0;
+
+  if (!runSchema && !runPolicy && !runLedger) {
+    throw new Error(
+      "Bundle requires at least one non-empty verification rule: 'schema', 'policy', or 'ledgerEntries'.",
+    );
+  }
+
   let schemaPassed = true;
   let schemaErrors: unknown[] = [];
-  const runSchema = Boolean(req.schema);
-  if (req.schema) {
+  let schemaSha256: string | null = null;
+  if (runSchema && req.schema) {
     const res = await validateJsonSchema({
       schema: req.schema,
       payload: req.payload,
@@ -63,29 +75,33 @@ export async function runComplianceAttestBundle(
     });
     schemaPassed = res.valid;
     schemaErrors = res.errors;
+    schemaSha256 = res.digests.schemaSha256;
   }
 
   let policyPassed = true;
   let policyViolations: unknown[] = [];
-  const runPolicy = Boolean(req.policy);
-  if (req.policy) {
-    const res = await evaluatePreActionPolicy({
-      agentId: req.agentId,
-      action: req.action ?? req.artifactType,
-      amountUsd: req.amountUsd,
-      arguments:
-        typeof req.payload === "object" && req.payload !== null
-          ? (req.payload as Record<string, unknown>)
-          : { value: req.payload },
-      policy: req.policy,
-    });
+  let policySha256: string | null = null;
+  if (runPolicy && req.policy) {
+    const [{ sha256 }, res] = await Promise.all([
+      canonicalHash(req.policy),
+      evaluatePreActionPolicy({
+        agentId: req.agentId,
+        action: req.action ?? req.artifactType,
+        amountUsd: req.amountUsd,
+        arguments:
+          typeof req.payload === "object" && req.payload !== null
+            ? (req.payload as Record<string, unknown>)
+            : { value: req.payload },
+        policy: req.policy,
+      }),
+    ]);
+    policySha256 = sha256;
     policyPassed = res.decision === "ALLOW";
     policyViolations = res.violations;
   }
 
   let ledgerPassed = true;
   let ledgerErrors: string[] = [];
-  const runLedger = Array.isArray(req.ledgerEntries) && req.ledgerEntries.length > 0;
   if (runLedger) {
     const res = verifyDoubleEntryLedger({
       entries: req.ledgerEntries!,
@@ -94,6 +110,12 @@ export async function runComplianceAttestBundle(
     ledgerPassed = res.valid;
     ledgerErrors = res.errors;
   }
+
+  const { sha256: rulesCommitmentSha256 } = await canonicalHash({
+    schemaSha256,
+    policySha256,
+    ledgerChecked: runLedger,
+  });
 
   const allPassed = schemaPassed && policyPassed && ledgerPassed;
 
@@ -105,19 +127,24 @@ export async function runComplianceAttestBundle(
         artifactType: `bundle:${req.artifactType}`,
         payload: {
           payload: req.payload,
+          rulesCommitmentSha256,
           checksPassed: { schema: runSchema, policy: runPolicy, ledger: runLedger },
         },
-        policyVersion: req.policyVersion ?? "bundle-v1",
+        policyVersion: req.policyVersion ?? "bundle-v2",
       },
-      icpConfig,
+      {
+        ...icpConfig,
+        schemaSha256Override: rulesCommitmentSha256,
+      },
     );
   }
 
   return {
     allPassed,
+    rulesCommitmentSha256,
     checks: {
-      schema: { ran: runSchema, passed: schemaPassed, errorCount: schemaErrors.length },
-      policy: { ran: runPolicy, passed: policyPassed, violationCount: policyViolations.length },
+      schema: { ran: runSchema, passed: schemaPassed, errorCount: schemaErrors.length, schemaSha256 },
+      policy: { ran: runPolicy, passed: policyPassed, violationCount: policyViolations.length, policySha256 },
       ledger: { ran: runLedger, passed: ledgerPassed, errorCount: ledgerErrors.length },
     },
     details: {

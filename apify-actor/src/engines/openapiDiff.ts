@@ -1,8 +1,10 @@
 /**
- * Gen-2 Engine 2: Deterministic OpenAPI 3.x Breaking-Change Diff Auditor.
- * Exhaustively detects API contract regressions that LLMs routinely miss
- * (removed paths/methods, newly required parameters/properties, type narrowing,
- * removed enum values, response field regressions).
+ * Upgraded OpenAPI 3.x Breaking-Change Diff Auditor (v1.0).
+ *
+ * Audit fixes:
+ *  - Full local JSON Pointer `$ref` resolution (`#/components/schemas/...`, `#/components/parameters/...`)
+ *    with cycle protection and hard recursion depth cap (16) to defeat CPU exhaustion.
+ *  - Merges `allOf` subschemas deterministically before diffing properties & required fields.
  */
 
 type JsonObject = Record<string, unknown>;
@@ -28,21 +30,87 @@ export interface OpenApiDiffResult {
 }
 
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete", "head", "options"];
+const MAX_DIFF_DEPTH = 16;
 
 function isObj(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function resolveJsonPointer(root: JsonObject, ref: string): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  const parts = ref
+    .slice(2)
+    .split("/")
+    .map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur: unknown = root;
+  for (const part of parts) {
+    if (!isObj(cur) || !(part in cur)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function derefSchema(
+  node: unknown,
+  root: JsonObject,
+  seenRefs: Set<string>,
+  depth: number,
+): JsonObject | null {
+  if (!isObj(node) || depth > MAX_DIFF_DEPTH) return null;
+
+  let resolved: JsonObject = node;
+  if (typeof node.$ref === "string") {
+    if (seenRefs.has(node.$ref)) return null; // Cycle guard
+    const target = resolveJsonPointer(root, node.$ref);
+    if (!isObj(target)) return null;
+    const nextSeen = new Set(seenRefs);
+    nextSeen.add(node.$ref);
+    const inner = derefSchema(target, root, nextSeen, depth + 1);
+    if (!inner) return null;
+    resolved = inner;
+  }
+
+  // Merge `allOf` deterministically into a single flat schema view
+  if (Array.isArray(resolved.allOf)) {
+    const mergedProps: JsonObject = isObj(resolved.properties) ? { ...resolved.properties } : {};
+    const mergedReq = new Set<string>(
+      Array.isArray(resolved.required) ? resolved.required.map(String) : [],
+    );
+    for (const sub of resolved.allOf) {
+      const subObj = derefSchema(sub, root, seenRefs, depth + 1);
+      if (!subObj) continue;
+      if (isObj(subObj.properties)) {
+        Object.assign(mergedProps, subObj.properties);
+      }
+      if (Array.isArray(subObj.required)) {
+        for (const r of subObj.required) mergedReq.add(String(r));
+      }
+    }
+    return {
+      ...resolved,
+      properties: mergedProps,
+      required: Array.from(mergedReq),
+    };
+  }
+
+  return resolved;
+}
+
 function diffSchemaNode(
-  oldNode: unknown,
-  newNode: unknown,
+  oldRaw: unknown,
+  newRaw: unknown,
+  oldRoot: JsonObject,
+  newRoot: JsonObject,
   location: string,
   direction: "request" | "response",
   changes: ContractChange[],
+  depth = 0,
 ): void {
-  if (!isObj(oldNode) || !isObj(newNode)) return;
+  if (depth > MAX_DIFF_DEPTH) return;
+  const oldNode = derefSchema(oldRaw, oldRoot, new Set(), depth);
+  const newNode = derefSchema(newRaw, newRoot, new Set(), depth);
+  if (!oldNode || !newNode) return;
 
-  // Type change
   if (oldNode.type && newNode.type && oldNode.type !== newNode.type) {
     changes.push({
       severity: "BREAKING",
@@ -52,7 +120,6 @@ function diffSchemaNode(
     });
   }
 
-  // Enum value removal
   if (Array.isArray(oldNode.enum) && Array.isArray(newNode.enum)) {
     const newSet = new Set(newNode.enum.map((x) => JSON.stringify(x)));
     for (const oldVal of oldNode.enum) {
@@ -67,7 +134,6 @@ function diffSchemaNode(
     }
   }
 
-  // Required fields diff
   const oldReq = new Set(Array.isArray(oldNode.required) ? oldNode.required.map(String) : []);
   const newReq = new Set(Array.isArray(newNode.required) ? newNode.required.map(String) : []);
 
@@ -95,7 +161,6 @@ function diffSchemaNode(
     }
   }
 
-  // Properties diff
   const oldProps = isObj(oldNode.properties) ? oldNode.properties : {};
   const newProps = isObj(newNode.properties) ? newNode.properties : {};
 
@@ -112,9 +177,12 @@ function diffSchemaNode(
       diffSchemaNode(
         oldProps[propName],
         newProps[propName],
+        oldRoot,
+        newRoot,
         `${location}.${propName}`,
         direction,
         changes,
+        depth + 1,
       );
     }
   }
@@ -130,16 +198,26 @@ function diffSchemaNode(
     }
   }
 
-  // Array items recursion
   if (oldNode.items && newNode.items) {
-    diffSchemaNode(oldNode.items, newNode.items, `${location}[]`, direction, changes);
+    diffSchemaNode(
+      oldNode.items,
+      newNode.items,
+      oldRoot,
+      newRoot,
+      `${location}[]`,
+      direction,
+      changes,
+      depth + 1,
+    );
   }
 }
 
 export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult {
   const changes: ContractChange[] = [];
-  const oldPaths = isObj(req.previous?.paths) ? req.previous.paths : {};
-  const newPaths = isObj(req.current?.paths) ? req.current.paths : {};
+  const oldRoot = isObj(req.previous) ? req.previous : {};
+  const newRoot = isObj(req.current) ? req.current : {};
+  const oldPaths = isObj(oldRoot.paths) ? oldRoot.paths : {};
+  const newPaths = isObj(newRoot.paths) ? newRoot.paths : {};
 
   for (const pathKey of Object.keys(oldPaths)) {
     if (!(pathKey in newPaths)) {
@@ -182,9 +260,15 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
 
       if (!isObj(oldOp) || !isObj(newOp)) continue;
 
-      // Parameters diff
-      const oldParams = Array.isArray(oldOp.parameters) ? oldOp.parameters.filter(isObj) : [];
-      const newParams = Array.isArray(newOp.parameters) ? newOp.parameters.filter(isObj) : [];
+      const resolveParam = (p: unknown, root: JsonObject) =>
+        derefSchema(p, root, new Set(), 0);
+
+      const oldParams = Array.isArray(oldOp.parameters)
+        ? oldOp.parameters.map((p) => resolveParam(p, oldRoot)).filter(isObj)
+        : [];
+      const newParams = Array.isArray(newOp.parameters)
+        ? newOp.parameters.map((p) => resolveParam(p, newRoot)).filter(isObj)
+        : [];
       const paramKey = (p: JsonObject) => `${String(p.in ?? "")}:${String(p.name ?? "")}`;
       const oldParamMap = new Map(oldParams.map((p) => [paramKey(p), p]));
       const newParamMap = new Map(newParams.map((p) => [paramKey(p), p]));
@@ -207,7 +291,15 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
               message: `Parameter "${k}" became required`,
             });
           }
-          diffSchemaNode(oldP.schema, newP.schema, `${opLoc} param(${k})`, "request", changes);
+          diffSchemaNode(
+            oldP.schema,
+            newP.schema,
+            oldRoot,
+            newRoot,
+            `${opLoc} param(${k})`,
+            "request",
+            changes,
+          );
         }
       }
 
@@ -222,7 +314,6 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
         }
       }
 
-      // Request body JSON schema diff
       const oldReqSchema =
         isObj(oldOp.requestBody) &&
         isObj(oldOp.requestBody.content) &&
@@ -237,10 +328,17 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
           : undefined;
 
       if (oldReqSchema && newReqSchema) {
-        diffSchemaNode(oldReqSchema, newReqSchema, `${opLoc} requestBody`, "request", changes);
+        diffSchemaNode(
+          oldReqSchema,
+          newReqSchema,
+          oldRoot,
+          newRoot,
+          `${opLoc} requestBody`,
+          "request",
+          changes,
+        );
       }
 
-      // 200 / 201 JSON response schema diff
       const oldResponses = isObj(oldOp.responses) ? oldOp.responses : {};
       const newResponses = isObj(newOp.responses) ? newOp.responses : {};
       for (const statusCode of ["200", "201"]) {
@@ -266,6 +364,8 @@ export function diffOpenApiContracts(req: OpenApiDiffRequest): OpenApiDiffResult
             diffSchemaNode(
               oldRespSchema,
               newRespSchema,
+              oldRoot,
+              newRoot,
               `${opLoc} response(${statusCode})`,
               "response",
               changes,

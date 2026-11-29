@@ -1,9 +1,12 @@
 /**
- * Natural Selection Telemetry & Structured Metering Engine.
+ * Structured Telemetry Logger (Cloudflare Workers Observability).
  *
- * Emits 1-line structured JSON events (`foundry_meter`) consumed automatically
- * by Cloudflare Workers Observability (free tier) and maintains an in-isolate
- * rolling summary exposed via owner-authenticated `GET /admin/metrics`.
+ * Note (Audit fix MEDIUM-2):
+ *  In-isolate memory counters are ephemeral across Cloudflare's global V8 isolates
+ *  and are therefore treated strictly as diagnostic/local telemetry, NOT authoritative
+ *  accounting. Authoritative revenue & natural selection truth is computed directly
+ *  from Base Mainnet on-chain USDC Transfer logs in `scripts/foundry-pulse.mjs`
+ *  plus persistent Cloudflare Workers Observability structured logs.
  */
 
 export type MeterOutcome =
@@ -11,11 +14,6 @@ export type MeterOutcome =
   | "paid_success"
   | "client_error"
   | "server_error";
-
-export type NaturalSelectionSignal =
-  | "SCALE_AND_SPAWN"
-  | "OBSERVE_PRICE_OR_SCHEMA"
-  | "OBSERVE_OR_PRUNE";
 
 export interface EndpointCounter {
   endpoint: string;
@@ -25,33 +23,16 @@ export interface EndpointCounter {
   paidSuccess200: number;
   clientErrors4xx: number;
   serverErrors5xx: number;
-  estimatedGrossUsd: number;
   lastCalledAtUtc: string | null;
 }
 
-export interface NaturalSelectionReport {
-  startedAtUtc: string;
-  generatedAtUtc: string;
-  totalPaidCalls: number;
-  totalEstimatedGrossUsd: number;
-  endpoints: (EndpointCounter & {
-    conversionRate: number;
-    signal: NaturalSelectionSignal;
-  })[];
-}
-
 const KNOWN_ENDPOINTS = [
-  "/v1/validate/schema",
-  "/v1/validate/cron",
-  "/v1/validate/ledger",
-  "/v1/allocate/proportional",
-  "/v1/attest/artifact",
-  "/v1/guard/policy",
-  "/v1/diff/breaking-openapi",
-  "/v1/solve/constraints",
-  "/v1/solve/schedule-windows",
-  "/v1/attest/bundle",
   "/v1/state/budget-guard",
+  "/v1/oracle/x402-counterparty",
+  "/v1/guard/evm-preflight",
+  "/v1/attest/artifact",
+  "/v1/attest/bundle",
+  "/v1/diff/breaking-openapi",
 ] as const;
 
 export function parseUsdPrice(priceStr: string): number {
@@ -67,17 +48,8 @@ export function classifyOutcome(status: number): MeterOutcome {
   return "server_error";
 }
 
-export function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-export class NaturalSelectionMeter {
-  private readonly startedAtUtc = new Date().toISOString();
+export class StructuredTelemetryLogger {
+  private readonly isolateStartedAtUtc = new Date().toISOString();
   private readonly counters = new Map<string, EndpointCounter>();
 
   constructor() {
@@ -90,7 +62,6 @@ export class NaturalSelectionMeter {
         paidSuccess200: 0,
         clientErrors4xx: 0,
         serverErrors5xx: 0,
-        estimatedGrossUsd: 0,
         lastCalledAtUtc: null,
       });
     }
@@ -103,6 +74,7 @@ export class NaturalSelectionMeter {
     latencyMs: number;
     userAgent?: string;
     x402Enabled: boolean;
+    payer?: string | null;
   }): void {
     const now = new Date().toISOString();
     const outcome = classifyOutcome(params.status);
@@ -117,7 +89,6 @@ export class NaturalSelectionMeter {
         paidSuccess200: 0,
         clientErrors4xx: 0,
         serverErrors5xx: 0,
-        estimatedGrossUsd: 0,
         lastCalledAtUtc: null,
       };
       this.counters.set(params.endpoint, bucket);
@@ -126,23 +97,11 @@ export class NaturalSelectionMeter {
     bucket.unitPriceUsd = params.unitPriceUsd;
     bucket.totalRequests += 1;
     bucket.lastCalledAtUtc = now;
+    if (outcome === "payment_required") bucket.challenges402 += 1;
+    else if (outcome === "paid_success") bucket.paidSuccess200 += 1;
+    else if (outcome === "client_error") bucket.clientErrors4xx += 1;
+    else bucket.serverErrors5xx += 1;
 
-    if (outcome === "payment_required") {
-      bucket.challenges402 += 1;
-    } else if (outcome === "paid_success") {
-      bucket.paidSuccess200 += 1;
-      if (params.x402Enabled) {
-        bucket.estimatedGrossUsd = Number(
-          (bucket.estimatedGrossUsd + params.unitPriceUsd).toFixed(6),
-        );
-      }
-    } else if (outcome === "client_error") {
-      bucket.clientErrors4xx += 1;
-    } else {
-      bucket.serverErrors5xx += 1;
-    }
-
-    // Structured JSON event for Cloudflare Workers Observability aggregation
     console.log(
       JSON.stringify({
         event: "foundry_meter",
@@ -151,6 +110,7 @@ export class NaturalSelectionMeter {
         outcome,
         priceUsd: params.unitPriceUsd,
         x402Enabled: params.x402Enabled,
+        payer: params.payer ?? null,
         latencyMs: params.latencyMs,
         userAgent: (params.userAgent ?? "").slice(0, 120),
         ts: now,
@@ -158,38 +118,12 @@ export class NaturalSelectionMeter {
     );
   }
 
-  getReport(): NaturalSelectionReport {
-    let totalPaidCalls = 0;
-    let totalEstimatedGrossUsd = 0;
-
-    const endpoints = Array.from(this.counters.values()).map((c) => {
-      totalPaidCalls += c.paidSuccess200;
-      totalEstimatedGrossUsd += c.estimatedGrossUsd;
-
-      const demandBase = c.challenges402 + c.paidSuccess200;
-      const conversionRate =
-        demandBase > 0 ? Number((c.paidSuccess200 / demandBase).toFixed(4)) : 0;
-
-      let signal: NaturalSelectionSignal = "OBSERVE_OR_PRUNE";
-      if (c.paidSuccess200 > 0) {
-        signal = "SCALE_AND_SPAWN";
-      } else if (c.challenges402 > 0) {
-        signal = "OBSERVE_PRICE_OR_SCHEMA";
-      }
-
-      return {
-        ...c,
-        conversionRate,
-        signal,
-      };
-    });
-
+  getIsolateDiagnosticSummary() {
     return {
-      startedAtUtc: this.startedAtUtc,
+      note: "Ephemeral per-isolate diagnostics. Use Base Mainnet on-chain USDC logs (foundry-pulse.mjs) and Cloudflare Observability for authoritative totals.",
+      isolateStartedAtUtc: this.isolateStartedAtUtc,
       generatedAtUtc: new Date().toISOString(),
-      totalPaidCalls,
-      totalEstimatedGrossUsd: Number(totalEstimatedGrossUsd.toFixed(6)),
-      endpoints,
+      endpoints: Array.from(this.counters.values()),
     };
   }
 }

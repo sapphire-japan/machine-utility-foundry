@@ -148,9 +148,10 @@ export async function evaluatePreActionPolicy(
     }
   }
 
-  if (Array.isArray(policy.forbiddenPatterns)) {
+  if (Array.isArray(policy.forbiddenPatterns) && policy.forbiddenPatterns.length > 0) {
+    const lowerSerialized = serializedArgs.toLowerCase();
     for (const pat of policy.forbiddenPatterns.slice(0, 20)) {
-      if (pat && serializedArgs.toLowerCase().includes(pat.toLowerCase())) {
+      if (pat && lowerSerialized.includes(pat.toLowerCase())) {
         violations.push({
           code: "FORBIDDEN_PATTERN_MATCH",
           severity: "HIGH",

@@ -1,17 +1,13 @@
 import { canonicalHash } from "./canonical.js";
 
 /**
- * Gen-3 Engine: Stateful Multi-Agent Shared Budget & Nonce Replay Guard.
+ * Hardened Gen-3 Stateful Multi-Agent Shared Budget & Nonce Replay Guard.
  *
- * Bridges paid x402 calls (`POST /v1/state/budget-guard`) to a dedicated
- * Internet Computer (ICP Caffeine) stateful canister that atomically enforces:
- *   1. Replay protection via immutable seen-nonce registry
- *   2. Shared cumulative budget cap across distributed agent swarms
- *   3. Max per-transaction limit & tamper-proof on-chain audit ledger
- *
- * When ICP_BUDGET_GUARD_BASE_URL is not yet configured, falls back cleanly
- * to stateless pre-validation with `stateAnchoredOnChain: false` so clients
- * and tests receive deterministic output without errors.
+ * Security upgrades from Red-Team Audit (CRITICAL-4 & HIGH-1):
+ *  - Strictly namespaces every `vaultId` by the cryptographically verified
+ *    x402 `payer` wallet address (`${payer}:${vaultId}`), making cross-tenant
+ *    vault destruction, squatting, or budget snooping impossible.
+ *  - Hides raw ICP canister URL behind Cloudflare Worker origin.
  */
 
 export interface BudgetGuardRequest {
@@ -19,7 +15,7 @@ export interface BudgetGuardRequest {
   agentId: string;
   nonce: string;
   action: string;
-  amountMicroUsd: number; // integer micro-USD (1_000_000 = $1.00)
+  amountMicroUsd: number;
   budgetCapMicroUsd: number;
   maxSingleMicroUsd?: number;
 }
@@ -28,6 +24,7 @@ export interface BudgetGuardResult {
   decision: "ALLOW" | "DENY";
   reason: string;
   stateAnchoredOnChain: boolean;
+  payerNamespace: string;
   vaultId: string;
   nonce: string;
   cumulativeSpentMicroUsd: number;
@@ -36,8 +33,6 @@ export interface BudgetGuardResult {
   decisionSha256: string;
   onChainProof: {
     network: "icp";
-    canisterUrl: string;
-    vaultStatusUrl: string;
     timestampNs?: string;
   } | null;
 }
@@ -45,21 +40,29 @@ export interface BudgetGuardResult {
 export async function enforceStatefulBudgetGuard(
   req: BudgetGuardRequest,
   config: {
-    icpBudgetGuardBaseUrl?: string;
+    icpBudgetGuardBaseUrl: string;
     icpBudgetGuardSecret?: string;
+    payerAddress: string;
   },
 ): Promise<BudgetGuardResult> {
+  const payerNamespace = config.payerAddress.toLowerCase();
+  const namespacedVaultId = `${payerNamespace}:${req.vaultId}`.slice(0, 128);
   const amount = Math.trunc(req.amountMicroUsd);
   const cap = Math.trunc(req.budgetCapMicroUsd);
   const maxSingle =
     typeof req.maxSingleMicroUsd === "number" ? Math.trunc(req.maxSingleMicroUsd) : cap;
 
   if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(cap) || cap <= 0) {
-    const { sha256 } = await canonicalHash({ req, decision: "DENY", reason: "INVALID_NUMERIC_BOUNDS" });
+    const { sha256 } = await canonicalHash({
+      namespacedVaultId,
+      decision: "DENY",
+      reason: "INVALID_NUMERIC_BOUNDS",
+    });
     return {
       decision: "DENY",
       reason: "amountMicroUsd must be >= 0 and budgetCapMicroUsd must be > 0",
       stateAnchoredOnChain: false,
+      payerNamespace,
       vaultId: req.vaultId,
       nonce: req.nonce,
       cumulativeSpentMicroUsd: 0,
@@ -70,103 +73,66 @@ export async function enforceStatefulBudgetGuard(
     };
   }
 
-  const baseUrl = config.icpBudgetGuardBaseUrl?.trim().replace(/\/+$/, "");
+  const baseUrl = config.icpBudgetGuardBaseUrl.trim().replace(/\/+$/, "");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (config.icpBudgetGuardSecret) {
+    headers["X-Guard-Secret"] = config.icpBudgetGuardSecret;
+  }
 
-  if (baseUrl) {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (config.icpBudgetGuardSecret) {
-      headers["X-Guard-Secret"] = config.icpBudgetGuardSecret;
-    }
-
-    const res = await fetch(`${baseUrl}/api/spend-check`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        vaultId: req.vaultId,
-        agentId: req.agentId,
-        nonce: req.nonce,
-        action: req.action,
-        amountMicroUsd: amount,
-        budgetCapMicroUsd: cap,
-        maxSingleMicroUsd: maxSingle,
-      }),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`ICP Budget Guard canister failed (${res.status}): ${errText.slice(0, 200)}`);
-    }
-
-    const data = (await res.json()) as {
-      decision: "ALLOW" | "DENY";
-      reason: string;
-      cumulativeSpentMicroUsd: number;
-      remainingMicroUsd: number;
-      replayDetected: boolean;
-      timestampNs?: string;
-    };
-
-    const { sha256 } = await canonicalHash({
-      vaultId: req.vaultId,
-      agentId: req.agentId,
-      nonce: req.nonce,
+  const res = await fetch(`${baseUrl}/api/spend-check`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      vaultId: namespacedVaultId,
+      agentId: req.agentId.slice(0, 128),
+      nonce: req.nonce.slice(0, 128),
+      action: req.action.slice(0, 128),
       amountMicroUsd: amount,
-      decision: data.decision,
-      reason: data.reason,
-      cumulativeSpentMicroUsd: data.cumulativeSpentMicroUsd,
-      timestampNs: data.timestampNs ?? null,
-    });
+      budgetCapMicroUsd: cap,
+      maxSingleMicroUsd: maxSingle,
+    }),
+  });
 
-    return {
-      decision: data.decision,
-      reason: data.reason,
-      stateAnchoredOnChain: true,
-      vaultId: req.vaultId,
-      nonce: req.nonce,
-      cumulativeSpentMicroUsd: data.cumulativeSpentMicroUsd,
-      remainingMicroUsd: data.remainingMicroUsd,
-      replayDetected: Boolean(data.replayDetected),
-      decisionSha256: sha256,
-      onChainProof: {
-        network: "icp",
-        canisterUrl: baseUrl,
-        vaultStatusUrl: `${baseUrl}/api/vault/${encodeURIComponent(req.vaultId)}`,
-        timestampNs: data.timestampNs,
-      },
-    };
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`ICP Budget Guard failed (${res.status}): ${errText.slice(0, 200)}`);
   }
 
-  // Stateless fallback before Gen-3 ICP canister URL is attached
-  let decision: "ALLOW" | "DENY" = "ALLOW";
-  let reason = "OK_STATELESS_PREVIEW";
-  if (amount > maxSingle) {
-    decision = "DENY";
-    reason = "MAX_SINGLE_EXCEEDED";
-  } else if (amount > cap) {
-    decision = "DENY";
-    reason = "BUDGET_CAP_EXCEEDED";
-  }
+  const data = (await res.json()) as {
+    decision: "ALLOW" | "DENY";
+    reason: string;
+    cumulativeSpentMicroUsd: number;
+    remainingMicroUsd: number;
+    replayDetected: boolean;
+    timestampNs?: string;
+  };
 
-  const cumulativeSpentMicroUsd = decision === "ALLOW" ? amount : 0;
-  const remainingMicroUsd = Math.max(0, cap - cumulativeSpentMicroUsd);
   const { sha256 } = await canonicalHash({
+    payerNamespace,
     vaultId: req.vaultId,
+    agentId: req.agentId,
     nonce: req.nonce,
-    decision,
-    reason,
-    cumulativeSpentMicroUsd,
+    amountMicroUsd: amount,
+    decision: data.decision,
+    reason: data.reason,
+    cumulativeSpentMicroUsd: data.cumulativeSpentMicroUsd,
+    timestampNs: data.timestampNs ?? null,
   });
 
   return {
-    decision,
-    reason,
-    stateAnchoredOnChain: false,
+    decision: data.decision,
+    reason: data.reason,
+    stateAnchoredOnChain: true,
+    payerNamespace,
     vaultId: req.vaultId,
     nonce: req.nonce,
-    cumulativeSpentMicroUsd,
-    remainingMicroUsd,
-    replayDetected: false,
+    cumulativeSpentMicroUsd: data.cumulativeSpentMicroUsd,
+    remainingMicroUsd: data.remainingMicroUsd,
+    replayDetected: Boolean(data.replayDetected),
     decisionSha256: sha256,
-    onChainProof: null,
+    onChainProof: {
+      network: "icp",
+      timestampNs: data.timestampNs,
+    },
   };
 }

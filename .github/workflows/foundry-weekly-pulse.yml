@@ -1,4 +1,4 @@
-name: Foundry Weekly Autonomous Pulse & Natural Selection Audit
+name: Foundry Weekly Autonomous Pulse & On-Chain Revenue Audit
 
 on:
   schedule:
@@ -14,14 +14,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run Live Pulse & Natural Selection Audit
+      - name: Run Live Pulse & Base On-Chain USDC Revenue Audit
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
           ICP_ORACLE_URL: https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io
-          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+          ICP_BUDGET_GUARD_URL: https://7m2nf-oiaaa-aaaab-qhriq-cai.raw.icp0.io
         run: |
-          node scripts/foundry-pulse.mjs > pulse-report.json
-          echo "## Foundry Weekly Pulse Report" >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          node scripts/foundry-pulse.mjs > pulse-report.json 2> pulse-error.log
+          EXIT_CODE=$?
+          echo "## Foundry Weekly Pulse & On-Chain Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat pulse-report.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [ -s pulse-error.log ]; then
+            echo "### Errors" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat pulse-error.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $EXIT_CODE
