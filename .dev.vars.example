@@ -15,9 +15,14 @@ X402_NETWORK=eip155:84532
 # - Mainnet (PayAI public): https://facilitator.payai.network
 X402_FACILITATOR_URL=https://x402.org/facilitator
 
-# Optional: Only needed if using Coinbase CDP mainnet facilitator
+# Optional: Only needed if using Coinbase CDP mainnet facilitator (auto-enables CDP mode + CDP Bazaar indexing)
+# Supports both Ed25519 Base64 keys and ECDSA P-256 PEM keys via zero-dependency WebCrypto JWT signing.
 # CDP_API_KEY_ID=
 # CDP_API_KEY_SECRET=
+
+# Optional: Enable dual-network [Base Mainnet USDC + Polygon Mainnet 18-decimal JPYC] x402 v2 accepts
+# ENABLE_POLYGON_JPYC=false
+# JPYC_PAY_TO=0x0000000000000000000000000000000000000000
 
 # Optional: Paste your new ICP Caffeine canister URL once published (Step 2)
 # Example: https://<canister-id>.icp0.io

@@ -49,6 +49,9 @@ export interface HistoricalReputationSummary {
   historicalMaxUsd: number | null;
   baitAndSwitchDetected: boolean;
   priceSpikeDetected: boolean;
+  settledCalls30d: number | null;
+  uniquePayers30d: number | null;
+  washTradeSuspected: boolean;
   merchantWalletEndpoints: number;
   merchantHealthyRate: number | null;
   ledgerProof: {
@@ -155,6 +158,9 @@ function buildEmptyHistorical(
     historicalMaxUsd: null,
     baitAndSwitchDetected: false,
     priceSpikeDetected: false,
+    settledCalls30d: null,
+    uniquePayers30d: null,
+    washTradeSuspected: false,
     merchantWalletEndpoints: 0,
     merchantHealthyRate: null,
     ledgerProof: {
@@ -463,6 +469,23 @@ export async function probeX402Counterparty(
     historical.catalogAdvertisedUsd = epHistory.catalogUsd;
     historical.historicalMinUsd = epHistory.minLiveUsd;
     historical.historicalMaxUsd = epHistory.maxLiveUsd;
+    historical.settledCalls30d = epHistory.settledCalls30d ?? null;
+    historical.uniquePayers30d = epHistory.uniquePayers30d ?? null;
+    historical.washTradeSuspected = Boolean(epHistory.washTradeSuspected);
+
+    if (historical.washTradeSuspected) {
+      score -= 20;
+      findings.push({
+        code: "WASH_TRADING_SUSPECTED",
+        severity: "WARN",
+        message: `Suspected wash-traded popularity (${historical.settledCalls30d} calls from only ${historical.uniquePayers30d} unique payer(s) in 30d)`,
+      });
+    } else if (
+      historical.uniquePayers30d !== null &&
+      historical.uniquePayers30d >= 5
+    ) {
+      score += 5;
+    }
 
     if (
       historical.endpointUptime402Rate !== null &&
@@ -553,7 +576,8 @@ export async function probeX402Counterparty(
   }
 
   const hasCritical = findings.some((f) => f.severity === "CRITICAL");
-  const finalScore = Math.min(100, Math.max(0, hasCritical ? Math.min(score, 45) : score));
+  const cappedByWash = historical.washTradeSuspected ? Math.min(score, 75) : score;
+  const finalScore = Math.min(100, Math.max(0, hasCritical ? Math.min(cappedByWash, 45) : cappedByWash));
   const verdict: "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY" = hasCritical
     ? "DO_NOT_PAY"
     : finalScore >= 80

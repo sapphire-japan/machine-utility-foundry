@@ -1,19 +1,20 @@
 {
-  "title": "AI Agent Trust Oracle & EVM Preflight Guard (v1.0)",
-  "description": "Execute non-locally-replaceable live agent safety & contract audits: x402 counterparty trust probe, Base Mainnet EVM preflight simulator, or $ref-resolving OpenAPI 3.x breaking-change diff.",
+  "title": "AI Agent Trust Oracle & EVM Preflight Guard (v1.1.2)",
+  "description": "Execute non-locally-replaceable live agent safety, discovery & contract audits: neutral wash-filtered x402 API recommender, counterparty trust & wash-trade probe, Base Mainnet EVM preflight simulator, or $ref-resolving OpenAPI 3.x breaking-change diff.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "operation": {
       "title": "Operation",
       "type": "string",
-      "description": "Operation to execute: x402_counterparty_probe | evm_preflight_guard | diff_breaking_openapi",
+      "description": "Operation to execute: recommend_x402_api | x402_counterparty_probe | evm_preflight_guard | diff_breaking_openapi",
       "enum": [
+        "recommend_x402_api",
         "x402_counterparty_probe",
         "evm_preflight_guard",
         "diff_breaking_openapi"
       ],
-      "default": "diff_breaking_openapi",
+      "default": "recommend_x402_api",
       "editor": "select"
     },
     "params": {
@@ -21,16 +22,9 @@
       "type": "object",
       "description": "JSON input object for the selected operation.",
       "prefill": {
-        "previous": {
-          "paths": {
-            "/v1/pay": { "post": {} }
-          }
-        },
-        "current": {
-          "paths": {
-            "/v1/pay": { "post": {} }
-          }
-        }
+        "need": "twitter search and social sentiment",
+        "maxPriceUsd": 0.05,
+        "limit": 3
       },
       "editor": "json"
     }

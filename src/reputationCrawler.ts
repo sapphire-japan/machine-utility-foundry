@@ -7,10 +7,13 @@ import { canonicalHash } from "./engines/canonical.js";
 import { attestArtifact } from "./engines/icpBridge.js";
 import {
   REPUTATION_SNAPSHOT,
+  detectWashTradeAnomaly,
   type EndpointReputationRecord,
   type WalletReputationRecord,
   type ReputationSnapshot,
 } from "./data/reputationSnapshot.js";
+
+export { detectWashTradeAnomaly };
 
 /**
  * Hardened Autonomous x402 Ecosystem Reputation Crawler & Edge KV Store (v1.1.0).
@@ -27,11 +30,32 @@ import {
  */
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const POLYGON_JPYC_LOWER = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const KV_LEDGER_KEY = "reputation:ledger:v1";
 
 const CDP_FEED_BASE = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources";
+const CDP_SEARCH_BASE = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/search";
 const PAYAI_FEED_BASE = "https://facilitator.payai.network/discovery/resources";
+const SEARCH_ROTATION_TERMS = ["api", "search", "crypto", "agent", "data", "trust", "token", "web"];
+
+export function parseAtomicTokenToUsd(rawAmt: unknown, assetAddr: unknown): number | null {
+  if (rawAmt === undefined || rawAmt === null) return null;
+  const s = String(rawAmt).trim();
+  if (!/^\d{1,26}$/.test(s)) return null;
+  const assetLower = typeof assetAddr === "string" ? assetAddr.toLowerCase() : "";
+  if (assetLower === POLYGON_JPYC_LOWER) {
+    // 18-decimal JPYC -> approx USD at 155 JPY/USD (prevents 10^12x 6-decimal miscalculation!)
+    const jpy = Number(s) / 1e18;
+    return Number.isFinite(jpy) ? Number((jpy / 155).toFixed(6)) : null;
+  }
+  if (s.length > 15) {
+    // Generic 18-decimal ERC-20 safety fallback
+    const units18 = Number(s) / 1e18;
+    return Number.isFinite(units18) ? Number(units18.toFixed(6)) : null;
+  }
+  return Number((Number(s) / 1e6).toFixed(6));
+}
 
 const MAX_URL_KEY_LENGTH = 512;
 const MAX_STORED_ENDPOINTS = 500;
@@ -160,6 +184,29 @@ interface CandidateItem {
   catalogUsd: number | null;
   catalogPayTo: string | null;
   catalogNetwork: string | null;
+  settledCalls30d: number | null;
+  uniquePayers30d: number | null;
+}
+
+async function fetchCdpSearchItems(query: string, limit: number): Promise<Record<string, unknown>[]> {
+  const url = `${CDP_SEARCH_BASE}?query=${encodeURIComponent(query)}&limit=${limit}`;
+  try {
+    const res = await fetchWithTimeout(url, { method: "GET" }, 4500);
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      return [];
+    }
+    const text = await readBoundedText(res, 1024 * 1024);
+    const parsed = JSON.parse(text) as { resources?: unknown[] };
+    return Array.isArray(parsed.resources)
+      ? parsed.resources.filter(
+          (x): x is Record<string, unknown> =>
+            typeof x === "object" && x !== null && !Array.isArray(x),
+        )
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 async function fetchFeedItems(
@@ -204,6 +251,8 @@ function extractRawCandidateFields(item: Record<string, unknown>): {
   catalogUsd: number | null;
   catalogNetwork: string | null;
   catalogPayTo: string | null;
+  settledCalls30d: number | null;
+  uniquePayers30d: number | null;
 } {
   const acceptsArr = Array.isArray(item.accepts)
     ? item.accepts.filter(
@@ -244,12 +293,34 @@ function extractRawCandidateFields(item: Record<string, unknown>): {
   const catalogNetwork = sanitizeNetworkId(baseAccept?.network);
   const catalogPayTo = sanitizePayToAddress(baseAccept?.payTo, catalogNetwork);
   const rawAmt = baseAccept?.amount ?? baseAccept?.maxAmountRequired;
-  const catalogUsd =
-    rawAmt !== undefined && /^\d{1,15}$/.test(String(rawAmt))
-      ? Number((Number(rawAmt) / 1e6).toFixed(6))
+  const catalogUsd = parseAtomicTokenToUsd(rawAmt, baseAccept?.asset);
+
+  const quality =
+    typeof item.quality === "object" && item.quality !== null
+      ? (item.quality as { l30DaysTotalCalls?: unknown; l30DaysUniquePayers?: unknown })
+      : undefined;
+  const settledCalls30d =
+    typeof quality?.l30DaysTotalCalls === "number" &&
+    Number.isInteger(quality.l30DaysTotalCalls) &&
+    quality.l30DaysTotalCalls >= 0
+      ? quality.l30DaysTotalCalls
+      : null;
+  const uniquePayers30d =
+    typeof quality?.l30DaysUniquePayers === "number" &&
+    Number.isInteger(quality.l30DaysUniquePayers) &&
+    quality.l30DaysUniquePayers >= 0
+      ? quality.l30DaysUniquePayers
       : null;
 
-  return { rawResource, method, catalogUsd, catalogNetwork, catalogPayTo };
+  return {
+    rawResource,
+    method,
+    catalogUsd,
+    catalogNetwork,
+    catalogPayTo,
+    settledCalls30d,
+    uniquePayers30d,
+  };
 }
 
 async function probeCandidate(
@@ -325,10 +396,7 @@ async function probeCandidate(
     const liveAsset = typeof chosen?.asset === "string" ? chosen.asset : null;
     const livePayTo = sanitizePayToAddress(chosen?.payTo, liveNetwork) ?? cand.catalogPayTo;
     const rawAmt = chosen?.amount ?? chosen?.maxAmountRequired;
-    const liveUsd =
-      rawAmt !== undefined && /^\d{1,15}$/.test(String(rawAmt))
-        ? Number((Number(rawAmt) / 1e6).toFixed(6))
-        : null;
+    const liveUsd = parseAtomicTokenToUsd(rawAmt, liveAsset);
 
     const isOfficialBase =
       (liveNetwork === "eip155:8453" || liveNetwork === "base") &&
@@ -398,17 +466,20 @@ export async function executeReputationSweep(
 
   const prevCursors = prev.feedCursors ?? { cdpOffset: 0, payaiOffset: 0 };
 
-  // Fetch paginated slices from BOTH Coinbase CDP Bazaar and PayAI Bazaar in parallel
+  // Fetch paginated slices from BOTH Coinbase CDP Bazaar, PayAI Bazaar, and CDP Quality Search in parallel
   const payaiLimit = Math.min(pageLimit, 8);
-  const [cdpPage, payaiPage] = await Promise.all([
+  const searchTerm = SEARCH_ROTATION_TERMS[(prev.totalSweeps ?? 0) % SEARCH_ROTATION_TERMS.length]!;
+  const [cdpPage, payaiPage, cdpSearchItems] = await Promise.all([
     fetchFeedItems(CDP_FEED_BASE, pageLimit, prevCursors.cdpOffset),
     fetchFeedItems(PAYAI_FEED_BASE, payaiLimit, prevCursors.payaiOffset),
+    fetchCdpSearchItems(searchTerm, Math.min(pageLimit, 8)),
   ]);
 
-  // Interleave CDP and PayAI items 1:1 so both ecosystems are always represented!
+  // Interleave CDP Search (with 30d settlement quality), CDP Feed, and PayAI items so all ecosystems are represented!
   const interleavedRaw: Record<string, unknown>[] = [];
-  const maxLen = Math.max(cdpPage.items.length, payaiPage.items.length);
+  const maxLen = Math.max(cdpPage.items.length, payaiPage.items.length, cdpSearchItems.length);
   for (let i = 0; i < maxLen; i++) {
+    if (i < cdpSearchItems.length) interleavedRaw.push(cdpSearchItems[i]!);
     if (i < cdpPage.items.length) interleavedRaw.push(cdpPage.items[i]!);
     if (i < payaiPage.items.length) interleavedRaw.push(payaiPage.items[i]!);
   }
@@ -440,6 +511,8 @@ export async function executeReputationSweep(
       catalogUsd: extracted.catalogUsd,
       catalogPayTo: extracted.catalogPayTo,
       catalogNetwork: extracted.catalogNetwork,
+      settledCalls30d: extracted.settledCalls30d,
+      uniquePayers30d: extracted.uniquePayers30d,
     });
   }
 
@@ -481,6 +554,10 @@ export async function executeReputationSweep(
           : r.liveUsd
         : (existing?.maxLiveUsd ?? null);
 
+    const settledCalls30d = r.cand.settledCalls30d ?? existing?.settledCalls30d ?? null;
+    const uniquePayers30d = r.cand.uniquePayers30d ?? existing?.uniquePayers30d ?? null;
+    const washTradeSuspected = detectWashTradeAnomaly(settledCalls30d, uniquePayers30d);
+
     endpointMap.set(r.cand.key, {
       url: r.cand.key,
       origin: r.cand.origin,
@@ -498,6 +575,9 @@ export async function executeReputationSweep(
       maxLiveUsd,
       baitAndSwitchCount:
         (existing?.baitAndSwitchCount ?? 0) + (r.baitAndSwitch ? 1 : 0),
+      settledCalls30d,
+      uniquePayers30d,
+      washTradeSuspected,
       consecutiveFailures: r.valid402 ? 0 : (existing?.consecutiveFailures ?? 0) + 1,
       firstSeenUtc: existing?.firstSeenUtc ?? nowUtc,
       lastSeenUtc: nowUtc,

@@ -4,15 +4,15 @@
  *
  * Modes:
  *   1. `npm.cmd run bazaar:check`
- *      Dry-run verification of all 6 live 402 challenges, Bazaar discovery schemas,
- *      and required USDC budget ($0.125 total; 0 ETH gas needed via EIP-3009).
+ *      Dry-run verification of all 7 live 402 challenges, Bazaar discovery schemas,
+ *      and required USDC budget ($0.055 total; 0 ETH gas needed via EIP-3009).
  *   2. `npm.cmd run bazaar:new-wallet`
  *      Generates a fresh one-time local test wallet (never saved to disk) so you can
- *      fund it with $0.15 Base USDC (without exposing your main wallet's private key).
+ *      fund it with $0.06 Base USDC (without exposing your main wallet's private key).
  *   3. `npm.cmd run bazaar:bootstrap`
  *      Prompts with masked `****` input for the temporary buyer private key, verifies
- *      Base USDC balance >= $0.125, settles 1 real x402 call across all 6 endpoints
- *      (auto-indexing every endpoint on PayAI / x402 Bazaar while returning the $0.125
+ *      Base USDC balance >= $0.055, settles 1 real x402 call across all 7 endpoints
+ *      (auto-indexing every endpoint on CDP / PayAI Bazaar while returning the $0.055
  *      straight into your own receiving wallet!), and verifies ICP v2 receipt lookup.
  */
 
@@ -30,24 +30,32 @@ const BASE_RPC_URLS = [
   "https://base-rpc.publicnode.com",
 ];
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const REQUIRED_ATOMIC_USDC = 125_000n; // $0.125 total ($0.015 + $0.01 + $0.02 + $0.01 + $0.05 + $0.02)
+const REQUIRED_ATOMIC_USDC = 55_000n; // $0.055 total ($0.005 + $0.005 + $0.005 + $0.01 + $0.005 + $0.015 + $0.01)
 
 const BOOTSTRAP_CALLS = [
   {
+    path: "/v1/x402/recommend",
+    expectedUsd: 0.005,
+    body: {
+      need: "twitter search and social data",
+      limit: 3,
+    },
+  },
+  {
     path: "/v1/state/budget-guard",
-    expectedUsd: 0.015,
+    expectedUsd: 0.005,
     body: {
       vaultId: "bazaar-bootstrap-vault",
       agentId: "foundry-bootstrapper",
       nonce: `boot-${Date.now()}-1`,
       action: "bazaar_index_open",
-      amountMicroUsd: 15000,
+      amountMicroUsd: 5000,
       budgetCapMicroUsd: 5000000,
     },
   },
   {
     path: "/v1/oracle/x402-counterparty",
-    expectedUsd: 0.01,
+    expectedUsd: 0.005,
     body: {
       targetUrl: "https://x402.org",
       method: "GET",
@@ -56,7 +64,7 @@ const BOOTSTRAP_CALLS = [
   },
   {
     path: "/v1/guard/evm-preflight",
-    expectedUsd: 0.02,
+    expectedUsd: 0.01,
     body: {
       from: "0x1111111111111111111111111111111111111111",
       to: BASE_USDC,
@@ -68,11 +76,11 @@ const BOOTSTRAP_CALLS = [
   },
   {
     path: "/v1/attest/artifact",
-    expectedUsd: 0.01,
+    expectedUsd: 0.005,
     body: {
       agentId: "foundry-bootstrapper",
       artifactType: "bazaar-genesis-proof",
-      payload: { service: "machine-utility-foundry", version: "1.0.1", status: "live" },
+      payload: { service: "machine-utility-foundry", version: "1.1.2", status: "live" },
       schema: {
         type: "object",
         required: ["service", "version", "status"],
@@ -86,12 +94,12 @@ const BOOTSTRAP_CALLS = [
   },
   {
     path: "/v1/attest/bundle",
-    expectedUsd: 0.05,
+    expectedUsd: 0.015,
     body: {
       agentId: "foundry-bootstrapper",
       artifactType: "bazaar-compliance-genesis",
       action: "bootstrap_index",
-      amountUsd: 0.05,
+      amountUsd: 0.015,
       payload: { batchId: "genesis-001", verified: true },
       schema: {
         type: "object",
@@ -109,7 +117,7 @@ const BOOTSTRAP_CALLS = [
   },
   {
     path: "/v1/diff/breaking-openapi",
-    expectedUsd: 0.02,
+    expectedUsd: 0.01,
     body: {
       previous: {
         openapi: "3.1.0",
@@ -241,11 +249,11 @@ async function main() {
     console.log(`  Address (Base Mainnet) : ${acc.address}`);
     console.log(`  Private Key (copy now) : ${pk}`);
     console.log("------------------------------------------------------------");
-    console.log("  1. Send $0.15 USDC on Base Mainnet to the Address above");
+    console.log("  1. Send $0.06 USDC on Base Mainnet to the Address above");
     console.log("     (NO ETH needed! EIP-3009 signature settlement is gasless).");
     console.log("  2. Run: npm.cmd run bazaar:bootstrap");
     console.log("     and paste the Private Key above at the masked **** prompt.");
-    console.log("     All $0.125 USDC settles directly into your own payTo wallet!");
+    console.log("     All $0.055 USDC settles directly into your own payTo wallet!");
     console.log("============================================================\n");
     return;
   }
@@ -280,10 +288,10 @@ async function main() {
 
   if (balanceAtomic < REQUIRED_ATOMIC_USDC) {
     console.error(
-      `\nInsufficient Base USDC: need at least $0.125 USDC, have $${(Number(balanceAtomic) / 1e6).toFixed(6)} USDC.`,
+      `\nInsufficient Base USDC: need at least $0.055 USDC, have $${(Number(balanceAtomic) / 1e6).toFixed(6)} USDC.`,
     );
     console.error(
-      `Send $0.15 USDC on Base Mainnet (eip155:8453) to ${account.address} (0 ETH gas required) and re-run.`,
+      `Send $0.06 USDC on Base Mainnet (eip155:8453) to ${account.address} (0 ETH gas required) and re-run.`,
     );
     process.exit(1);
   }
@@ -368,7 +376,7 @@ async function main() {
   }
 
   console.log("\n============================================================");
-  console.log("  ALL 6 ENDPOINTS SETTLED ON BASE MAINNET & INDEXED IN BAZAAR");
+  console.log("  ALL 7 ENDPOINTS SETTLED ON BASE MAINNET & INDEXED IN BAZAAR");
   console.log("============================================================");
   console.log(JSON.stringify(results, null, 2));
 }

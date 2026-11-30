@@ -66,14 +66,30 @@ import {
   diffOpenApiContracts,
   type OpenApiDiffRequest,
 } from "./engines/openapiDiff.js";
+import {
+  recommendX402Endpoints,
+  previewX402Recommendation,
+  type RecommendX402Request,
+  type RecommendX402Result,
+} from "./engines/x402Recommend.js";
+import {
+  buildFacilitatorConfig,
+  buildPolygonJpycAcceptOption,
+  POLYGON_MAINNET_CAIP2,
+} from "./cdpFacilitator.js";
 
 export interface Bindings {
   EVM_PAY_TO?: string;
+  JPYC_PAY_TO?: string;
+  ENABLE_POLYGON_JPYC?: string;
+  CDP_API_KEY_ID?: string;
+  CDP_API_KEY_SECRET?: string;
   X402_NETWORK?: string;
   X402_FACILITATOR_URL?: string;
   X402_ENABLED?: string;
   PRICE_BUDGET_GUARD?: string;
   PRICE_X402_ORACLE?: string;
+  PRICE_X402_RECOMMEND?: string;
   PRICE_EVM_PREFLIGHT?: string;
   PRICE_ATTEST_ARTIFACT?: string;
   PRICE_ATTEST_BUNDLE?: string;
@@ -93,6 +109,7 @@ type Variables = {
   bodySha256?: string;
   x402Payer?: string;
   x402Settled?: boolean;
+  precomputedRecommend?: RecommendX402Result;
 };
 
 const DEFAULT_PUBLIC_ORIGIN = "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
@@ -110,13 +127,45 @@ function isValidEvmAddress(addr?: string): addr is `0x${string}` {
 
 function getPrices(env?: Bindings) {
   return {
-    budgetGuard: env?.PRICE_BUDGET_GUARD || "$0.015",
-    x402Oracle: env?.PRICE_X402_ORACLE || "$0.01",
-    evmPreflight: env?.PRICE_EVM_PREFLIGHT || "$0.02",
-    attestArtifact: env?.PRICE_ATTEST_ARTIFACT || "$0.01",
-    attestBundle: env?.PRICE_ATTEST_BUNDLE || "$0.05",
-    diffOpenApi: env?.PRICE_DIFF_OPENAPI || "$0.02",
+    budgetGuard: env?.PRICE_BUDGET_GUARD || "$0.005",
+    x402Oracle: env?.PRICE_X402_ORACLE || "$0.005",
+    x402Recommend: env?.PRICE_X402_RECOMMEND || "$0.005",
+    evmPreflight: env?.PRICE_EVM_PREFLIGHT || "$0.01",
+    attestArtifact: env?.PRICE_ATTEST_ARTIFACT || "$0.005",
+    attestBundle: env?.PRICE_ATTEST_BUNDLE || "$0.015",
+    diffOpenApi: env?.PRICE_DIFF_OPENAPI || "$0.01",
   };
+}
+
+function extractMcpMetaPaymentSignature(params?: Record<string, unknown>): string | null {
+  if (!params || typeof params !== "object") return null;
+  const meta = params._meta;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+  const payment = (meta as Record<string, unknown>)["x402/payment"];
+  if (typeof payment === "string") {
+    const trimmed = payment.trim();
+    if (!trimmed || trimmed.length > 32768) return null;
+    return trimmed.startsWith("{") ? btoa(trimmed) : trimmed;
+  }
+  if (payment && typeof payment === "object" && !Array.isArray(payment)) {
+    const serialized = JSON.stringify(payment);
+    if (serialized.length > 32768) return null;
+    return btoa(serialized);
+  }
+  return null;
+}
+
+function decodeBase64JsonObject(raw?: string | null): Record<string, unknown> | null {
+  if (!raw || raw.length > 65536) return null;
+  try {
+    const norm = raw.trim().replace(/-/g, "+").replace(/_/g, "/");
+    const parsed = JSON.parse(atob(norm));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function getRecoverySecret(env?: Bindings): string | undefined {
@@ -166,6 +215,12 @@ function preValidatePaidRequest(
     case "/v1/oracle/x402-counterparty": {
       if (typeof body.targetUrl !== "string" || !body.targetUrl.trim() || body.targetUrl.length > 2048) {
         return { status: 400, error: "Required field: targetUrl (https:// string, max 2048 chars)." };
+      }
+      return null;
+    }
+    case "/v1/x402/recommend": {
+      if (typeof body.need !== "string" || body.need.trim().length < 2 || body.need.trim().length > 300) {
+        return { status: 400, error: "Required field: need (plain-language task string, 2..300 chars)." };
       }
       return null;
     }
@@ -287,16 +342,17 @@ function buildApp() {
     }),
   );
 
-  // Structured observability logging across all /v1/* routes
+  // Structured observability logging across all /v1/* paid routes
   app.use("/v1/*", async (c, next) => {
     const startMs = Date.now();
     await next();
-    if (c.req.method !== "POST") return;
     const path = new URL(c.req.url).pathname;
+    if (c.req.method !== "POST" && path !== "/v1/x402/recommend") return;
     const p = getPrices(c.env);
     const priceMap: Record<string, string> = {
       "/v1/state/budget-guard": p.budgetGuard,
       "/v1/oracle/x402-counterparty": p.x402Oracle,
+      "/v1/x402/recommend": p.x402Recommend,
       "/v1/guard/evm-preflight": p.evmPreflight,
       "/v1/attest/artifact": p.attestArtifact,
       "/v1/attest/bundle": p.attestBundle,
@@ -313,13 +369,10 @@ function buildApp() {
     });
   });
 
-  // Zero-Parse Unpaid Protection + Pre-Payment Structural Validation
+  // Zero-Parse Unpaid Protection + Pre-Payment Structural Validation + Zero-Charge Empty Recommend Gate
   app.use("/v1/*", async (c, next) => {
-    if (c.req.method !== "POST") {
-      await next();
-      return;
-    }
-
+    const reqUrl = new URL(c.req.url);
+    const path = reqUrl.pathname;
     const x402Enabled = (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false";
     const hasPaymentAttempt = Boolean(
       c.req.header("payment-signature") ||
@@ -327,13 +380,70 @@ function buildApp() {
         c.req.header("x-settlement-recovery-token"),
     );
 
+    // Special GET handling for /v1/x402/recommend?need=... (Zero-Charge when 0 matches!)
+    if (c.req.method === "GET" && path === "/v1/x402/recommend") {
+      const rawNeed = c.req.query("need");
+      if (rawNeed === undefined || rawNeed === "") {
+        // Allow unpaid bare GET /v1/x402/recommend to emit 402 + Bazaar schema for indexers;
+        // reject paid attempts missing `need` BEFORE settlement!
+        if (!x402Enabled || hasPaymentAttempt) {
+          return c.json({ error: "Query parameter 'need' (2..300 chars) is required." }, 400);
+        }
+        await next();
+        return;
+      }
+      const trimmedNeed = rawNeed.trim();
+      if (trimmedNeed.length < 2 || trimmedNeed.length > 300) {
+        return c.json({ error: "Query parameter 'need' must be between 2 and 300 characters." }, 400);
+      }
+
+      const maxPriceStr = c.req.query("maxPriceUsd");
+      const maxPriceUsd = maxPriceStr !== undefined ? Number(maxPriceStr) : undefined;
+      const limitStr = c.req.query("limit");
+      const limit = limitStr !== undefined ? Number(limitStr) : undefined;
+      const excludeSelf = c.req.query("excludeSelf") === "true";
+      const networkFilter = c.req.query("network")?.trim() || undefined;
+
+      const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+      const preEval = await recommendX402Endpoints(
+        {
+          need: trimmedNeed,
+          maxPriceUsd: Number.isFinite(maxPriceUsd) ? maxPriceUsd : undefined,
+          network: networkFilter,
+          limit: Number.isFinite(limit) ? limit : undefined,
+          excludeSelf,
+        },
+        {
+          snapshotOverride: liveLedger,
+          publicOrigin: reqUrl.origin,
+          foundryPayTo: c.env?.EVM_PAY_TO,
+          charged: false,
+        },
+      );
+
+      // ETHICAL GUARANTEE: Never settle payment when 0 verified endpoints match!
+      if (preEval.picks.length === 0) {
+        return c.json(preEval, 200);
+      }
+
+      const { sha256 } = await canonicalHash({ need: trimmedNeed, networkFilter, maxPriceUsd, limit });
+      c.set("bodySha256", sha256);
+      c.set("precomputedRecommend", preEval);
+      await next();
+      return;
+    }
+
+    if (c.req.method !== "POST") {
+      await next();
+      return;
+    }
+
     if (x402Enabled && !hasPaymentAttempt) {
       await c.req.raw.body?.cancel().catch(() => {});
       await next();
       return;
     }
 
-    const path = new URL(c.req.url).pathname;
     const isOpenApiRoute = path === "/v1/diff/breaking-openapi";
     const maxBytes = isOpenApiRoute ? OPENAPI_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
     const bounds = isOpenApiRoute
@@ -362,6 +472,21 @@ function buildApp() {
       return c.json({ error: preErr.error }, preErr.status);
     }
 
+    // For POST /v1/x402/recommend: run <2ms KV/seed match BEFORE settlement; skip charge if 0 picks!
+    if (path === "/v1/x402/recommend") {
+      const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+      const preEval = await recommendX402Endpoints(parsed as RecommendX402Request, {
+        snapshotOverride: liveLedger,
+        publicOrigin: reqUrl.origin,
+        foundryPayTo: c.env?.EVM_PAY_TO,
+        charged: false,
+      });
+      if (preEval.picks.length === 0) {
+        return c.json(preEval, 200);
+      }
+      c.set("precomputedRecommend", preEval);
+    }
+
     const { sha256 } = await canonicalHash(parsed);
     c.set("parsedBody", parsed);
     c.set("bodySha256", sha256);
@@ -369,12 +494,13 @@ function buildApp() {
     await next();
   });
 
-  // Hardened Pre-Settlement x402 Gate (Settle BEFORE Side-Effect + Payer Binding + Recovery)
+  // Hardened Pre-Settlement x402 Gate (CDP Facilitator Auto-Switch + Optional Polygon JPYC + Recovery)
   let cachedGateKey = "";
   let cachedGate: ReturnType<typeof createPreSettlementX402Middleware> | null = null;
 
   app.use("/v1/*", async (c, next) => {
-    if (c.req.method !== "POST") {
+    const path = new URL(c.req.url).pathname;
+    if (c.req.method !== "POST" && !(c.req.method === "GET" && path === "/v1/x402/recommend")) {
       await next();
       return;
     }
@@ -398,16 +524,26 @@ function buildApp() {
     }
 
     const network = (c.env?.X402_NETWORK || "eip155:8453") as Network;
-    const facilitatorUrl =
-      c.env?.X402_FACILITATOR_URL || "https://facilitator.payai.network";
+    const enablePolygonJpyc = (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true";
+    const jpycPayTo = isValidEvmAddress(c.env?.JPYC_PAY_TO) ? c.env!.JPYC_PAY_TO : payTo;
+    const facResolved = buildFacilitatorConfig({
+      cdpApiKeyId: c.env?.CDP_API_KEY_ID,
+      cdpApiKeySecret: c.env?.CDP_API_KEY_SECRET,
+      fallbackFacilitatorUrl: c.env?.X402_FACILITATOR_URL,
+    });
     const p = getPrices(c.env);
 
     const gateKey = [
       payTo,
+      jpycPayTo,
+      String(enablePolygonJpyc),
       network,
-      facilitatorUrl,
+      facResolved.mode,
+      facResolved.url,
+      c.env?.CDP_API_KEY_ID ?? "",
       p.budgetGuard,
       p.x402Oracle,
+      p.x402Recommend,
       p.evmPreflight,
       p.attestArtifact,
       p.attestBundle,
@@ -415,20 +551,104 @@ function buildApp() {
     ].join("|");
 
     if (!cachedGate || cachedGateKey !== gateKey) {
-      const facilitatorClient = new HTTPFacilitatorClient({ url: facilitatorUrl });
+      const facilitatorClient = new HTTPFacilitatorClient(facResolved.config);
       const resourceServer = new x402ResourceServer(facilitatorClient)
         .register(network, new ExactEvmScheme())
         .registerExtension(bazaarResourceServerExtension);
 
-      const accept = (price: string) => ({
-        scheme: "exact" as const,
-        price,
-        network,
-        payTo,
-      });
+      if (enablePolygonJpyc) {
+        resourceServer.register(POLYGON_MAINNET_CAIP2 as Network, new ExactEvmScheme());
+      }
+
+      const accept = (price: string) =>
+        enablePolygonJpyc
+          ? [
+              { scheme: "exact" as const, price, network, payTo },
+              buildPolygonJpycAcceptOption(price, jpycPayTo),
+            ]
+          : {
+              scheme: "exact" as const,
+              price,
+              network,
+              payTo,
+            };
 
       cachedGate = createPreSettlementX402Middleware(
         {
+          "GET /v1/x402/recommend": {
+            accepts: accept(p.x402Recommend),
+            description:
+              "Neutral wash-filtered & bait-and-switch-clean x402 API recommendation oracle: describe a task in plain words (`?need=...`) and get up to 5 verified paid APIs with organic payer counts, URLs, prices, and ICP proof. Zero charge if 0 matches.",
+            mimeType: "application/json",
+            extensions: {
+              ...declareDiscoveryExtension({
+                input: { need: "twitter search" },
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    need: {
+                      type: "string",
+                      description: "Plain-language task need (e.g. 'twitter search', 'web scrape markdown', 'token price')",
+                    },
+                    maxPriceUsd: { type: "number" },
+                    network: { type: "string" },
+                    limit: { type: "integer" },
+                  },
+                  required: ["need"],
+                },
+                output: {
+                  example: {
+                    need: "twitter search",
+                    charged: true,
+                    neutralityPolicy: "ZERO_SELF_PREFERENCE",
+                    picks: [
+                      {
+                        rank: 1,
+                        url: "https://glim.sh/api/v1/twitter/search",
+                        method: "POST",
+                        network: "eip155:8453",
+                        priceUsd: 0.005,
+                        trustScore: 88,
+                        selfListed: false,
+                      },
+                    ],
+                  },
+                },
+              }),
+            },
+          },
+          "POST /v1/x402/recommend": {
+            accepts: accept(p.x402Recommend),
+            description:
+              "Neutral wash-filtered & bait-and-switch-clean x402 API recommendation oracle (JSON POST): returns up to 5 verified paid APIs for any task need with organic payer counts and ICP proof. Zero charge if 0 matches.",
+            mimeType: "application/json",
+            extensions: {
+              ...declareDiscoveryExtension({
+                bodyType: "json",
+                input: { need: "web search", maxPriceUsd: 0.02, limit: 3 },
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    need: { type: "string" },
+                    maxPriceUsd: { type: "number" },
+                    network: { type: "string" },
+                    method: { type: "string", enum: ["GET", "POST"] },
+                    limit: { type: "integer" },
+                    excludeSelf: { type: "boolean" },
+                  },
+                  required: ["need"],
+                },
+                output: {
+                  example: {
+                    need: "web search",
+                    charged: true,
+                    neutralityPolicy: "ZERO_SELF_PREFERENCE",
+                    picks: [],
+                  },
+                },
+              }),
+            },
+          },
           "POST /v1/state/budget-guard": {
             accepts: accept(p.budgetGuard),
             description:
@@ -643,14 +863,23 @@ function buildApp() {
   });
 
   // --- Cached Public Discovery & Static Assets ---
-  const getDiscoveryConfig = (c: { req: { url: string }; env?: Bindings }) => ({
-    origin: new URL(c.req.url).origin,
-    network: c.env?.X402_NETWORK || "eip155:8453",
-    facilitatorUrl: c.env?.X402_FACILITATOR_URL || "https://facilitator.payai.network",
-    payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
-    prices: getPrices(c.env),
-    contactEmail: sanitizeContactEmail(c.env?.CONTACT_EMAIL),
-  });
+  const getDiscoveryConfig = (c: { req: { url: string }; env?: Bindings }) => {
+    const facResolved = buildFacilitatorConfig({
+      cdpApiKeyId: c.env?.CDP_API_KEY_ID,
+      cdpApiKeySecret: c.env?.CDP_API_KEY_SECRET,
+      fallbackFacilitatorUrl: c.env?.X402_FACILITATOR_URL,
+    });
+    return {
+      origin: new URL(c.req.url).origin,
+      network: c.env?.X402_NETWORK || "eip155:8453",
+      facilitatorUrl: facResolved.url,
+      payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
+      enablePolygonJpyc: (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true",
+      jpycPayTo: c.env?.JPYC_PAY_TO || c.env?.EVM_PAY_TO || ZERO_ADDRESS,
+      prices: getPrices(c.env),
+      contactEmail: sanitizeContactEmail(c.env?.CONTACT_EMAIL),
+    };
+  };
 
   app.get("/favicon.ico", () => {
     const bytes = getFaviconIcoBytes();
@@ -717,17 +946,15 @@ function buildApp() {
     );
   });
 
-  // Hardened Remote MCP Hub (Free Read-Only Tools + Batch JSON-RPC + Paid x402 Bridge)
+  // Hardened Remote MCP Hub (Free Read-Only Tools + Batch JSON-RPC + @x402/mcp `_meta` & Header Paid Bridge)
   app.post("/mcp", async (c) => {
     const hasPaymentHeader = Boolean(
       c.req.header("payment-signature") ||
         c.req.header("x-payment") ||
         c.req.header("x-settlement-recovery-token"),
     );
-    const maxMcpBytes = hasPaymentHeader ? OPENAPI_MAX_BODY_BYTES : 64 * 1024;
-    const mcpBounds = hasPaymentHeader
-      ? { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 }
-      : { maxDepth: 12, maxKeys: 500, maxArrayLen: 500 };
+    const maxMcpBytes = hasPaymentHeader ? OPENAPI_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
+    const mcpBounds = { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 };
 
     let rawBody: unknown;
     try {
@@ -743,9 +970,22 @@ function buildApp() {
     }
 
     const origin = new URL(c.req.url).origin;
+    const p = getPrices(c.env);
+    const enablePolygonJpyc = (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true";
     const mcpRuntime = {
       payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
       network: c.env?.X402_NETWORK || "eip155:8453",
+      enablePolygonJpyc,
+      jpycPayTo: c.env?.JPYC_PAY_TO || c.env?.EVM_PAY_TO || ZERO_ADDRESS,
+      prices: {
+        "/v1/state/budget-guard": p.budgetGuard,
+        "/v1/oracle/x402-counterparty": p.x402Oracle,
+        "/v1/x402/recommend": p.x402Recommend,
+        "/v1/guard/evm-preflight": p.evmPreflight,
+        "/v1/attest/artifact": p.attestArtifact,
+        "/v1/attest/bundle": p.attestBundle,
+        "/v1/diff/breaking-openapi": p.diffOpenApi,
+      },
     };
 
     const processSingleRpc = async (
@@ -779,6 +1019,19 @@ function buildApp() {
               };
             }
             targetPath = `/v1/verify/${encodeURIComponent(rid)}`;
+          } else if (route.name === "preview_x402_recommendation") {
+            const need = typeof args.need === "string" ? args.need.trim() : "";
+            if (need.length < 2 || need.length > 300) {
+              return {
+                status: 200,
+                body: rpcResult(item.id, {
+                  content: [{ type: "text", text: JSON.stringify({ error: "Field 'need' (2..300 chars) is required" }) }],
+                  structuredContent: { error: "Field 'need' (2..300 chars) is required" },
+                  isError: true,
+                }),
+              };
+            }
+            targetPath = `/v1/x402/recommend-preview?need=${encodeURIComponent(need)}`;
           }
 
           const freeRes = await app.request(`${origin}${targetPath}`, { method: "GET" }, c.env);
@@ -795,13 +1048,44 @@ function buildApp() {
           };
         }
 
-        // 2. Paid x402 Tool WITH payment/recovery header bridges through internal pre-settled route
-        if (hasPaymentHeader) {
+        // Zero-Charge Guarantee on unpaid MCP `recommend_x402_api` when 0 verified endpoints match!
+        if (route.name === "recommend_x402_api") {
+          const args = (item.params?.arguments ?? {}) as Record<string, unknown>;
+          const needStr = typeof args.need === "string" ? args.need.trim() : "";
+          if (needStr.length >= 2 && needStr.length <= 300) {
+            const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+            const preEval = await recommendX402Endpoints(args as unknown as RecommendX402Request, {
+              snapshotOverride: liveLedger,
+              publicOrigin: origin,
+              foundryPayTo: c.env?.EVM_PAY_TO,
+              charged: false,
+            });
+            if (preEval.picks.length === 0) {
+              return {
+                status: 200,
+                body: rpcResult(item.id, {
+                  content: [{ type: "text", text: JSON.stringify(preEval) }],
+                  structuredContent: preEval,
+                  isError: false,
+                }),
+              };
+            }
+          }
+        }
+
+        // 2. Paid x402 Tool WITH standard `_meta["x402/payment"]` OR HTTP payment/recovery header
+        //    bridges directly through the single hardened `x402Gate.ts` route!
+        const metaPaySig = extractMcpMetaPaymentSignature(item.params);
+        if (hasPaymentHeader || metaPaySig) {
           const forwardHeaders = new Headers({ "Content-Type": "application/json" });
           for (const h of ["payment-signature", "x-payment", "x-settlement-recovery-token", "user-agent"]) {
             const val = c.req.header(h);
             if (val) forwardHeaders.set(h, val);
           }
+          if (!forwardHeaders.has("payment-signature") && !forwardHeaders.has("x-payment") && metaPaySig) {
+            forwardHeaders.set("PAYMENT-SIGNATURE", metaPaySig);
+          }
+
           const subRes = await app.request(
             `${origin}${route.path}`,
             {
@@ -822,6 +1106,7 @@ function buildApp() {
             .json()
             .catch(() => ({ error: "Upstream parse error" }))) as Record<string, unknown>;
           if (subRes.status === 200) {
+            const settleMeta = decodeBase64JsonObject(subRes.headers.get("PAYMENT-RESPONSE"));
             return {
               status: 200,
               extraHeaders,
@@ -829,15 +1114,25 @@ function buildApp() {
                 content: [{ type: "text", text: JSON.stringify(subPayload) }],
                 structuredContent: subPayload,
                 isError: false,
+                ...(settleMeta ? { _meta: { "x402/payment-response": settleMeta } } : {}),
               }),
             };
           }
+
+          const challengeMeta =
+            subRes.status === 402
+              ? decodeBase64JsonObject(subRes.headers.get("PAYMENT-REQUIRED"))
+              : null;
+          const errStructured = challengeMeta
+            ? { ...challengeMeta, httpStatus: 402, ...subPayload }
+            : { httpStatus: subRes.status, ...subPayload };
+
           return {
-            status: subRes.status === 402 ? 402 : 200,
+            status: subRes.status === 402 && hasPaymentHeader ? 402 : 200,
             extraHeaders,
             body: rpcResult(item.id, {
-              content: [{ type: "text", text: JSON.stringify(subPayload) }],
-              structuredContent: { httpStatus: subRes.status, ...subPayload },
+              content: [{ type: "text", text: JSON.stringify(errStructured) }],
+              structuredContent: errStructured,
               isError: true,
             }),
           };
@@ -886,7 +1181,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.1.0",
+      version: "1.1.2",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -896,8 +1191,10 @@ function buildApp() {
       openapi: "/openapi.json",
       llmsTxt: "/llms.txt",
       reputationStats: "/v1/oracle/reputation-stats",
+      recommendPreview: "/v1/x402/recommend-preview?need={task}",
       verifyProxy: "/v1/verify/{receiptId}",
       endpoints: [
+        { method: "GET|POST", path: "/v1/x402/recommend", price: p.x402Recommend },
         { method: "POST", path: "/v1/state/budget-guard", price: p.budgetGuard },
         { method: "POST", path: "/v1/oracle/x402-counterparty", price: p.x402Oracle },
         { method: "POST", path: "/v1/guard/evm-preflight", price: p.evmPreflight },
@@ -908,19 +1205,26 @@ function buildApp() {
     });
   });
 
-  app.get("/health", (c) =>
-    c.json({
+  app.get("/health", (c) => {
+    const facResolved = buildFacilitatorConfig({
+      cdpApiKeyId: c.env?.CDP_API_KEY_ID,
+      cdpApiKeySecret: c.env?.CDP_API_KEY_SECRET,
+      fallbackFacilitatorUrl: c.env?.X402_FACILITATOR_URL,
+    });
+    return c.json({
       status: "ok",
-      version: "1.1.0",
-      endpointCount: 6,
-      freeDiscoveryCount: 2,
+      version: "1.1.2",
+      endpointCount: 7,
+      freeDiscoveryCount: 3,
       preSettled: true,
+      facilitatorMode: facResolved.mode,
+      polygonJpycEnabled: (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true",
       x402Enabled: (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false",
       icpOracleConfigured: Boolean(c.env?.ICP_ORACLE_BASE_URL),
       icpBudgetGuardConfigured: Boolean(c.env?.ICP_BUDGET_GUARD_BASE_URL),
       reputationKvBound: Boolean(c.env?.REPUTATION_KV),
-    }),
-  );
+    });
+  });
 
   // Isolated Admin Diagnostics
   app.get("/admin/metrics", async (c) => {
@@ -1068,6 +1372,7 @@ function buildApp() {
       (acc, ep) => acc + (ep.baitAndSwitchCount || 0),
       0,
     );
+    const suspectedWashEndpointCount = epValues.filter((ep) => Boolean(ep.washTradeSuspected)).length;
     const seenSampleOrigins = new Set<string>();
     const sampleHealthyEndpoints = epValues
       .filter((ep) => ep.valid402Count > 0 && ep.baitAndSwitchCount === 0)
@@ -1097,6 +1402,7 @@ function buildApp() {
       trackedEndpoints: ledger.endpointCount,
       trackedMerchantWallets: ledger.walletCount,
       recentBaitAndSwitchCount,
+      suspectedWashEndpointCount,
       snapshotSha256: ledger.snapshotSha256,
       icpAnchorReceiptId: ledger.icpAnchorReceiptId,
       icpVerifyUrl: ledger.icpAnchorReceiptId
@@ -1113,6 +1419,24 @@ function buildApp() {
         payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
       },
     });
+  });
+
+  // Free Public x402 Recommendation Preview (zero friction -> funnels to paid /v1/x402/recommend)
+  app.get("/v1/x402/recommend-preview", async (c) => {
+    const need = (c.req.query("need") ?? "").trim();
+    if (need.length < 2 || need.length > 300) {
+      return c.json({ error: "Query parameter 'need' (2..300 chars) is required." }, 400);
+    }
+    const origin = new URL(c.req.url).origin;
+    const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    const preview = previewX402Recommendation(need, {
+      snapshotOverride: liveLedger,
+      publicOrigin: origin,
+      foundryPayTo: c.env?.EVM_PAY_TO,
+      price: getPrices(c.env).x402Recommend,
+    });
+    c.header("Cache-Control", "public, max-age=120");
+    return c.json(preview, 200);
   });
 
   // Public Cached ICP Receipt Verification Proxy
@@ -1175,6 +1499,31 @@ function buildApp() {
     });
     return c.json(res, 200);
   });
+
+  // 2b. Neutral Wash-Filtered x402 API Recommendation Oracle ($0.005; $0.00 when 0 matches!)
+  const handlePaidRecommend = async (c: {
+    req: { url: string; query: (k: string) => string | undefined };
+    env: Bindings;
+    get: (k: keyof Variables) => unknown;
+    json: (data: unknown, status: 200) => Response;
+  }) => {
+    const precomputed = c.get("precomputedRecommend") as RecommendX402Result | undefined;
+    if (precomputed) {
+      return c.json({ ...precomputed, charged: Boolean(c.get("x402Settled")) }, 200);
+    }
+    const reqUrl = new URL(c.req.url);
+    const body = (c.get("parsedBody") ?? { need: c.req.query("need") || "" }) as RecommendX402Request;
+    const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    const res = await recommendX402Endpoints(body, {
+      snapshotOverride: liveLedger,
+      publicOrigin: reqUrl.origin,
+      foundryPayTo: c.env?.EVM_PAY_TO,
+      charged: Boolean(c.get("x402Settled")),
+    });
+    return c.json(res, 200);
+  };
+  app.get("/v1/x402/recommend", (c) => handlePaidRecommend(c as never));
+  app.post("/v1/x402/recommend", (c) => handlePaidRecommend(c as never));
 
   // 3. Base Mainnet EVM Transaction Preflight Safety Gate ($0.02)
   app.post("/v1/guard/evm-preflight", async (c) => {

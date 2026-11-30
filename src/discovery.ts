@@ -7,9 +7,12 @@ export interface DiscoveryConfig {
   network: string;
   facilitatorUrl: string;
   payTo: string;
+  enablePolygonJpyc?: boolean;
+  jpycPayTo?: string;
   prices: {
     budgetGuard: string;
     x402Oracle: string;
+    x402Recommend: string;
     evmPreflight: string;
     attestArtifact: string;
     attestBundle: string;
@@ -60,6 +63,7 @@ export const SHARED_OUTPUT_SCHEMAS = {
       trackedEndpoints: { type: "integer" },
       trackedMerchantWallets: { type: "integer" },
       recentBaitAndSwitchCount: { type: "integer" },
+      suspectedWashEndpointCount: { type: "integer" },
       snapshotSha256: { type: "string" },
       icpAnchorReceiptId: { type: ["string", "null"] },
       icpVerifyUrl: { type: ["string", "null"] },
@@ -182,6 +186,7 @@ export const SHARED_OUTPUT_SCHEMAS = {
           "endpointObservations",
           "baitAndSwitchDetected",
           "priceSpikeDetected",
+          "washTradeSuspected",
           "ledgerProof",
         ],
         properties: {
@@ -197,6 +202,9 @@ export const SHARED_OUTPUT_SCHEMAS = {
           historicalMaxUsd: { type: ["number", "null"] },
           baitAndSwitchDetected: { type: "boolean" },
           priceSpikeDetected: { type: "boolean" },
+          settledCalls30d: { type: ["integer", "null"] },
+          uniquePayers30d: { type: ["integer", "null"] },
+          washTradeSuspected: { type: "boolean" },
           merchantWalletEndpoints: { type: "integer" },
           merchantHealthyRate: { type: ["number", "null"] },
           ledgerProof: {
@@ -387,6 +395,134 @@ export const SHARED_OUTPUT_SCHEMAS = {
       summary: { type: "string" },
     },
   },
+  recommendPreview: {
+    type: "object",
+    required: [
+      "need",
+      "matchCount",
+      "totalCandidatesEvaluated",
+      "hasVerifiedMatches",
+      "priceRangeUsd",
+      "topPreview",
+      "paidFullRecommendEndpoint",
+    ],
+    properties: {
+      need: { type: "string" },
+      matchCount: { type: "integer" },
+      totalCandidatesEvaluated: { type: "integer" },
+      hasVerifiedMatches: { type: "boolean" },
+      priceRangeUsd: {
+        type: ["object", "null"],
+        properties: {
+          min: { type: "number" },
+          max: { type: "number" },
+        },
+      },
+      topPreview: {
+        type: ["object", "null"],
+        properties: {
+          hostHint: { type: "string" },
+          method: { type: "string", enum: ["GET", "POST"] },
+          network: { type: "string" },
+          priceUsd: { type: "number" },
+          trustScore: { type: "integer" },
+          uniquePayers30d: { type: ["integer", "null"] },
+          selfListed: { type: "boolean" },
+        },
+      },
+      paidFullRecommendEndpoint: {
+        type: "object",
+        properties: {
+          method: { type: "string" },
+          url: { type: "string" },
+          price: { type: "string" },
+          zeroChargeWhenEmpty: { type: "boolean" },
+        },
+      },
+      icpAnchorReceiptId: { type: ["string", "null"] },
+    },
+  },
+  x402Recommend: {
+    type: "object",
+    required: [
+      "need",
+      "picks",
+      "totalCandidatesEvaluated",
+      "charged",
+      "neutralityPolicy",
+      "ledgerProof",
+      "recommendationSha256",
+      "evaluatedAtUtc",
+    ],
+    properties: {
+      need: { type: "string" },
+      totalCandidatesEvaluated: { type: "integer" },
+      charged: { type: "boolean" },
+      neutralityPolicy: { type: "string", enum: ["ZERO_SELF_PREFERENCE"] },
+      picks: {
+        type: "array",
+        items: {
+          type: "object",
+          required: [
+            "rank",
+            "url",
+            "origin",
+            "method",
+            "network",
+            "payTo",
+            "priceUsd",
+            "description",
+            "trustScore",
+            "relevanceScore",
+            "organicEvidence",
+            "selfListed",
+            "matchedTerms",
+            "riskFlags",
+          ],
+          properties: {
+            rank: { type: "integer" },
+            url: { type: "string" },
+            origin: { type: "string" },
+            method: { type: "string", enum: ["GET", "POST"] },
+            network: { type: "string" },
+            payTo: { type: "string" },
+            priceUsd: { type: "number" },
+            description: { type: "string" },
+            trustScore: { type: "integer", minimum: 0, maximum: 100 },
+            relevanceScore: { type: "integer", minimum: 0, maximum: 60 },
+            organicEvidence: {
+              type: "object",
+              properties: {
+                settledCalls30d: { type: ["integer", "null"] },
+                uniquePayers30d: { type: ["integer", "null"] },
+                liveProbed402: { type: "boolean" },
+                uptime402Rate: { type: ["number", "null"] },
+                emaLatencyMs: { type: ["integer", "null"] },
+                washTradeFiltered: { type: "boolean" },
+                baitAndSwitchClean: { type: "boolean" },
+              },
+            },
+            selfListed: { type: "boolean" },
+            matchedTerms: { type: "array", items: { type: "string" } },
+            riskFlags: { type: "array", items: { type: "string" } },
+          },
+        },
+      },
+      ledgerProof: {
+        type: "object",
+        properties: {
+          updatedAtUtc: { type: "string" },
+          trackedLiveEndpoints: { type: "integer" },
+          verifiedCatalogSize: { type: "integer" },
+          snapshotSha256: { type: "string" },
+          icpAnchorReceiptId: { type: ["string", "null"] },
+          verifyUrl: { type: ["string", "null"] },
+        },
+      },
+      recommendationSha256: { type: "string" },
+      evaluatedAtUtc: { type: "string", format: "date-time" },
+    },
+  },
 } as const;
 
 export function buildX402Manifest(cfg: DiscoveryConfig) {
@@ -418,7 +554,12 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     makeService(
       "/v1/oracle/x402-counterparty",
       cfg.prices.x402Oracle,
-      "Live x402 counterparty trust & ICP-anchored time-series reputation oracle: probes unknown paid endpoints for 402 compliance, official Base USDC asset, bait-and-switch pricing, and historical uptime.",
+      "Live x402 counterparty trust & ICP-anchored time-series reputation oracle: probes unknown paid endpoints for 402 compliance, official Base USDC asset, wash-trading, bait-and-switch pricing, and historical uptime.",
+    ),
+    makeService(
+      "/v1/x402/recommend",
+      cfg.prices.x402Recommend,
+      "Neutral, wash-filtered & bait-and-switch-clean x402 API recommendation oracle: returns up to 5 verified paid APIs for any plain-language task need with organic payer evidence and ICP proof (zero charge when 0 matches).",
     ),
     makeService(
       "/v1/guard/evm-preflight",
@@ -455,6 +596,7 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     mcp: `${cfg.origin}/mcp`,
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
+      `GET ${cfg.origin}/v1/x402/recommend-preview?need={task}`,
       `GET ${cfg.origin}/v1/verify/{receiptId}`,
     ],
     resources: services.map((s) => `${s.method} ${s.path}`),
@@ -500,10 +642,10 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.1.0 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.1.0",
+      title: "Machine Utility Foundry v1.1.2 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.1.2",
       description:
-        "6 hardened, pre-settled x402 services + 2 free discovery/verification endpoints built exclusively for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
+        "7 hardened, pre-settled x402 services + 3 free discovery/verification endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
         name: "Machine Utility Foundry",
         url: cfg.origin,
@@ -521,6 +663,83 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
               description: "Current reputation ledger coverage, sweep count, sample verified endpoints, and IC Mainnet anchor receipt",
               content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.reputationStats } },
             },
+          },
+        },
+      },
+      "/v1/x402/recommend-preview": {
+        get: {
+          operationId: "previewX402Recommendation",
+          summary: "[FREE] Preview verified wash-filtered x402 API matches & price range before paying",
+          parameters: [
+            {
+              name: "need",
+              in: "query",
+              required: true,
+              schema: { type: "string", minLength: 2, maxLength: 300 },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Free availability preview, price range, and top match host hint",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.recommendPreview } },
+            },
+          },
+        },
+      },
+      "/v1/x402/recommend": {
+        get: {
+          operationId: "recommendX402EndpointsGet",
+          summary: "Neutral wash-filtered x402 API recommender (GET ?need=...; zero charge if 0 matches)",
+          "x-payment-info": paymentExt(cfg.prices.x402Recommend),
+          parameters: [
+            {
+              name: "need",
+              in: "query",
+              required: true,
+              schema: { type: "string", minLength: 2, maxLength: 300 },
+            },
+            { name: "maxPriceUsd", in: "query", required: false, schema: { type: "number", minimum: 0 } },
+            { name: "network", in: "query", required: false, schema: { type: "string" } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 5 } },
+            { name: "excludeSelf", in: "query", required: false, schema: { type: "boolean" } },
+          ],
+          responses: {
+            "200": {
+              description: "Up to 5 verified organic x402 endpoints with trust scores and ICP proof",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.x402Recommend } },
+            },
+            "402": response402,
+          },
+        },
+        post: {
+          operationId: "recommendX402EndpointsPost",
+          summary: "Neutral wash-filtered x402 API recommender (POST JSON; zero charge if 0 matches)",
+          "x-payment-info": paymentExt(cfg.prices.x402Recommend),
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["need"],
+                  properties: {
+                    need: { type: "string", minLength: 2, maxLength: 300 },
+                    maxPriceUsd: { type: "number", minimum: 0 },
+                    network: { type: "string" },
+                    method: { type: "string", enum: ["GET", "POST"] },
+                    limit: { type: "integer", minimum: 1, maximum: 5 },
+                    excludeSelf: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Up to 5 verified organic x402 endpoints with trust scores and ICP proof",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.x402Recommend } },
+            },
+            "402": response402,
           },
         },
       },
@@ -756,10 +975,10 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     name: "io.github.sapphire-japan/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.1.0 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.1.0",
+    title: "Machine Utility Foundry v1.1.2 (x402 + ICP Trust & Stateful Oracles)",
+    version: "1.1.2",
     description:
-      "2 free discovery/verification tools + 6 pre-settled x402 services for autonomous AI agents: ICP payer-isolated shared budget guard, ICP-anchored x402 counterparty reputation oracle, Base EVM preflight safety gate, IC Mainnet attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
+      "3 free discovery/verification tools + 7 pre-settled x402 services: wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
     iconUrl: `${cfg.origin}/favicon.ico`,
     authentication: { required: false },
@@ -774,28 +993,31 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
       x402Manifest: `${cfg.origin}/.well-known/x402`,
       openapi: `${cfg.origin}/openapi.json`,
       reputationStats: `${cfg.origin}/v1/oracle/reputation-stats`,
+      recommendPreview: `${cfg.origin}/v1/x402/recommend-preview?need=web+search`,
     },
   };
 }
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.1.0)",
+    "# Machine Utility Foundry (v1.1.2)",
     "",
-    "> 2 free discovery/verification endpoints + 6 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
+    "> 3 free discovery/verification endpoints + 7 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
     `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, asset ${BASE_USDC_ASSET}, payTo ${cfg.payTo})`,
     `- OpenAPI 3.1 Spec (full input/output schemas): ${cfg.origin}/openapi.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
-    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (2 free tools + 6 paid x402 tools)`,
+    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (3 free tools + 7 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
     "",
     "## Free Endpoints (No Payment Required — Test Immediately)",
-    `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, sample healthy endpoints, & IC Mainnet anchor receipt`,
+    `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, wash-trade counts, sample healthy endpoints, & IC Mainnet anchor receipt`,
+    `- GET ${cfg.origin}/v1/x402/recommend-preview?need={task} - Free preview of verified multi-payer x402 API matches & price range before paying`,
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
     "",
     "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
+    `- GET|POST ${cfg.origin}/v1/x402/recommend (${cfg.prices.x402Recommend}) - Neutral wash-filtered x402 API recommender (ZERO charge if 0 verified endpoints match)`,
     `- POST ${cfg.origin}/v1/state/budget-guard (${cfg.prices.budgetGuard}) - Payer-isolated ICP shared budget cap & atomic nonce replay guard`,
-    `- POST ${cfg.origin}/v1/oracle/x402-counterparty (${cfg.prices.x402Oracle}) - Live x402 counterparty liveness, USDC contract, bait-and-switch & historical trust score oracle`,
+    `- POST ${cfg.origin}/v1/oracle/x402-counterparty (${cfg.prices.x402Oracle}) - Live x402 counterparty liveness, USDC contract, bait-and-switch, wash-trade & historical trust score oracle`,
     `- POST ${cfg.origin}/v1/guard/evm-preflight (${cfg.prices.evmPreflight}) - Base Mainnet eth_call simulator & unlimited approve/Permit2/EIP-3009/counterfeit USDC guard`,
     `- POST ${cfg.origin}/v1/attest/artifact (${cfg.prices.attestArtifact}) - Payer-bound deterministic artifact verifier + IC Mainnet proof`,
     `- POST ${cfg.origin}/v1/attest/bundle (${cfg.prices.attestBundle}) - Atomic schema + policy + ledger compliance bundle + IC Mainnet proof`,

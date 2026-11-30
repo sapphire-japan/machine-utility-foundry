@@ -17,7 +17,15 @@ import {
   sanitizeNetworkId,
   normalizeSafeCandidateUrl,
   executeReputationSweep,
+  detectWashTradeAnomaly,
 } from "../src/reputationCrawler.js";
+import {
+  generateCdpJwt,
+  buildFacilitatorConfig,
+  usdPriceToJpycAtomic18,
+  POLYGON_JPYC_ASSET,
+  POLYGON_MAINNET_CAIP2,
+} from "../src/cdpFacilitator.js";
 import { app } from "../src/index.js";
 
 afterEach(() => {
@@ -92,7 +100,7 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; outputSchema?: unknown }> } };
-    expect(listJson.result.tools.length).toBe(8);
+    expect(listJson.result.tools.length).toBe(10);
     expect(listJson.result.tools.every((t) => Boolean(t.outputSchema))).toBe(true);
 
     // Free read-only MCP tool executes with 0 friction (isError: false)
@@ -148,14 +156,14 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
     expect(unpaidJson.result.structuredContent.paymentRequired).toBe(true);
     expect(unpaidJson.result.structuredContent.mcpDirectPaymentSupported).toBe(true);
     expect(unpaidJson.result.structuredContent.payTo).toBe(PAY_TO);
-    expect(unpaidJson.result.structuredContent.amountAtomic).toBe("20000");
+    expect(unpaidJson.result.structuredContent.amountAtomic).toBe("10000");
     expect(unpaidJson.result.structuredContent.paymentRequiredHeaderBase64).toBeTruthy();
 
     // Paid MCP tools/call -> bridges directly through /v1/diff/breaking-openapi after facilitator settle
     const payHdr = makeX402PaymentHeader({
       from: PAYER_ALICE,
       nonce: "0x01",
-      amount: "20000",
+      amount: "10000",
       resourceUrl: "https://foundry.test/v1/diff/breaking-openapi",
     });
 
@@ -234,7 +242,7 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
     const payHdr = makeX402PaymentHeader({
       from: PAYER_ALICE,
       nonce: "0x999",
-      amount: "10000",
+      amount: "5000",
       resourceUrl: "https://foundry.test/v1/attest/artifact",
     });
 
@@ -1071,5 +1079,448 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     });
     expect(swept.endpointCount).toBe(2);
     expect(swept.icpAnchorReceiptId).toBe("icp-att-000999");
+  });
+
+  it("v1.1.2 Value & Protocol Suite: supports official @x402/mcp `_meta['x402/payment']` + `_meta['x402/payment-response']` AND detects wash-traded endpoints", async () => {
+    // 1. Wash-trade heuristic unit checks
+    expect(detectWashTradeAnomaly(1023, 1)).toBe(true);
+    expect(detectWashTradeAnomaly(4309, 5)).toBe(true); // >860 calls per payer
+    expect(detectWashTradeAnomaly(173, 16)).toBe(false); // Healthy organic ratio
+    expect(detectWashTradeAnomaly(5, 1)).toBe(false); // Below 20-call noise threshold
+
+    // 2. Wash-traded endpoint in ledger is capped at CAUTION with WASH_TRADING_SUSPECTED
+    const clean402Header = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            asset: BASE_USDC,
+            payTo: PAY_TO,
+            amount: "1000",
+          },
+        ],
+        extensions: { bazaar: { info: {} } },
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": clean402Header } }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+
+    const washProbe = await probeX402Counterparty(
+      { targetUrl: "https://washbot.example.com/api/ping" },
+      {
+        snapshotOverride: {
+          schemaVersion: 1,
+          updatedAtUtc: "2026-11-30T00:00:00Z",
+          totalSweeps: 10,
+          totalObservationsCum: 200,
+          endpointCount: 1,
+          walletCount: 1,
+          snapshotSha256: "c".repeat(64),
+          icpAnchorReceiptId: "icp-att-000020",
+          endpoints: {
+            "https://washbot.example.com/api/ping": {
+              url: "https://washbot.example.com/api/ping",
+              origin: "https://washbot.example.com",
+              method: "POST",
+              payTo: PAY_TO,
+              network: "eip155:8453",
+              observations: 5,
+              valid402Count: 5,
+              officialBaseUsdcCount: 5,
+              emaLatencyMs: 120,
+              catalogUsd: 0.001,
+              lastLiveUsd: 0.001,
+              minLiveUsd: 0.001,
+              maxLiveUsd: 0.001,
+              baitAndSwitchCount: 0,
+              settledCalls30d: 1023,
+              uniquePayers30d: 1,
+              washTradeSuspected: true,
+              consecutiveFailures: 0,
+              firstSeenUtc: "2026-11-29T00:00:00Z",
+              lastSeenUtc: "2026-11-30T00:00:00Z",
+            },
+          },
+          wallets: {},
+        },
+      },
+    );
+    expect(washProbe.historicalReputation.washTradeSuspected).toBe(true);
+    expect(washProbe.verdict).toBe("CAUTION");
+    expect(washProbe.trustScore).toBeLessThanOrEqual(75);
+    expect(washProbe.findings.map((f) => f.code)).toContain("WASH_TRADING_SUSPECTED");
+
+    // 3. Official @x402/mcp JSON-RPC payment flow:
+    //    Step A: Unpaid tools/call returns standard `accepts` array in structuredContent
+    const unpaidMcp = await app.request(
+      "https://foundry.test/mcp",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 501,
+          method: "tools/call",
+          params: {
+            name: "diff_breaking_openapi",
+            arguments: { previous: { paths: {} }, current: { paths: {} } },
+          },
+        }),
+      },
+      { EVM_PAY_TO: PAY_TO },
+    );
+    expect(unpaidMcp.status).toBe(200);
+    const unpaidBody = (await unpaidMcp.json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          x402Version: number;
+          accepts: Array<{ payTo: string; amount: string; network: string }>;
+        };
+      };
+    };
+    expect(unpaidBody.result.isError).toBe(true);
+    expect(unpaidBody.result.structuredContent.x402Version).toBe(2);
+    expect(Array.isArray(unpaidBody.result.structuredContent.accepts)).toBe(true);
+    expect(unpaidBody.result.structuredContent.accepts[0]?.payTo).toBe(PAY_TO);
+    expect(unpaidBody.result.structuredContent.accepts[0]?.amount).toBe("10000");
+
+    //    Step B: Client retries with signed PaymentPayload object in `params._meta["x402/payment"]` (NO HTTP header!)
+    const paymentPayloadObj = JSON.parse(
+      atob(
+        makeX402PaymentHeader({
+          from: PAYER_ALICE,
+          nonce: "0xmeta01",
+          amount: "10000",
+          resourceUrl: "https://foundry.test/v1/diff/breaking-openapi",
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+            extensions: ["bazaar"],
+            signers: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ isValid: true, payer: PAYER_ALICE }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            transaction: "0xmetasettled999",
+            network: "eip155:8453",
+            payer: PAYER_ALICE,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const metaPaidMcp = await app.request(
+      "https://foundry.test/mcp",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }, // Notice: NO PAYMENT-SIGNATURE HTTP header!
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 502,
+          method: "tools/call",
+          params: {
+            name: "diff_breaking_openapi",
+            arguments: {
+              previous: { paths: { "/v1/item": { get: {} } } },
+              current: { paths: {} },
+            },
+            _meta: {
+              "x402/payment": paymentPayloadObj,
+            },
+          },
+        }),
+      },
+      {
+        X402_ENABLED: "true",
+        X402_NETWORK: "eip155:8453",
+        X402_FACILITATOR_URL: "https://facilitator-meta.unit.test",
+        EVM_PAY_TO: PAY_TO,
+      },
+    );
+
+    expect(metaPaidMcp.status).toBe(200);
+    const metaPaidJson = (await metaPaidMcp.json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: { hasBreakingChanges: boolean };
+        _meta?: { "x402/payment-response"?: { transaction?: string; success?: boolean } };
+      };
+    };
+    expect(metaPaidJson.result.isError).toBe(false);
+    expect(metaPaidJson.result.structuredContent.hasBreakingChanges).toBe(true);
+    expect(metaPaidJson.result._meta?.["x402/payment-response"]?.transaction).toBe(
+      "0xmetasettled999",
+    );
+  });
+
+  it("v1.1.2 CDP Facilitator JWT (EdDSA & ES256), Polygon JPYC 18-decimal accepts, & Zero-Charge Recommend Oracle", async () => {
+    // 1. Verify 18-decimal Polygon JPYC conversion never overflows or truncates
+    expect(usdPriceToJpycAtomic18("$0.005")).toBe("1000000000000000000"); // 1 JPY
+    expect(usdPriceToJpycAtomic18("$0.01")).toBe("2000000000000000000");  // 2 JPY
+    expect(usdPriceToJpycAtomic18("$0.015")).toBe("3000000000000000000"); // 3 JPY
+
+    // 2. Verify WebCrypto Ed25519 (64-byte Base64 CDP format) JWT generation & cryptographic signature
+    const edPair = (await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const edPkcs8 = new Uint8Array(
+      (await crypto.subtle.exportKey("pkcs8", edPair.privateKey)) as ArrayBuffer,
+    );
+    const edPubRaw = new Uint8Array(
+      (await crypto.subtle.exportKey("raw", edPair.publicKey)) as ArrayBuffer,
+    );
+    const seed32 = edPkcs8.slice(edPkcs8.length - 32);
+    const cdp64 = new Uint8Array(64);
+    cdp64.set(seed32, 0);
+    cdp64.set(edPubRaw, 32);
+    const cdpEdSecretB64 = Buffer.from(cdp64).toString("base64");
+
+    const edJwt = await generateCdpJwt({
+      apiKeyId: "organizations/org-1/apiKeys/key-ed-1",
+      apiKeySecret: cdpEdSecretB64,
+      requestMethod: "POST",
+      requestPath: "/platform/v2/x402/settle",
+      nowSec: 1796000000,
+    });
+    const edParts = edJwt.split(".");
+    expect(edParts.length).toBe(3);
+    const edHeader = JSON.parse(Buffer.from(edParts[0]!, "base64url").toString("utf8")) as {
+      alg: string;
+      kid: string;
+    };
+    const edClaims = JSON.parse(Buffer.from(edParts[1]!, "base64url").toString("utf8")) as {
+      uri: string;
+      iss: string;
+    };
+    expect(edHeader.alg).toBe("EdDSA");
+    expect(edHeader.kid).toBe("organizations/org-1/apiKeys/key-ed-1");
+    expect(edClaims.iss).toBe("cdp");
+    expect(edClaims.uri).toBe("POST api.cdp.coinbase.com/platform/v2/x402/settle");
+    const edVerified = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      edPair.publicKey,
+      Buffer.from(edParts[2]!, "base64url"),
+      new TextEncoder().encode(`${edParts[0]}.${edParts[1]}`),
+    );
+    expect(edVerified).toBe(true);
+
+    // 3. Verify WebCrypto ECDSA P-256 PEM (`ES256`) + `buildFacilitatorConfig.createAuthHeaders`
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const ecPkcs8 = Buffer.from(
+      (await crypto.subtle.exportKey("pkcs8", ecPair.privateKey)) as ArrayBuffer,
+    ).toString("base64");
+    const ecPem = `-----BEGIN PRIVATE KEY-----\\n${ecPkcs8}\\n-----END PRIVATE KEY-----`;
+    const facCfg = buildFacilitatorConfig({
+      cdpApiKeyId: "cdp-ec-key-id",
+      cdpApiKeySecret: ecPem,
+    });
+    expect(facCfg.mode).toBe("cdp");
+    const authHeaders = await facCfg.config.createAuthHeaders!();
+    expect(authHeaders.verify?.Authorization).toMatch(/^Bearer /);
+    expect(authHeaders.settle?.Authorization).toMatch(/^Bearer /);
+    expect(authHeaders.supported?.Authorization).toMatch(/^Bearer /);
+
+    // 4. Verify Free `/v1/x402/recommend-preview` & MCP `preview_x402_recommendation`
+    const prevRes = await app.request(
+      "https://foundry.test/v1/x402/recommend-preview?need=twitter+search",
+      { method: "GET" },
+      { EVM_PAY_TO: PAY_TO },
+    );
+    expect(prevRes.status).toBe(200);
+    const prevJson = (await prevRes.json()) as {
+      matchCount: number;
+      hasVerifiedMatches: boolean;
+      paidFullRecommendEndpoint: { zeroChargeWhenEmpty: boolean };
+    };
+    expect(prevJson.matchCount).toBeGreaterThan(0);
+    expect(prevJson.hasVerifiedMatches).toBe(true);
+    expect(prevJson.paidFullRecommendEndpoint.zeroChargeWhenEmpty).toBe(true);
+
+    const mcpPrevRes = await app.request("https://foundry.test/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 701,
+        method: "tools/call",
+        params: { name: "preview_x402_recommendation", arguments: { need: "web search" } },
+      }),
+    });
+    expect(mcpPrevRes.status).toBe(200);
+    const mcpPrevJson = (await mcpPrevRes.json()) as {
+      result: { isError: boolean; structuredContent: { matchCount: number } };
+    };
+    expect(mcpPrevJson.result.isError).toBe(false);
+    expect(mcpPrevJson.result.structuredContent.matchCount).toBeGreaterThan(0);
+
+    // 5. Verify ZERO-CHARGE GUARANTEE: 0-match query returns 200 OK `charged: false` WITHOUT calling Facilitator!
+    const zeroFetchSpy = vi.spyOn(globalThis, "fetch");
+    const fakePayHdr = makeX402PaymentHeader({
+      from: PAYER_ALICE,
+      nonce: "0xnevercharged",
+      amount: "5000",
+      resourceUrl: "https://foundry.test/v1/x402/recommend",
+    });
+
+    const zeroGetRes = await app.request(
+      "https://foundry.test/v1/x402/recommend?need=zzznonexistent9999xyz",
+      {
+        method: "GET",
+        headers: { "PAYMENT-SIGNATURE": fakePayHdr },
+      },
+      {
+        X402_ENABLED: "true",
+        X402_NETWORK: "eip155:8453",
+        X402_FACILITATOR_URL: "https://facilitator-zero.unit.test",
+        EVM_PAY_TO: PAY_TO,
+      },
+    );
+    expect(zeroGetRes.status).toBe(200);
+    const zeroGetJson = (await zeroGetRes.json()) as {
+      charged: boolean;
+      picks: unknown[];
+      neutralityPolicy: string;
+    };
+    expect(zeroGetJson.charged).toBe(false);
+    expect(zeroGetJson.picks.length).toBe(0);
+    expect(zeroGetJson.neutralityPolicy).toBe("ZERO_SELF_PREFERENCE");
+    expect(zeroFetchSpy).not.toHaveBeenCalled(); // Zero Facilitator verify/settle calls!
+
+    // 6. Verify Dual-Network `ENABLE_POLYGON_JPYC="true"` on 402 challenge & Paid Recommend settlement
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          kinds: [
+            { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+            { x402Version: 2, scheme: "exact", network: POLYGON_MAINNET_CAIP2 },
+          ],
+          extensions: ["bazaar"],
+          signers: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const dual402Res = await app.request(
+      "https://foundry.test/v1/x402/recommend?need=twitter+search",
+      { method: "GET" },
+      {
+        X402_ENABLED: "true",
+        X402_NETWORK: "eip155:8453",
+        ENABLE_POLYGON_JPYC: "true",
+        X402_FACILITATOR_URL: "https://facilitator-dual.unit.test",
+        EVM_PAY_TO: PAY_TO,
+      },
+    );
+    expect(dual402Res.status).toBe(402);
+    const dualHdr = dual402Res.headers.get("payment-required");
+    expect(dualHdr).toBeTruthy();
+    const dualDecoded = JSON.parse(atob(dualHdr!)) as {
+      accepts: Array<{ network: string; asset: string; amount: string }>;
+    };
+    expect(dualDecoded.accepts.length).toBe(2);
+    expect(dualDecoded.accepts[0]?.network).toBe("eip155:8453");
+    expect(dualDecoded.accepts[0]?.amount).toBe("5000");
+    expect(dualDecoded.accepts[1]?.network).toBe(POLYGON_MAINNET_CAIP2);
+    expect(dualDecoded.accepts[1]?.asset).toBe(POLYGON_JPYC_ASSET);
+    expect(dualDecoded.accepts[1]?.amount).toBe("1000000000000000000");
+
+    // 7. Paid GET `/v1/x402/recommend?need=twitter+search&excludeSelf=true` settles & returns verified organic picks
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+            extensions: ["bazaar"],
+            signers: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ isValid: true, payer: PAYER_ALICE }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            transaction: "0xrecsettled001",
+            network: "eip155:8453",
+            payer: PAYER_ALICE,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const recPayHdr = makeX402PaymentHeader({
+      from: PAYER_ALICE,
+      nonce: "0xrec01",
+      amount: "5000",
+      resourceUrl: "https://foundry.test/v1/x402/recommend?need=twitter+search&excludeSelf=true",
+    });
+
+    const paidRecRes = await app.request(
+      "https://foundry.test/v1/x402/recommend?need=twitter+search&excludeSelf=true",
+      {
+        method: "GET",
+        headers: { "PAYMENT-SIGNATURE": recPayHdr },
+      },
+      {
+        X402_ENABLED: "true",
+        X402_NETWORK: "eip155:8453",
+        X402_FACILITATOR_URL: "https://facilitator-recpaid.unit.test",
+        EVM_PAY_TO: PAY_TO,
+      },
+    );
+    expect(paidRecRes.status).toBe(200);
+    const paidRecJson = (await paidRecRes.json()) as {
+      charged: boolean;
+      neutralityPolicy: string;
+      picks: Array<{
+        url: string;
+        selfListed: boolean;
+        organicEvidence: { uniquePayers30d: number | null };
+      }>;
+    };
+    expect(paidRecJson.charged).toBe(true);
+    expect(paidRecJson.neutralityPolicy).toBe("ZERO_SELF_PREFERENCE");
+    expect(paidRecJson.picks.length).toBeGreaterThan(0);
+    expect(paidRecJson.picks.every((p) => p.selfListed === false)).toBe(true);
+    expect(paidRecJson.picks[0]!.organicEvidence.uniquePayers30d ?? 0).toBeGreaterThanOrEqual(3);
   });
 });

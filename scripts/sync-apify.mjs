@@ -12,9 +12,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SHARED_FILES = [
   ["src/security.ts", "apify-actor/src/security.ts"],
   ["src/data/reputationSnapshot.ts", "apify-actor/src/data/reputationSnapshot.ts"],
+  ["src/data/verifiedCatalogSeed.ts", "apify-actor/src/data/verifiedCatalogSeed.ts"],
   ["src/engines/canonical.ts", "apify-actor/src/engines/canonical.ts"],
   ["src/engines/evmPreflight.ts", "apify-actor/src/engines/evmPreflight.ts"],
   ["src/engines/x402Counterparty.ts", "apify-actor/src/engines/x402Counterparty.ts"],
+  ["src/engines/x402Recommend.ts", "apify-actor/src/engines/x402Recommend.ts"],
   ["src/engines/openapiDiff.ts", "apify-actor/src/engines/openapiDiff.ts"],
 ];
 

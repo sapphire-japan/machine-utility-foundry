@@ -21,11 +21,12 @@
     "X402_FACILITATOR_URL": "https://facilitator.payai.network",
     "X402_ENABLED": "true",
     "PUBLIC_ORIGIN": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
-    "PRICE_BUDGET_GUARD": "$0.015",
-    "PRICE_X402_ORACLE": "$0.01",
-    "PRICE_EVM_PREFLIGHT": "$0.02",
-    "PRICE_ATTEST_ARTIFACT": "$0.01",
-    "PRICE_ATTEST_BUNDLE": "$0.05",
-    "PRICE_DIFF_OPENAPI": "$0.02"
+    "PRICE_BUDGET_GUARD": "$0.005",
+    "PRICE_X402_ORACLE": "$0.005",
+    "PRICE_X402_RECOMMEND": "$0.005",
+    "PRICE_EVM_PREFLIGHT": "$0.01",
+    "PRICE_ATTEST_ARTIFACT": "$0.005",
+    "PRICE_ATTEST_BUNDLE": "$0.015",
+    "PRICE_DIFF_OPENAPI": "$0.01"
   }
 }

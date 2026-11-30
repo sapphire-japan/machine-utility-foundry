@@ -11,11 +11,15 @@ import {
   diffOpenApiContracts,
   type OpenApiDiffRequest,
 } from "./engines/openapiDiff.js";
+import {
+  recommendX402Endpoints,
+  type RecommendX402Request,
+} from "./engines/x402Recommend.js";
 
 /**
- * Hardened Apify Actor v1.1.0 (Zero-Trust + Strict Fail-Closed Billing Enforcement).
+ * Hardened Apify Actor v1.1.2 (Zero-Trust + Strict Fail-Closed Billing Enforcement).
  *
- * v3 Audit Fix:
+ * v3/v4 Audit Fix:
  *  - Eliminates free-compute cannibalization on Apify Cloud: when `APIFY_IS_AT_HOME === "1"`
  *    and `ALLOW_UNMONETIZED_APIFY !== "true"`, execution is strictly gated on a confirmed
  *    Pay-Per-Event (`charged === true`) billing event. Unmonetized cloud invocations fail
@@ -23,6 +27,7 @@ import {
  */
 
 type Operation =
+  | "recommend_x402_api"
   | "x402_counterparty_probe"
   | "evm_preflight_guard"
   | "diff_breaking_openapi";
@@ -96,10 +101,10 @@ try {
           manifest: `${X402_GATEWAY}/.well-known/x402`,
           openapi: `${X402_GATEWAY}/openapi.json`,
           mcpHub: `${X402_GATEWAY}/mcp`,
-          x402CounterpartyOracle: `POST ${X402_GATEWAY}/v1/oracle/x402-counterparty ($0.01 USDC)`,
-          evmPreflightGuard: `POST ${X402_GATEWAY}/v1/guard/evm-preflight ($0.02 USDC)`,
-          diffBreakingOpenApi: `POST ${X402_GATEWAY}/v1/diff/breaking-openapi ($0.02 USDC)`,
-          statefulBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.015 USDC)`,
+          x402CounterpartyOracle: `POST ${X402_GATEWAY}/v1/oracle/x402-counterparty ($0.005 USDC)`,
+          evmPreflightGuard: `POST ${X402_GATEWAY}/v1/guard/evm-preflight ($0.01 USDC)`,
+          diffBreakingOpenApi: `POST ${X402_GATEWAY}/v1/diff/breaking-openapi ($0.01 USDC)`,
+          statefulBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.005 USDC)`,
         },
       });
       await Actor.fail(
@@ -111,6 +116,11 @@ try {
 
   let output: unknown;
   switch (input.operation) {
+    case "recommend_x402_api":
+      output = await recommendX402Endpoints(input.params as unknown as RecommendX402Request, {
+        charged,
+      });
+      break;
     case "x402_counterparty_probe":
       output = await probeX402Counterparty(input.params as unknown as CounterpartyProbeRequest);
       break;

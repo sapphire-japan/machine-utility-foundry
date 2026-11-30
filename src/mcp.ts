@@ -3,6 +3,11 @@ import {
   stripDollar,
   usdPriceToAtomic,
 } from "./discovery.js";
+import {
+  POLYGON_JPYC_ASSET,
+  POLYGON_MAINNET_CAIP2,
+  usdPriceToJpycAtomic18,
+} from "./cdpFacilitator.js";
 
 /**
  * Hardened Streamable HTTP MCP Discovery, Free Read-Only Tools & Paid x402 Execution Bridge (v1.1.1).
@@ -47,6 +52,9 @@ export interface McpToolRoute {
 export interface McpRuntimeContext {
   payTo?: string;
   network?: string;
+  enablePolygonJpyc?: boolean;
+  jpycPayTo?: string;
+  prices?: Partial<Record<string, string>>;
 }
 
 export const MCP_TOOL_ROUTES: McpToolRoute[] = [
@@ -102,13 +110,97 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     outputSchema: SHARED_OUTPUT_SCHEMAS.verifyReceipt as unknown as Record<string, unknown>,
   },
   {
+    name: "preview_x402_recommendation",
+    path: "/v1/x402/recommend-preview",
+    method: "GET",
+    isFree: true,
+    price: "$0",
+    description:
+      "[FREE Read-Only] Preview how many wash-filtered, bait-and-switch-clean x402 APIs match your task need, along with price range and top provider hint before paying.",
+    annotations: {
+      title: "Preview Verified x402 API Recommendations (Free)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        need: {
+          type: "string",
+          minLength: 2,
+          maxLength: 300,
+          description: "Plain-language task description (e.g. 'search recent tweets', 'exa web search', 'residential proxy').",
+        },
+      },
+      required: ["need"],
+      additionalProperties: false,
+    },
+    outputSchema: SHARED_OUTPUT_SCHEMAS.recommendPreview as unknown as Record<string, unknown>,
+  },
+  {
+    name: "recommend_x402_api",
+    path: "/v1/x402/recommend",
+    method: "POST",
+    isFree: false,
+    price: "$0.005",
+    description:
+      "[x402 Paid: $0.005 Base USDC — FREE if 0 matches] Recommend up to 5 verified, wash-trade-filtered, bait-and-switch-clean x402 APIs for any task need with organic payer counts, URLs, prices, and ICP proof. Zero self-preference.",
+    annotations: {
+      title: "Recommend Verified x402 APIs for Task (Zero Charge if Empty)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        need: {
+          type: "string",
+          minLength: 2,
+          maxLength: 300,
+          description: "Plain-language capability or data need (e.g. 'twitter search', 'web page to markdown', 'token price').",
+        },
+        maxPriceUsd: {
+          type: "number",
+          minimum: 0,
+          description: "Optional maximum per-call USD price filter for recommended endpoints.",
+        },
+        network: {
+          type: "string",
+          description: "Optional CAIP-2 payment network filter (e.g. 'eip155:8453').",
+        },
+        method: {
+          type: "string",
+          enum: ["GET", "POST"],
+          description: "Optional HTTP method filter.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 5,
+          description: "Maximum number of ranked picks to return (1..5, default 5).",
+        },
+        excludeSelf: {
+          type: "boolean",
+          description: "When true, excludes any endpoint operated by Machine Utility Foundry (default false; selfListed is always disclosed).",
+        },
+      },
+      required: ["need"],
+      additionalProperties: false,
+    },
+    outputSchema: SHARED_OUTPUT_SCHEMAS.x402Recommend as unknown as Record<string, unknown>,
+  },
+  {
     name: "stateful_budget_guard_icp",
     path: "/v1/state/budget-guard",
     method: "POST",
     isFree: false,
-    price: "$0.015",
+    price: "$0.005",
     description:
-      "[x402 Paid: $0.015 Base USDC] Enforce payer-isolated stateful shared spending caps and atomic nonce replay protection across multi-agent swarms on Internet Computer (ICP).",
+      "[x402 Paid: $0.005 Base USDC] Enforce payer-isolated stateful shared spending caps and atomic nonce replay protection across multi-agent swarms on Internet Computer (ICP).",
     annotations: {
       title: "Stateful Multi-Agent Budget & Nonce Guard (ICP)",
       readOnlyHint: false,
@@ -165,9 +257,9 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/oracle/x402-counterparty",
     method: "POST",
     isFree: false,
-    price: "$0.01",
+    price: "$0.005",
     description:
-      "[x402 Paid: $0.01 Base USDC] Probe an unknown x402 endpoint for live HTTP 402 compliance, official Base USDC asset verification, price bait-and-switch anomalies, and ICP-anchored historical 0-100 trust score.",
+      "[x402 Paid: $0.005 Base USDC] Probe an unknown x402 endpoint for live HTTP 402 compliance, official Base USDC asset verification, price bait-and-switch anomalies, wash-trade detection, and ICP-anchored historical 0-100 trust score.",
     annotations: {
       title: "x402 Counterparty Trust & Reputation Oracle",
       readOnlyHint: true,
@@ -210,9 +302,9 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/guard/evm-preflight",
     method: "POST",
     isFree: false,
-    price: "$0.02",
+    price: "$0.01",
     description:
-      "[x402 Paid: $0.02 Base USDC] Simulate a Base Mainnet EVM transaction via fail-closed eth_call and eth_getCode to block unlimited ERC-20 approvals, Permit2/EIP-3009 signature drains, and counterfeit USDC contracts.",
+      "[x402 Paid: $0.01 Base USDC] Simulate a Base Mainnet EVM transaction via fail-closed eth_call and eth_getCode to block unlimited ERC-20 approvals, Permit2/EIP-3009 signature drains, and counterfeit USDC contracts.",
     annotations: {
       title: "Base Mainnet EVM Transaction Preflight Safety Gate",
       readOnlyHint: true,
@@ -264,9 +356,9 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/attest/artifact",
     method: "POST",
     isFree: false,
-    price: "$0.01",
+    price: "$0.005",
     description:
-      "[x402 Paid: $0.01 Base USDC] Deterministically validate an agent output artifact against an optional JSON Schema and anchor a tamper-proof payer-bound SHA-256 receipt on IC Mainnet.",
+      "[x402 Paid: $0.005 Base USDC] Deterministically validate an agent output artifact against an optional JSON Schema and anchor a tamper-proof payer-bound SHA-256 receipt on IC Mainnet.",
     annotations: {
       title: "Deterministic Artifact Verifier & ICP Attestation",
       readOnlyHint: false,
@@ -316,9 +408,9 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/attest/bundle",
     method: "POST",
     isFree: false,
-    price: "$0.05",
+    price: "$0.015",
     description:
-      "[x402 Paid: $0.05 Base USDC] Run an all-in-one high-assurance audit (JSON Schema + Pre-Action Policy + BigInt Double-Entry Ledger) and anchor the combined `rulesCommitmentSha256` receipt on IC Mainnet.",
+      "[x402 Paid: $0.015 Base USDC] Run an all-in-one high-assurance audit (JSON Schema + Pre-Action Policy + BigInt Double-Entry Ledger) and anchor the combined `rulesCommitmentSha256` receipt on IC Mainnet.",
     annotations: {
       title: "Atomic Compliance Bundle & ICP Attestation",
       readOnlyHint: false,
@@ -393,9 +485,9 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     path: "/v1/diff/breaking-openapi",
     method: "POST",
     isFree: false,
-    price: "$0.02",
+    price: "$0.01",
     description:
-      "[x402 Paid: $0.02 Base USDC] Audit two OpenAPI 3.x specifications (up to 2 MB) with memoized local $ref and allOf resolution to detect breaking endpoint, parameter, request, and response contract changes.",
+      "[x402 Paid: $0.01 Base USDC] Audit two OpenAPI 3.x specifications (up to 2 MB) with memoized local $ref and allOf resolution to detect breaking endpoint, parameter, request, and response contract changes.",
     annotations: {
       title: "OpenAPI 3.x Breaking-Change Contract Auditor",
       readOnlyHint: true,
@@ -456,10 +548,10 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.1.1",
+            version: "1.1.2",
           },
           instructions:
-            "2 read-only tools (`get_x402_reputation_stats`, `verify_icp_attestation_receipt`) are FREE to call immediately. All 6 stateful/live-probe tools are x402-monetized on Base Mainnet (eip155:8453 USDC): attach `PAYMENT-SIGNATURE` on `POST /mcp` (`tools/call`) or invoke `POST /v1/*` directly.",
+            "2 read-only tools (`get_x402_reputation_stats`, `verify_icp_attestation_receipt`) are FREE to call immediately. All 6 stateful/live-probe tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `POST /v1/*` directly.",
         }),
       };
 
@@ -493,42 +585,67 @@ export function handleMcpRequest(
 
       const payTo = runtime?.payTo || ZERO_ADDRESS;
       const network = runtime?.network || "eip155:8453";
-      const amountAtomic = usdPriceToAtomic(route.price);
-      const priceUsd = stripDollar(route.price);
+      const effectivePrice = runtime?.prices?.[route.path] || route.price;
+      const amountAtomic = usdPriceToAtomic(effectivePrice);
+      const priceUsd = stripDollar(effectivePrice);
       const endpointUrl = `${origin}${route.path}`;
+
+      const acceptOption = {
+        scheme: "exact" as const,
+        network,
+        amount: amountAtomic,
+        asset: BASE_USDC_ASSET,
+        payTo,
+        maxTimeoutSeconds: 300,
+        extra: { name: "USD Coin", version: "2" },
+      };
+
+      const acceptOptions: Array<Record<string, unknown>> = [acceptOption];
+      if (runtime?.enablePolygonJpyc) {
+        acceptOptions.push({
+          scheme: "exact",
+          network: POLYGON_MAINNET_CAIP2,
+          amount: usdPriceToJpycAtomic18(effectivePrice),
+          asset: POLYGON_JPYC_ASSET,
+          payTo: runtime.jpycPayTo || payTo,
+          maxTimeoutSeconds: 300,
+          extra: {
+            assetTransferMethod: "eip3009",
+            name: "JPY Coin",
+            version: "1",
+          },
+        });
+      }
+
+      const resourceInfo = {
+        url: endpointUrl,
+        description: route.description,
+        mimeType: "application/json",
+      };
 
       const x402ChallengeObj = {
         x402Version: 2,
-        error: "Payment required",
-        resource: {
-          url: endpointUrl,
-          description: route.description,
-          mimeType: "application/json",
-        },
-        accepts: [
-          {
-            scheme: "exact",
-            network,
-            amount: amountAtomic,
-            asset: BASE_USDC_ASSET,
-            payTo,
-            maxTimeoutSeconds: 300,
-            extra: { name: "USD Coin", version: "2" },
-          },
-        ],
+        error: "Payment required to access this tool",
+        resource: resourceInfo,
+        accepts: acceptOptions,
       };
 
       const paymentRequiredHeaderBase64 = btoa(JSON.stringify(x402ChallengeObj));
 
+      // Conforms natively to official `@x402/mcp` PaymentRequired structuredContent spec
+      // (`x402Version`, `error`, `resource`, `accepts`) while retaining convenience fields.
       const instruction = {
+        x402Version: 2,
+        error: "Payment required to access this tool",
+        resource: resourceInfo,
+        accepts: acceptOptions,
         paymentRequired: true,
         protocol: "x402",
-        x402Version: 2,
         scheme: "exact",
         network,
         asset: BASE_USDC_ASSET,
         payTo,
-        price: route.price,
+        price: effectivePrice,
         priceUsd,
         amountAtomic,
         maxTimeoutSeconds: 300,
@@ -540,7 +657,7 @@ export function handleMcpRequest(
         manifestUrl: `${origin}/.well-known/x402`,
         freePreviewTool: "get_x402_reputation_stats",
         message:
-          "Unpaid execution of paid tools via /mcp is disabled. Sign an EIP-3009 authorization using `paymentRequiredHeaderBase64` (or `payTo`/`amountAtomic`/`extra` above) and retry `POST /mcp` with `PAYMENT-SIGNATURE`, or invoke `endpoint` directly with an x402 client.",
+          "Unpaid execution of paid tools via /mcp is disabled. Retry `tools/call` with signed payload in `params._meta[\"x402/payment\"]` (official @x402/mcp standard) or `PAYMENT-SIGNATURE` HTTP header, or invoke `endpoint` directly.",
       };
 
       return {

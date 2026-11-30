@@ -20,6 +20,9 @@ export interface EndpointReputationRecord {
   minLiveUsd: number | null;
   maxLiveUsd: number | null;
   baitAndSwitchCount: number;
+  settledCalls30d?: number | null;
+  uniquePayers30d?: number | null;
+  washTradeSuspected?: boolean;
   consecutiveFailures: number;
   firstSeenUtc: string;
   lastSeenUtc: string;
@@ -47,6 +50,24 @@ export interface ReputationSnapshot {
   feedCursors?: { cdpOffset: number; payaiOffset: number };
   endpoints: Record<string, EndpointReputationRecord>;
   wallets: Record<string, WalletReputationRecord>;
+}
+
+export function detectWashTradeAnomaly(
+  settledCalls30d: number | null | undefined,
+  uniquePayers30d: number | null | undefined,
+): boolean {
+  if (
+    typeof settledCalls30d !== "number" ||
+    typeof uniquePayers30d !== "number" ||
+    settledCalls30d < 20 ||
+    uniquePayers30d < 0
+  ) {
+    return false;
+  }
+  if (uniquePayers30d === 0 && settledCalls30d > 0) return true;
+  if (uniquePayers30d === 1 && settledCalls30d >= 20) return true;
+  if (uniquePayers30d <= 2 && settledCalls30d >= 50) return true;
+  return settledCalls30d / uniquePayers30d >= 50;
 }
 
 export const REPUTATION_SNAPSHOT: ReputationSnapshot = {

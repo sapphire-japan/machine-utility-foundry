@@ -32,6 +32,7 @@ const TRANSFER_TOPIC =
 const RFC_EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}$/;
 
 const PAID_ENDPOINTS = [
+  "/v1/x402/recommend",
   "/v1/state/budget-guard",
   "/v1/oracle/x402-counterparty",
   "/v1/guard/evm-preflight",
@@ -201,18 +202,25 @@ async function main() {
   report.mcpChecks = {
     getReturns405: mcpGetRes.status === 405,
     toolCount: toolList.length,
-    allToolsHaveOutputSchema: toolList.length >= 8 && toolList.every((t) => Boolean(t.outputSchema)),
+    allToolsHaveOutputSchema: toolList.length >= 10 && toolList.every((t) => Boolean(t.outputSchema)),
     freeDiscoveryToolWorks: mcpFreeJson?.result?.isError === false,
     paidBypassBlockedWithPayTo:
       sc?.paymentRequired === true &&
+      Array.isArray(sc?.accepts) &&
+      sc.accepts.length >= 1 &&
       typeof sc?.payTo === "string" &&
       /^0x[a-fA-F0-9]{40}$/.test(sc.payTo) &&
       sc.payTo !== "0x0000000000000000000000000000000000000000",
   };
 
-  // 4. Reputation Ledger & ICP Anchor check
+  // 4. Reputation Ledger, Free Recommend Preview & Zero-Charge Empty Guarantee check
   const repRes = await fetch(`${BASE}/v1/oracle/reputation-stats`);
   const repJson = await repRes.json().catch(() => null);
+  const prevRes = await fetch(`${BASE}/v1/x402/recommend-preview?need=twitter+search`);
+  const prevJson = await prevRes.json().catch(() => null);
+  const zeroMatchRes = await fetch(`${BASE}/v1/x402/recommend?need=zzznonexistent9999xyz`);
+  const zeroMatchJson = await zeroMatchRes.json().catch(() => null);
+
   report.reputationLedger = {
     status: repRes.status,
     totalSweeps: repJson?.totalSweeps ?? 0,
@@ -220,6 +228,9 @@ async function main() {
     trackedMerchantWallets: repJson?.trackedMerchantWallets ?? 0,
     icpAnchorReceiptId: repJson?.icpAnchorReceiptId ?? null,
     updatedAtUtc: repJson?.updatedAtUtc ?? null,
+    recommendPreviewMatches: prevJson?.matchCount ?? 0,
+    zeroMatchUncharged200Ok:
+      zeroMatchRes.status === 200 && zeroMatchJson?.charged === false,
   };
 
   // 5. All 6 production paid endpoints return HTTP 402 with PAYMENT-REQUIRED
