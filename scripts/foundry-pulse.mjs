@@ -1,17 +1,7 @@
 #!/usr/bin/env node
 /**
- * Foundry Pulse v1.0.1 — Autonomous Health, x402 Gate, Proxy &
- * Paginated Base Mainnet On-Chain USDC Revenue Auditor.
- *
- * Red-Team v2 Audit Fixes:
- *  1. Eliminates the 97% (163h) weekly blind spot by paginating `eth_getLogs`
- *     across `SCAN_HOURS` (default 8h for 6-hourly cron = 100% continuous coverage
- *     with 2h overlap; set `SCAN_HOURS=168` for full 7-day 302,400-block sweep)
- *     in safe 8,000-block RPC chunks with Base RPC failover.
- *  2. Stops burning ICP consensus Update Cycles on routine runs: verifies ICP
- *     reachability via the cached Query proxy (`GET /v1/verify/...`) and only sends
- *     direct canister POST lock probes when `VERIFY_ICP_WRITE_LOCKS=true`.
- *  3. Removes hardcoded raw `.icp0.io` canister IDs from source code.
+ * Foundry Pulse v1.1.0 — Autonomous Health, OpenAPI 3.1, MCP 2025-03-26,
+ * Edge Reputation ICP Anchor & Paginated Base Mainnet On-Chain USDC Auditor.
  */
 
 const BASE = (
@@ -34,11 +24,12 @@ const SCAN_HOURS = Math.min(
   Math.max(Number(process.env.SCAN_HOURS || "8"), 1),
   168,
 );
-const CHUNK_BLOCKS = 8000n; // Safely under 10k public RPC eth_getLogs block limit
+const CHUNK_BLOCKS = 8000n;
 
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const TRANSFER_TOPIC =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const RFC_EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}$/;
 
 const PAID_ENDPOINTS = [
   "/v1/state/budget-guard",
@@ -74,7 +65,6 @@ async function queryBaseOnChainUsdcRevenue(payToAddress, scanHours) {
   try {
     const latestHex = await baseRpcCall("eth_blockNumber", []);
     const latestBlock = BigInt(latestHex);
-    // Base Mainnet block time = 2.0s => 1,800 blocks/hour
     const totalLookbackBlocks = BigInt(Math.ceil(scanHours * 1800));
     const startBlock =
       latestBlock > totalLookbackBlocks ? latestBlock - totalLookbackBlocks : 0n;
@@ -146,8 +136,9 @@ async function main() {
     checkedAtUtc: new Date().toISOString(),
     base: BASE,
     health: null,
-    mcpToolCount: 0,
-    mcpFreeBypassBlocked: false,
+    openApiValid: false,
+    mcpChecks: null,
+    reputationLedger: null,
     x402PaywallChecks: [],
     verifyProxyAlive: false,
     icpDirectChecks: null,
@@ -159,23 +150,44 @@ async function main() {
   const hBody = await hRes.json().catch(() => null);
   report.health = { status: hRes.status, body: hBody };
 
-  // 2. Remote MCP check (verify 6 tools listed AND unpaid tools/call blocked)
+  // 2. OpenAPI 3.1 schema & email validation
+  const oaRes = await fetch(`${BASE}/openapi.json`);
+  const oaJson = await oaRes.json().catch(() => null);
+  const contactEmail = oaJson?.info?.contact?.email || "";
+  const has200OutputSchemas = PAID_ENDPOINTS.every((ep) =>
+    Boolean(oaJson?.paths?.[ep]?.post?.responses?.["200"]?.content?.["application/json"]?.schema),
+  );
+  report.openApiValid =
+    oaRes.status === 200 && RFC_EMAIL_RE.test(contactEmail) && has200OutputSchemas;
+
+  // 3. Remote MCP 2025-03-26 compliance check (GET->405, CORS, free tool ok, unpaid paid-tool blocked with payTo)
+  const mcpGetRes = await fetch(`${BASE}/mcp`, { method: "GET" });
   const mcpListRes = await fetch(`${BASE}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   });
   const mcpListJson = await mcpListRes.json().catch(() => ({}));
-  report.mcpToolCount = Array.isArray(mcpListJson?.result?.tools)
-    ? mcpListJson.result.tools.length
-    : 0;
+  const toolList = Array.isArray(mcpListJson?.result?.tools) ? mcpListJson.result.tools : [];
 
-  const mcpCallRes = await fetch(`${BASE}/mcp`, {
+  const mcpFreeRes = await fetch(`${BASE}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 2,
+      method: "tools/call",
+      params: { name: "get_x402_reputation_stats", arguments: {} },
+    }),
+  });
+  const mcpFreeJson = await mcpFreeRes.json().catch(() => ({}));
+
+  const mcpPaidUnpaidRes = await fetch(`${BASE}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
       method: "tools/call",
       params: {
         name: "oracle_x402_counterparty",
@@ -183,11 +195,34 @@ async function main() {
       },
     }),
   });
-  const mcpCallJson = await mcpCallRes.json().catch(() => ({}));
-  report.mcpFreeBypassBlocked =
-    mcpCallJson?.result?.structuredContent?.paymentRequired === true;
+  const mcpPaidUnpaidJson = await mcpPaidUnpaidRes.json().catch(() => ({}));
+  const sc = mcpPaidUnpaidJson?.result?.structuredContent;
 
-  // 3. All 6 production paid endpoints return HTTP 402 with PAYMENT-REQUIRED
+  report.mcpChecks = {
+    getReturns405: mcpGetRes.status === 405,
+    toolCount: toolList.length,
+    allToolsHaveOutputSchema: toolList.length >= 8 && toolList.every((t) => Boolean(t.outputSchema)),
+    freeDiscoveryToolWorks: mcpFreeJson?.result?.isError === false,
+    paidBypassBlockedWithPayTo:
+      sc?.paymentRequired === true &&
+      typeof sc?.payTo === "string" &&
+      /^0x[a-fA-F0-9]{40}$/.test(sc.payTo) &&
+      sc.payTo !== "0x0000000000000000000000000000000000000000",
+  };
+
+  // 4. Reputation Ledger & ICP Anchor check
+  const repRes = await fetch(`${BASE}/v1/oracle/reputation-stats`);
+  const repJson = await repRes.json().catch(() => null);
+  report.reputationLedger = {
+    status: repRes.status,
+    totalSweeps: repJson?.totalSweeps ?? 0,
+    trackedEndpoints: repJson?.trackedEndpoints ?? 0,
+    trackedMerchantWallets: repJson?.trackedMerchantWallets ?? 0,
+    icpAnchorReceiptId: repJson?.icpAnchorReceiptId ?? null,
+    updatedAtUtc: repJson?.updatedAtUtc ?? null,
+  };
+
+  // 5. All 6 production paid endpoints return HTTP 402 with PAYMENT-REQUIRED
   let discoveredPayTo = process.env.PAY_TO_ADDRESS || "";
   for (const ep of PAID_ENDPOINTS) {
     const res = await fetch(`${BASE}${ep}`, {
@@ -200,9 +235,7 @@ async function main() {
       try {
         const decoded = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
         discoveredPayTo = decoded?.accepts?.[0]?.payTo || "";
-      } catch {
-        // ignore
-      }
+      } catch {}
     }
     report.x402PaywallChecks.push({
       endpoint: ep,
@@ -212,11 +245,11 @@ async function main() {
     });
   }
 
-  // 4. Zero-Cycle Query check through Worker ICP verification proxy (hides canister URL & costs 0 update cycles)
-  const proxyRes = await fetch(`${BASE}/v1/verify/icp-att-000000`);
+  // 6. Zero-Cycle Query check through Worker ICP verification proxy
+  const verifyTarget = repJson?.icpAnchorReceiptId || "icp-att-000000";
+  const proxyRes = await fetch(`${BASE}/v1/verify/${encodeURIComponent(verifyTarget)}`);
   report.verifyProxyAlive = proxyRes.status === 200 || proxyRes.status === 404;
 
-  // 4b. Optional direct ICP checks ONLY when URLs are explicitly provided via env
   if (ICP || ICP_BUDGET) {
     report.icpDirectChecks = {};
     if (ICP) {
@@ -267,7 +300,7 @@ async function main() {
     }
   }
 
-  // 5. Authoritative Paginated Base Mainnet on-chain USDC balance & inflow audit
+  // 7. Authoritative Paginated Base Mainnet on-chain USDC balance & inflow audit
   if (discoveredPayTo && /^0x[a-fA-F0-9]{40}$/.test(discoveredPayTo)) {
     report.onChainRevenue = await queryBaseOnChainUsdcRevenue(
       discoveredPayTo,
@@ -280,6 +313,11 @@ async function main() {
     report.health?.status === 200 &&
     Boolean(report.health?.body?.icpOracleConfigured) &&
     Boolean(report.health?.body?.icpBudgetGuardConfigured);
+  const mcpOk =
+    report.mcpChecks.getReturns405 &&
+    report.mcpChecks.allToolsHaveOutputSchema &&
+    report.mcpChecks.freeDiscoveryToolWorks &&
+    report.mcpChecks.paidBypassBlockedWithPayTo;
   const directLockFailed =
     VERIFY_ICP_WRITE_LOCKS &&
     ((report.icpDirectChecks?.oracle &&
@@ -291,12 +329,13 @@ async function main() {
 
   if (
     !healthOk ||
+    !report.openApiValid ||
+    !mcpOk ||
     !all402Ok ||
-    !report.mcpFreeBypassBlocked ||
     !report.verifyProxyAlive ||
     directLockFailed
   ) {
-    console.error("PULSE ALERT: One or more x402/MCP/ICP health checks failed.");
+    console.error("PULSE ALERT: One or more x402/OpenAPI/MCP/ICP health checks failed.");
     process.exit(1);
   }
 }

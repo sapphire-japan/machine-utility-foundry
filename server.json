@@ -1,8 +1,8 @@
 {
   "$schema": "https://modelcontextprotocol.io/schema/server.json",
   "name": "dev.workers.meritoriousmatrix00/machine-utility-foundry",
-  "title": "Machine Utility Foundry v1.0.1 (x402 + ICP Trust & Stateful Oracles)",
-  "version": "1.0.1",
+  "title": "Machine Utility Foundry v1.1.0 (x402 + ICP Trust & Stateful Oracles)",
+  "version": "1.1.0",
   "description": "6 pre-settled, fail-closed x402 services for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP): payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight simulator, tamper-proof IC Mainnet attestations, compliance bundle, and memoized $ref-resolving OpenAPI 3.x breaking-change auditor.",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
   "remotes": [

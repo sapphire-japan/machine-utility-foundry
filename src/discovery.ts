@@ -1,4 +1,6 @@
 const BASE_USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const DEFAULT_CONTACT_EMAIL = "sapphire-japan@users.noreply.github.com";
+const RFC_EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}$/;
 
 export interface DiscoveryConfig {
   origin: string;
@@ -16,78 +18,428 @@ export interface DiscoveryConfig {
   contactEmail?: string;
 }
 
-function stripDollar(price: string): string {
+export function sanitizeContactEmail(raw?: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed && trimmed.length <= 128 && RFC_EMAIL_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_CONTACT_EMAIL;
+}
+
+export function stripDollar(price: string): string {
   return price.replace(/^\$/, "").trim();
 }
 
+export function usdPriceToAtomic(price: string): string {
+  const numeric = Number(stripDollar(price));
+  if (!Number.isFinite(numeric) || numeric < 0) return "0";
+  return String(Math.round(numeric * 1_000_000));
+}
+
+export const SHARED_OUTPUT_SCHEMAS = {
+  reputationStats: {
+    type: "object",
+    required: [
+      "service",
+      "schemaVersion",
+      "updatedAtUtc",
+      "totalSweeps",
+      "totalObservationsCum",
+      "trackedEndpoints",
+      "trackedMerchantWallets",
+      "snapshotSha256",
+      "icpAnchorReceiptId",
+      "paidQueryEndpoint",
+    ],
+    properties: {
+      service: { type: "string" },
+      schemaVersion: { type: "integer" },
+      updatedAtUtc: { type: "string", format: "date-time" },
+      totalSweeps: { type: "integer" },
+      totalObservationsCum: { type: "integer" },
+      trackedEndpoints: { type: "integer" },
+      trackedMerchantWallets: { type: "integer" },
+      recentBaitAndSwitchCount: { type: "integer" },
+      snapshotSha256: { type: "string" },
+      icpAnchorReceiptId: { type: ["string", "null"] },
+      icpVerifyUrl: { type: ["string", "null"] },
+      sampleHealthyEndpoints: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            origin: { type: "string" },
+            method: { type: "string", enum: ["GET", "POST"] },
+            observations: { type: "integer" },
+            emaLatencyMs: { type: "integer" },
+            lastLiveUsd: { type: ["number", "null"] },
+          },
+        },
+      },
+      paidQueryEndpoint: {
+        type: "object",
+        required: ["method", "url", "price", "amountAtomic", "network", "asset", "payTo"],
+        properties: {
+          method: { type: "string" },
+          url: { type: "string" },
+          price: { type: "string" },
+          amountAtomic: { type: "string" },
+          network: { type: "string" },
+          asset: { type: "string" },
+          payTo: { type: "string" },
+        },
+      },
+    },
+  },
+  verifyReceipt: {
+    type: "object",
+    required: ["found"],
+    properties: {
+      found: { type: "boolean" },
+      network: { type: "string" },
+      immutable: { type: "boolean" },
+      receiptId: { type: "string" },
+      record: { type: "object" },
+    },
+  },
+  budgetGuard: {
+    type: "object",
+    required: [
+      "decision",
+      "reason",
+      "stateAnchoredOnChain",
+      "payerNamespace",
+      "vaultId",
+      "opaqueVaultKey",
+      "nonce",
+      "cumulativeSpentMicroUsd",
+      "remainingMicroUsd",
+      "replayDetected",
+      "decisionSha256",
+    ],
+    properties: {
+      decision: { type: "string", enum: ["ALLOW", "DENY"] },
+      reason: { type: "string" },
+      stateAnchoredOnChain: { type: "boolean" },
+      payerNamespace: { type: "string" },
+      vaultId: { type: "string" },
+      opaqueVaultKey: { type: "string" },
+      nonce: { type: "string" },
+      cumulativeSpentMicroUsd: { type: "integer" },
+      remainingMicroUsd: { type: "integer" },
+      replayDetected: { type: "boolean" },
+      decisionSha256: { type: "string" },
+      onChainProof: {
+        type: ["object", "null"],
+        properties: {
+          network: { type: "string", enum: ["icp"] },
+          timestampNs: { type: "string" },
+        },
+      },
+    },
+  },
+  x402Counterparty: {
+    type: "object",
+    required: [
+      "verdict",
+      "trustScore",
+      "targetUrl",
+      "httpStatus",
+      "latencyMs",
+      "paymentTerms",
+      "hasWellKnownX402",
+      "historicalReputation",
+      "findings",
+      "probeSha256",
+      "probedAtUtc",
+    ],
+    properties: {
+      verdict: { type: "string", enum: ["SAFE_TO_PAY", "CAUTION", "DO_NOT_PAY"] },
+      trustScore: { type: "integer", minimum: 0, maximum: 100 },
+      targetUrl: { type: "string" },
+      httpStatus: { type: ["integer", "null"] },
+      latencyMs: { type: "integer" },
+      x402Version: { type: ["integer", "null"] },
+      paymentTerms: {
+        type: "object",
+        required: ["network", "asset", "isOfficialBaseUsdc", "payTo", "amountAtomic", "estimatedUsd", "hasBazaarSchema"],
+        properties: {
+          network: { type: ["string", "null"] },
+          asset: { type: ["string", "null"] },
+          isOfficialBaseUsdc: { type: "boolean" },
+          payTo: { type: ["string", "null"] },
+          amountAtomic: { type: ["string", "null"] },
+          estimatedUsd: { type: ["number", "null"] },
+          hasBazaarSchema: { type: "boolean" },
+        },
+      },
+      hasWellKnownX402: { type: "boolean" },
+      historicalReputation: {
+        type: "object",
+        required: [
+          "knownEndpoint",
+          "knownMerchantWallet",
+          "endpointObservations",
+          "baitAndSwitchDetected",
+          "priceSpikeDetected",
+          "ledgerProof",
+        ],
+        properties: {
+          knownEndpoint: { type: "boolean" },
+          knownMerchantWallet: { type: "boolean" },
+          endpointObservations: { type: "integer" },
+          endpointUptime402Rate: { type: ["number", "null"] },
+          endpointEmaLatencyMs: { type: ["integer", "null"] },
+          firstSeenUtc: { type: ["string", "null"] },
+          lastSeenUtc: { type: ["string", "null"] },
+          catalogAdvertisedUsd: { type: ["number", "null"] },
+          historicalMinUsd: { type: ["number", "null"] },
+          historicalMaxUsd: { type: ["number", "null"] },
+          baitAndSwitchDetected: { type: "boolean" },
+          priceSpikeDetected: { type: "boolean" },
+          merchantWalletEndpoints: { type: "integer" },
+          merchantHealthyRate: { type: ["number", "null"] },
+          ledgerProof: {
+            type: "object",
+            required: ["updatedAtUtc", "trackedEndpoints", "trackedWallets", "snapshotSha256"],
+            properties: {
+              updatedAtUtc: { type: "string" },
+              trackedEndpoints: { type: "integer" },
+              trackedWallets: { type: "integer" },
+              snapshotSha256: { type: "string" },
+              icpAnchorReceiptId: { type: ["string", "null"] },
+              verifyUrl: { type: ["string", "null"] },
+            },
+          },
+        },
+      },
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["code", "severity", "message"],
+          properties: {
+            code: { type: "string" },
+            severity: { type: "string", enum: ["CRITICAL", "WARN", "INFO"] },
+            message: { type: "string" },
+          },
+        },
+      },
+      probeSha256: { type: "string" },
+      probedAtUtc: { type: "string", format: "date-time" },
+    },
+  },
+  evmPreflight: {
+    type: "object",
+    required: ["decision", "network", "decodedCall", "onChainChecks", "findings", "preflightSha256", "evaluatedAtUtc"],
+    properties: {
+      decision: { type: "string", enum: ["ALLOW", "DENY"] },
+      network: { type: "string", enum: ["eip155:8453"] },
+      decodedCall: {
+        type: "object",
+        required: ["selector", "signature", "spenderOrRecipient", "amountAtomic"],
+        properties: {
+          selector: { type: ["string", "null"] },
+          signature: { type: ["string", "null"] },
+          spenderOrRecipient: { type: ["string", "null"] },
+          amountAtomic: { type: ["string", "null"] },
+        },
+      },
+      onChainChecks: {
+        type: "object",
+        required: ["targetIsContract", "simulationRan", "simulationSucceeded", "revertReason"],
+        properties: {
+          targetIsContract: { type: ["boolean", "null"] },
+          simulationRan: { type: "boolean" },
+          simulationSucceeded: { type: ["boolean", "null"] },
+          revertReason: { type: ["string", "null"] },
+        },
+      },
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["code", "severity", "message"],
+          properties: {
+            code: { type: "string" },
+            severity: { type: "string", enum: ["CRITICAL", "HIGH", "WARN"] },
+            message: { type: "string" },
+          },
+        },
+      },
+      preflightSha256: { type: "string" },
+      evaluatedAtUtc: { type: "string", format: "date-time" },
+    },
+  },
+  attestArtifact: {
+    type: "object",
+    required: [
+      "valid",
+      "anchoredOnChain",
+      "receiptId",
+      "payerAddress",
+      "artifactSha256",
+      "schemaSha256",
+      "verifiedAtUtc",
+      "validationErrors",
+      "onChainProof",
+    ],
+    properties: {
+      valid: { type: "boolean" },
+      anchoredOnChain: { type: "boolean" },
+      receiptId: { type: "string" },
+      payerAddress: { type: ["string", "null"] },
+      artifactSha256: { type: "string" },
+      schemaSha256: { type: ["string", "null"] },
+      verifiedAtUtc: { type: "string", format: "date-time" },
+      validationErrors: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            keyword: { type: "string" },
+            message: { type: "string" },
+          },
+        },
+      },
+      onChainProof: {
+        type: ["object", "null"],
+        properties: {
+          network: { type: "string", enum: ["icp"] },
+          verifyUrl: { type: "string" },
+          recordId: { type: "string" },
+          canisterTimestampNs: { type: "string" },
+        },
+      },
+    },
+  },
+  attestBundle: {
+    type: "object",
+    required: ["allPassed", "rulesCommitmentSha256", "checks", "details", "attestation"],
+    properties: {
+      allPassed: { type: "boolean" },
+      rulesCommitmentSha256: { type: "string" },
+      checks: {
+        type: "object",
+        required: ["schema", "policy", "ledger"],
+        properties: {
+          schema: {
+            type: "object",
+            properties: {
+              ran: { type: "boolean" },
+              passed: { type: "boolean" },
+              errorCount: { type: "integer" },
+              schemaSha256: { type: ["string", "null"] },
+            },
+          },
+          policy: {
+            type: "object",
+            properties: {
+              ran: { type: "boolean" },
+              passed: { type: "boolean" },
+              violationCount: { type: "integer" },
+              policySha256: { type: ["string", "null"] },
+            },
+          },
+          ledger: {
+            type: "object",
+            properties: {
+              ran: { type: "boolean" },
+              passed: { type: "boolean" },
+              errorCount: { type: "integer" },
+            },
+          },
+        },
+      },
+      details: {
+        type: "object",
+        properties: {
+          schemaErrors: { type: "array", items: { type: "object" } },
+          policyViolations: { type: "array", items: { type: "object" } },
+          ledgerErrors: { type: "array", items: { type: "string" } },
+        },
+      },
+      attestation: { type: ["object", "null"] },
+    },
+  },
+  diffOpenApi: {
+    type: "object",
+    required: ["hasBreakingChanges", "breakingCount", "nonBreakingCount", "changes", "summary"],
+    properties: {
+      hasBreakingChanges: { type: "boolean" },
+      breakingCount: { type: "integer" },
+      nonBreakingCount: { type: "integer" },
+      truncatedByBudget: { type: "boolean" },
+      changes: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["severity", "category", "location", "message"],
+          properties: {
+            severity: { type: "string", enum: ["BREAKING", "NON_BREAKING"] },
+            category: { type: "string" },
+            location: { type: "string" },
+            message: { type: "string" },
+          },
+        },
+      },
+      summary: { type: "string" },
+    },
+  },
+} as const;
+
 export function buildX402Manifest(cfg: DiscoveryConfig) {
+  const makeService = (path: string, price: string, description: string) => ({
+    method: "POST",
+    path,
+    url: `${cfg.origin}${path}`,
+    description,
+    scheme: "exact",
+    network: cfg.network,
+    asset: BASE_USDC_ASSET,
+    payTo: cfg.payTo,
+    amount: usdPriceToAtomic(price),
+    amountAtomic: usdPriceToAtomic(price),
+    priceUsd: stripDollar(price),
+    currency: "USDC",
+    decimals: 6,
+    maxTimeoutSeconds: 300,
+    extra: { name: "USD Coin", version: "2" },
+    extensions: { bazaar: { discoverable: true } },
+  });
+
   const services = [
-    {
-      method: "POST",
-      path: "/v1/state/budget-guard",
-      url: `${cfg.origin}/v1/state/budget-guard`,
-      description:
-        "Payer-isolated stateful shared budget cap & atomic nonce replay-protection gate backed by Internet Computer (ICP).",
-      amount: stripDollar(cfg.prices.budgetGuard),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
-    {
-      method: "POST",
-      path: "/v1/oracle/x402-counterparty",
-      url: `${cfg.origin}/v1/oracle/x402-counterparty`,
-      description:
-        "Live x402 counterparty trust & liveness oracle: probes unknown paid endpoints for 402 compliance, official Base USDC asset, Bazaar schema, and latency.",
-      amount: stripDollar(cfg.prices.x402Oracle),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
-    {
-      method: "POST",
-      path: "/v1/guard/evm-preflight",
-      url: `${cfg.origin}/v1/guard/evm-preflight`,
-      description:
-        "Base Mainnet EVM transaction preflight safety gate: live eth_call simulation, eth_getCode check, and deterministic detection of unlimited approvals, Permit2 traps, and counterfeit USDC.",
-      amount: stripDollar(cfg.prices.evmPreflight),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
-    {
-      method: "POST",
-      path: "/v1/attest/artifact",
-      url: `${cfg.origin}/v1/attest/artifact`,
-      description:
-        "Payer-bound deterministic artifact verifier & tamper-proof IC Mainnet attestation oracle with public verification proxy.",
-      amount: stripDollar(cfg.prices.attestArtifact),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
-    {
-      method: "POST",
-      path: "/v1/attest/bundle",
-      url: `${cfg.origin}/v1/attest/bundle`,
-      description:
-        "High-assurance compliance bundle: atomically verifies JSON Schema + Pre-Action Policy + BigInt Ledger and anchors rulesCommitmentSha256 on IC Mainnet.",
-      amount: stripDollar(cfg.prices.attestBundle),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
-    {
-      method: "POST",
-      path: "/v1/diff/breaking-openapi",
-      url: `${cfg.origin}/v1/diff/breaking-openapi`,
-      description:
-        "Exhaustive deterministic OpenAPI 3.x breaking-change contract auditor with full local $ref and allOf expansion (up to 2 MB specs).",
-      amount: stripDollar(cfg.prices.diffOpenApi),
-      currency: "USD",
-      asset: BASE_USDC_ASSET,
-      extensions: { bazaar: { discoverable: true } },
-    },
+    makeService(
+      "/v1/state/budget-guard",
+      cfg.prices.budgetGuard,
+      "Payer-isolated stateful shared budget cap & atomic nonce replay-protection gate backed by Internet Computer (ICP).",
+    ),
+    makeService(
+      "/v1/oracle/x402-counterparty",
+      cfg.prices.x402Oracle,
+      "Live x402 counterparty trust & ICP-anchored time-series reputation oracle: probes unknown paid endpoints for 402 compliance, official Base USDC asset, bait-and-switch pricing, and historical uptime.",
+    ),
+    makeService(
+      "/v1/guard/evm-preflight",
+      cfg.prices.evmPreflight,
+      "Base Mainnet EVM transaction preflight safety gate: live eth_call simulation, eth_getCode check, and deterministic detection of unlimited approvals, Permit2 traps, and counterfeit USDC.",
+    ),
+    makeService(
+      "/v1/attest/artifact",
+      cfg.prices.attestArtifact,
+      "Payer-bound deterministic artifact verifier & tamper-proof IC Mainnet attestation oracle with public verification proxy.",
+    ),
+    makeService(
+      "/v1/attest/bundle",
+      cfg.prices.attestBundle,
+      "High-assurance compliance bundle: atomically verifies JSON Schema + Pre-Action Policy + BigInt Ledger and anchors rulesCommitmentSha256 on IC Mainnet.",
+    ),
+    makeService(
+      "/v1/diff/breaking-openapi",
+      cfg.prices.diffOpenApi,
+      "Exhaustive deterministic OpenAPI 3.x breaking-change contract auditor with full local $ref and allOf expansion (up to 2 MB specs).",
+    ),
   ];
 
   return {
@@ -95,43 +447,104 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     x402Version: 2,
     name: "machine-utility-foundry",
     description:
-      "6 non-locally-replaceable x402 services for autonomous AI agents: ICP payer-isolated shared budget guard, live x402 counterparty trust oracle, Base Mainnet EVM preflight safety gate, tamper-proof IC Mainnet attestations, and $ref-resolving OpenAPI breaking-change auditing.",
+      "6 pre-settled x402 services + 2 free verification endpoints for autonomous AI agents: ICP payer-isolated shared budget guard, ICP-anchored x402 counterparty reputation oracle, Base Mainnet EVM preflight safety gate, tamper-proof IC Mainnet attestations, and $ref-resolving OpenAPI breaking-change auditing.",
     network: cfg.network,
     facilitator: cfg.facilitatorUrl,
     payTo: cfg.payTo,
     openapi: `${cfg.origin}/openapi.json`,
     mcp: `${cfg.origin}/mcp`,
+    freeDiscoveryEndpoints: [
+      `GET ${cfg.origin}/v1/oracle/reputation-stats`,
+      `GET ${cfg.origin}/v1/verify/{receiptId}`,
+    ],
     resources: services.map((s) => `${s.method} ${s.path}`),
     services,
   };
 }
 
 export function buildOpenApiSpec(cfg: DiscoveryConfig) {
+  const safeEmail = sanitizeContactEmail(cfg.contactEmail);
+
   const paymentExt = (price: string) => ({
     protocol: "x402",
     x402Version: 2,
     scheme: "exact",
     network: cfg.network,
     price,
+    priceUsd: stripDollar(price),
+    amountAtomic: usdPriceToAtomic(price),
     asset: BASE_USDC_ASSET,
     payTo: cfg.payTo,
+    maxTimeoutSeconds: 300,
+    extra: { name: "USD Coin", version: "2" },
   });
+
+  const response402 = {
+    description: "Payment Required — inspect Base64 JSON `PAYMENT-REQUIRED` response header and retry with `PAYMENT-SIGNATURE`.",
+    headers: {
+      "PAYMENT-REQUIRED": {
+        description: "Base64-encoded x402 v2 PaymentRequired JSON challenge",
+        schema: { type: "string" },
+      },
+    },
+    content: {
+      "application/json": {
+        schema: {
+          type: "object",
+          properties: { error: { type: "string" } },
+        },
+      },
+    },
+  };
 
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.0.1 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.0.1",
+      title: "Machine Utility Foundry v1.1.0 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.1.0",
       description:
-        "6 hardened, pre-settled x402 services built exclusively for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP): payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight simulator, tamper-proof attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
+        "6 hardened, pre-settled x402 services + 2 free discovery/verification endpoints built exclusively for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
       contact: {
         name: "Machine Utility Foundry",
         url: cfg.origin,
-        ...(cfg.contactEmail ? { email: cfg.contactEmail } : {}),
+        email: safeEmail,
       },
     },
     servers: [{ url: cfg.origin }],
     paths: {
+      "/v1/oracle/reputation-stats": {
+        get: {
+          operationId: "getReputationLedgerStats",
+          summary: "[FREE] Live x402 ecosystem reputation ledger statistics & ICP anchor proof",
+          responses: {
+            "200": {
+              description: "Current reputation ledger coverage, sweep count, sample verified endpoints, and IC Mainnet anchor receipt",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.reputationStats } },
+            },
+          },
+        },
+      },
+      "/v1/verify/{receiptId}": {
+        get: {
+          operationId: "verifyIcpAttestationReceipt",
+          summary: "[FREE] Verify an immutable IC Mainnet attestation receipt by receiptId",
+          parameters: [
+            {
+              name: "receiptId",
+              in: "path",
+              required: true,
+              schema: { type: "string", pattern: "^[a-zA-Z0-9_-]{4,64}$" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Verified IC Mainnet attestation record",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.verifyReceipt } },
+            },
+            "404": { description: "Receipt not found" },
+          },
+        },
+      },
       "/v1/state/budget-guard": {
         post: {
           operationId: "enforceStatefulBudgetGuard",
@@ -145,28 +558,31 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
                   type: "object",
                   required: ["vaultId", "agentId", "nonce", "action", "amountMicroUsd", "budgetCapMicroUsd"],
                   properties: {
-                    vaultId: { type: "string" },
-                    agentId: { type: "string" },
-                    nonce: { type: "string" },
-                    action: { type: "string" },
-                    amountMicroUsd: { type: "integer" },
-                    budgetCapMicroUsd: { type: "integer" },
-                    maxSingleMicroUsd: { type: "integer" },
+                    vaultId: { type: "string", pattern: "^[a-zA-Z0-9._:-]{1,64}$" },
+                    agentId: { type: "string", maxLength: 128 },
+                    nonce: { type: "string", maxLength: 128 },
+                    action: { type: "string", maxLength: 128 },
+                    amountMicroUsd: { type: "integer", minimum: 0 },
+                    budgetCapMicroUsd: { type: "integer", minimum: 1 },
+                    maxSingleMicroUsd: { type: "integer", minimum: 0 },
                   },
                 },
               },
             },
           },
           responses: {
-            "200": { description: "Atomic payer-isolated ALLOW/DENY verdict & ICP proof" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "Atomic payer-isolated ALLOW/DENY verdict & ICP proof",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.budgetGuard } },
+            },
+            "402": response402,
           },
         },
       },
       "/v1/oracle/x402-counterparty": {
         post: {
           operationId: "probeX402Counterparty",
-          summary: "Live x402 counterparty trust, liveness & USDC contract verification oracle",
+          summary: "Live x402 counterparty trust, liveness, USDC contract & historical reputation oracle",
           "x-payment-info": paymentExt(cfg.prices.x402Oracle),
           requestBody: {
             required: true,
@@ -178,15 +594,23 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
                   properties: {
                     targetUrl: { type: "string", format: "uri" },
                     method: { type: "string", enum: ["GET", "POST"] },
-                    maxAcceptableUsd: { type: "number" },
+                    maxAcceptableUsd: { type: "number", minimum: 0 },
+                    catalogQuotedUsd: {
+                      type: "number",
+                      minimum: 0,
+                      description: "Optional advertised catalog price in USD to verify against live 402 bait-and-switch inflation",
+                    },
                   },
                 },
               },
             },
           },
           responses: {
-            "200": { description: "Deterministic 0-100 trust score, SAFE_TO_PAY/CAUTION/DO_NOT_PAY verdict, and findings" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "Deterministic 0-100 trust score, SAFE_TO_PAY/CAUTION/DO_NOT_PAY verdict, historical reputation, and findings",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.x402Counterparty } },
+            },
+            "402": response402,
           },
         },
       },
@@ -203,20 +627,24 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
                   type: "object",
                   required: ["from", "to"],
                   properties: {
-                    from: { type: "string" },
-                    to: { type: "string" },
-                    data: { type: "string" },
-                    valueWei: { type: "string" },
+                    from: { type: "string", pattern: "^0x[a-fA-F0-9]{40}$" },
+                    to: { type: "string", pattern: "^0x[a-fA-F0-9]{40}$" },
+                    data: { type: "string", description: "0x-prefixed hex calldata" },
+                    valueWei: { type: "string", description: "Decimal wei string (default '0')" },
                     expectOfficialBaseUsdc: { type: "boolean" },
-                    maxErc20AmountAtomic: { type: "string" },
+                    maxErc20AmountAtomic: { type: "string", description: "Optional max ERC-20 atomic unit cap" },
+                    runSimulation: { type: "boolean", description: "Run live Base Mainnet eth_getCode + eth_call simulation (default true)" },
                   },
                 },
               },
             },
           },
           responses: {
-            "200": { description: "ALLOW/DENY verdict, ABI decode, live eth_call simulation & risk findings" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "ALLOW/DENY verdict, ABI decode, live eth_call simulation & risk findings",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.evmPreflight } },
+            },
+            "402": response402,
           },
         },
       },
@@ -237,6 +665,7 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
                     artifactType: { type: "string" },
                     payload: {},
                     schema: { type: "object" },
+                    draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
                     policyVersion: { type: "string" },
                   },
                 },
@@ -244,8 +673,11 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
             },
           },
           responses: {
-            "200": { description: "Payer-bound verified digest and proxied ICP attestation proof" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "Payer-bound verified digest and proxied ICP attestation proof",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.attestArtifact } },
+            },
+            "402": response402,
           },
         },
       },
@@ -268,16 +700,22 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
                     amountUsd: { type: "number" },
                     payload: {},
                     schema: { type: "object" },
+                    draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
                     policy: { type: "object" },
                     ledgerEntries: { type: "array", items: { type: "object" } },
+                    ledgerPrecision: { type: "integer" },
+                    policyVersion: { type: "string" },
                   },
                 },
               },
             },
           },
           responses: {
-            "200": { description: "Rules commitment hash, check results, and proxied IC Mainnet receipt" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "Rules commitment hash, check results, and proxied IC Mainnet receipt",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.attestBundle } },
+            },
+            "402": response402,
           },
         },
       },
@@ -302,8 +740,11 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
             },
           },
           responses: {
-            "200": { description: "Exhaustive breaking and non-breaking contract changes" },
-            "402": { description: "Payment Required (x402 USDC on Base)" },
+            "200": {
+              description: "Exhaustive breaking and non-breaking contract changes",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.diffOpenApi } },
+            },
+            "402": response402,
           },
         },
       },
@@ -315,10 +756,10 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://modelcontextprotocol.io/schema/server.json",
     name: "dev.workers.meritoriousmatrix00/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.0.1 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.0.1",
+    title: "Machine Utility Foundry v1.1.0 (x402 + ICP Trust & Stateful Oracles)",
+    version: "1.1.0",
     description:
-      "6 pre-settled x402 services for autonomous AI agents: ICP payer-isolated shared budget guard, live x402 counterparty trust oracle, Base EVM preflight safety gate, IC Mainnet attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
+      "2 free discovery/verification tools + 6 pre-settled x402 services for autonomous AI agents: ICP payer-isolated shared budget guard, ICP-anchored x402 counterparty reputation oracle, Base EVM preflight safety gate, IC Mainnet attestations, compliance bundle, and $ref-resolving OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
     iconUrl: `${cfg.origin}/favicon.ico`,
     authentication: { required: false },
@@ -332,27 +773,30 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
     extensions: {
       x402Manifest: `${cfg.origin}/.well-known/x402`,
       openapi: `${cfg.origin}/openapi.json`,
+      reputationStats: `${cfg.origin}/v1/oracle/reputation-stats`,
     },
   };
 }
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.0.1)",
+    "# Machine Utility Foundry (v1.1.0)",
     "",
-    "> 6 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
+    "> 2 free discovery/verification endpoints + 6 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC and Internet Computer (ICP).",
     "",
-    `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, pre-settled before execution)`,
-    `- OpenAPI Spec: ${cfg.origin}/openapi.json`,
+    `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, asset ${BASE_USDC_ASSET}, payTo ${cfg.payTo})`,
+    `- OpenAPI 3.1 Spec (full input/output schemas): ${cfg.origin}/openapi.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
-    `- MCP Hub & Paid Bridge: POST ${cfg.origin}/mcp (catalog + direct PAYMENT-SIGNATURE execution bridge)`,
-    `- Live Reputation Ledger Stats: GET ${cfg.origin}/v1/oracle/reputation-stats`,
-    `- Public Receipt Verifier Proxy: GET ${cfg.origin}/v1/verify/{receiptId}`,
+    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (2 free tools + 6 paid x402 tools)`,
     "",
-    "## Paid Endpoints (HTTP 402 -> 200 OK)",
+    "## Free Endpoints (No Payment Required — Test Immediately)",
+    `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, sample healthy endpoints, & IC Mainnet anchor receipt`,
+    `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
+    "",
+    "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
     `- POST ${cfg.origin}/v1/state/budget-guard (${cfg.prices.budgetGuard}) - Payer-isolated ICP shared budget cap & atomic nonce replay guard`,
-    `- POST ${cfg.origin}/v1/oracle/x402-counterparty (${cfg.prices.x402Oracle}) - Live x402 counterparty liveness, USDC contract & trust score oracle`,
-    `- POST ${cfg.origin}/v1/guard/evm-preflight (${cfg.prices.evmPreflight}) - Base Mainnet eth_call simulator & unlimited approve/counterfeit USDC guard`,
+    `- POST ${cfg.origin}/v1/oracle/x402-counterparty (${cfg.prices.x402Oracle}) - Live x402 counterparty liveness, USDC contract, bait-and-switch & historical trust score oracle`,
+    `- POST ${cfg.origin}/v1/guard/evm-preflight (${cfg.prices.evmPreflight}) - Base Mainnet eth_call simulator & unlimited approve/Permit2/EIP-3009/counterfeit USDC guard`,
     `- POST ${cfg.origin}/v1/attest/artifact (${cfg.prices.attestArtifact}) - Payer-bound deterministic artifact verifier + IC Mainnet proof`,
     `- POST ${cfg.origin}/v1/attest/bundle (${cfg.prices.attestBundle}) - Atomic schema + policy + ledger compliance bundle + IC Mainnet proof`,
     `- POST ${cfg.origin}/v1/diff/breaking-openapi (${cfg.prices.diffOpenApi}) - OpenAPI 3.x breaking-change auditor ($ref & allOf, up to 2 MB)`,

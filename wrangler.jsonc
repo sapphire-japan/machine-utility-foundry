@@ -7,10 +7,20 @@
   "observability": {
     "enabled": true
   },
+  "triggers": {
+    "crons": ["15 */2 * * *"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "REPUTATION_KV",
+      "id": "d6faadd7931d4ee7a0b2a40a2ab9da6d"
+    }
+  ],
   "vars": {
     "X402_NETWORK": "eip155:8453",
     "X402_FACILITATOR_URL": "https://facilitator.payai.network",
     "X402_ENABLED": "true",
+    "PUBLIC_ORIGIN": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
     "PRICE_BUDGET_GUARD": "$0.015",
     "PRICE_X402_ORACLE": "$0.01",
     "PRICE_EVM_PREFLIGHT": "$0.02",

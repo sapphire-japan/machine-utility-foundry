@@ -13,7 +13,13 @@ import {
 } from "./engines/openapiDiff.js";
 
 /**
- * Hardened Apify Actor v1.0.1 (Zero-Trust + Strict Billing Enforcement).
+ * Hardened Apify Actor v1.1.0 (Zero-Trust + Strict Fail-Closed Billing Enforcement).
+ *
+ * v3 Audit Fix:
+ *  - Eliminates free-compute cannibalization on Apify Cloud: when `APIFY_IS_AT_HOME === "1"`
+ *    and `ALLOW_UNMONETIZED_APIFY !== "true"`, execution is strictly gated on a confirmed
+ *    Pay-Per-Event (`charged === true`) billing event. Unmonetized cloud invocations fail
+ *    closed immediately (<50ms) and emit structured routing to the live x402 Base USDC gateway.
  */
 
 type Operation =
@@ -29,6 +35,8 @@ interface ActorInput {
 interface ChargingManagerCompat {
   getPricingInfo?: () => { isPayPerEvent?: boolean };
 }
+
+const X402_GATEWAY = "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
 
 await Actor.init();
 
@@ -69,18 +77,35 @@ try {
         await Actor.fail("User Pay-Per-Event budget limit reached prior to execution.");
         process.exit(1);
       }
-      charged = Boolean(res);
-      if (isPpeActive && !charged) {
-        await Actor.fail(`Pay-Per-Event charge for '${chargeEvent}' was not confirmed.`);
-        process.exit(1);
-      }
+      charged = Boolean(res) && isPpeActive;
     } catch (err) {
-      if (isPpeActive) {
-        await Actor.fail(
-          `Billing charge failed (failing closed): ${err instanceof Error ? err.message : String(err)}`,
-        );
-        process.exit(1);
-      }
+      await Actor.fail(
+        `Billing charge failed (failing closed): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exit(1);
+    }
+
+    if (!charged) {
+      await Actor.pushData({
+        operation: input.operation,
+        charged: false,
+        paymentRequired: true,
+        message:
+          "Unmonetized execution on Apify Cloud is disabled (fail-closed). Invoke the live x402 v2 Base Mainnet USDC endpoints directly (no account or API key required).",
+        x402DirectEndpoints: {
+          manifest: `${X402_GATEWAY}/.well-known/x402`,
+          openapi: `${X402_GATEWAY}/openapi.json`,
+          mcpHub: `${X402_GATEWAY}/mcp`,
+          x402CounterpartyOracle: `POST ${X402_GATEWAY}/v1/oracle/x402-counterparty ($0.01 USDC)`,
+          evmPreflightGuard: `POST ${X402_GATEWAY}/v1/guard/evm-preflight ($0.02 USDC)`,
+          diffBreakingOpenApi: `POST ${X402_GATEWAY}/v1/diff/breaking-openapi ($0.02 USDC)`,
+          statefulBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.015 USDC)`,
+        },
+      });
+      await Actor.fail(
+        `Pay-Per-Event monetization is not active on this Actor; use x402 Base USDC endpoint at ${X402_GATEWAY}/.well-known/x402.`,
+      );
+      process.exit(1);
     }
   }
 
@@ -106,11 +131,11 @@ try {
     charged,
     result: output,
     paidX402UpgradeEndpoints: {
-      provider: "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
-      manifest: "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/x402",
-      statefulSharedBudgetGuard: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/state/budget-guard ($0.015 Base USDC)",
-      icpOnChainAttestation: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/attest/artifact ($0.01 Base USDC)",
-      icpComplianceBundle: "POST https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/attest/bundle ($0.05 Base USDC)",
+      provider: X402_GATEWAY,
+      manifest: `${X402_GATEWAY}/.well-known/x402`,
+      statefulSharedBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.015 Base USDC)`,
+      icpOnChainAttestation: `POST ${X402_GATEWAY}/v1/attest/artifact ($0.01 Base USDC)`,
+      icpComplianceBundle: `POST ${X402_GATEWAY}/v1/attest/bundle ($0.05 Base USDC)`,
     },
     executedAtUtc: new Date().toISOString(),
   });

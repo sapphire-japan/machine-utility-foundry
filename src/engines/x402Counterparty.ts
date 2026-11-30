@@ -216,7 +216,9 @@ export async function probeX402Counterparty(
 
   // Look up historical endpoint record first so we can auto-select the endpoint's known HTTP method
   const lookupKey = normalizeEndpointLookupKey(parsedUrl.toString());
-  const epHistory = ledger.endpoints[lookupKey];
+  const epHistory = Object.hasOwn(ledger.endpoints, lookupKey)
+    ? ledger.endpoints[lookupKey]
+    : undefined;
   const method: "GET" | "POST" =
     req.method === "GET" || req.method === "POST"
       ? req.method
@@ -523,7 +525,10 @@ export async function probeX402Counterparty(
   }
 
   const walletKey = (payTo ?? epHistory?.payTo ?? "").toLowerCase();
-  const walletHistory = walletKey ? ledger.wallets[walletKey] : undefined;
+  const walletHistory =
+    walletKey && Object.hasOwn(ledger.wallets, walletKey)
+      ? ledger.wallets[walletKey]
+      : undefined;
   if (walletHistory) {
     historical.knownMerchantWallet = true;
     historical.merchantWalletEndpoints = walletHistory.endpointCount;

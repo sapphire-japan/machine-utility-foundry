@@ -12,6 +12,8 @@ import {
   buildOpenApiSpec,
   buildLlmsTxt,
   buildMcpServerCard,
+  sanitizeContactEmail,
+  usdPriceToAtomic,
 } from "./discovery.js";
 import { getFaviconIcoBytes, FAVICON_SVG } from "./favicon.js";
 import { StructuredTelemetryLogger, parseUsdPrice } from "./telemetry.js";
@@ -42,7 +44,12 @@ import {
   probeX402Counterparty,
   type CounterpartyProbeRequest,
 } from "./engines/x402Counterparty.js";
-import { REPUTATION_SNAPSHOT } from "./data/reputationSnapshot.js";
+import {
+  executeReputationSweep,
+  loadLiveReputationSnapshot,
+  saveLiveReputationSnapshot,
+  type KvNamespaceLike,
+} from "./reputationCrawler.js";
 import {
   runEvmPreflightGuard,
   type EvmPreflightRequest,
@@ -77,6 +84,8 @@ export interface Bindings {
   ICP_BUDGET_GUARD_SECRET?: string;
   ADMIN_METRICS_SECRET?: string;
   CONTACT_EMAIL?: string;
+  PUBLIC_ORIGIN?: string;
+  REPUTATION_KV?: KvNamespaceLike;
 }
 
 type Variables = {
@@ -86,6 +95,9 @@ type Variables = {
   x402Settled?: boolean;
 };
 
+const DEFAULT_PUBLIC_ORIGIN = "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
+let kvGenesisBootstrapTriggered = false;
+const BASE_USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const DEFAULT_MAX_BODY_BYTES = 512 * 1024; // 512 KB
 const OPENAPI_MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB for real-world OpenAPI specs
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -116,11 +128,6 @@ function getRecoverySecret(env?: Bindings): string | undefined {
   );
 }
 
-/**
- * Validates required payload fields, length bounds, ReDoS safety, and backend
- * readiness BEFORE x402 payment settlement so clients are never charged for
- * malformed inputs, ReDoS schemas, vaultId collisions, or missing ICP config.
- */
 function preValidatePaidRequest(
   path: string,
   body: Record<string, unknown>,
@@ -261,6 +268,10 @@ function buildApp() {
       allowMethods: ["GET", "POST", "OPTIONS"],
       allowHeaders: [
         "Content-Type",
+        "Accept",
+        "Mcp-Protocol-Version",
+        "Mcp-Session-Id",
+        "Last-Event-ID",
         "PAYMENT-SIGNATURE",
         "X-PAYMENT",
         "X-Settlement-Recovery-Token",
@@ -271,6 +282,7 @@ function buildApp() {
         "PAYMENT-REQUIRED",
         "PAYMENT-RESPONSE",
         "X-Settlement-Recovery-Token",
+        "Mcp-Session-Id",
       ],
     }),
   );
@@ -301,9 +313,7 @@ function buildApp() {
     });
   });
 
-  // Zero-Parse Unpaid Protection + Pre-Payment Structural Validation:
-  // If x402 is enabled and the caller did NOT attach a payment or recovery header,
-  // skip reading/parsing the body stream completely so 2MB unpaid spam costs 0 CPU/RAM!
+  // Zero-Parse Unpaid Protection + Pre-Payment Structural Validation
   app.use("/v1/*", async (c, next) => {
     if (c.req.method !== "POST") {
       await next();
@@ -318,7 +328,6 @@ function buildApp() {
     );
 
     if (x402Enabled && !hasPaymentAttempt) {
-      // Drain/cancel unread stream and let x402Gate immediately issue HTTP 402
       await c.req.raw.body?.cancel().catch(() => {});
       await next();
       return;
@@ -449,29 +458,49 @@ function buildApp() {
                   },
                   required: ["vaultId", "agentId", "nonce", "action", "amountMicroUsd", "budgetCapMicroUsd"],
                 },
-                output: { example: { decision: "ALLOW", stateAnchoredOnChain: true, replayDetected: false } },
+                output: {
+                  example: {
+                    decision: "ALLOW",
+                    stateAnchoredOnChain: true,
+                    replayDetected: false,
+                    remainingMicroUsd: 4990000,
+                  },
+                },
               }),
             },
           },
           "POST /v1/oracle/x402-counterparty": {
             accepts: accept(p.x402Oracle),
             description:
-              "Live x402 counterparty trust & liveness oracle checking 402 headers, official Base USDC contract, Bazaar schema, and latency.",
+              "Live x402 counterparty trust & ICP-anchored historical reputation oracle checking 402 headers, official Base USDC contract, bait-and-switch pricing, and uptime.",
             mimeType: "application/json",
             extensions: {
               ...declareDiscoveryExtension({
                 bodyType: "json",
-                input: { targetUrl: "https://example.com/v1/paid-endpoint", method: "POST", maxAcceptableUsd: 0.1 },
+                input: {
+                  targetUrl: "https://example.com/v1/paid-endpoint",
+                  method: "POST",
+                  maxAcceptableUsd: 0.1,
+                  catalogQuotedUsd: 0.01,
+                },
                 inputSchema: {
                   type: "object",
                   properties: {
                     targetUrl: { type: "string" },
                     method: { type: "string", enum: ["GET", "POST"] },
                     maxAcceptableUsd: { type: "number" },
+                    catalogQuotedUsd: { type: "number" },
                   },
                   required: ["targetUrl"],
                 },
-                output: { example: { verdict: "SAFE_TO_PAY", trustScore: 95 } },
+                output: {
+                  example: {
+                    verdict: "SAFE_TO_PAY",
+                    trustScore: 95,
+                    paymentTerms: { isOfficialBaseUsdc: true, estimatedUsd: 0.01 },
+                    historicalReputation: { knownEndpoint: true, baitAndSwitchDetected: false },
+                  },
+                },
               }),
             },
           },
@@ -488,6 +517,7 @@ function buildApp() {
                   to: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
                   data: "0x",
                   expectOfficialBaseUsdc: true,
+                  runSimulation: true,
                 },
                 inputSchema: {
                   type: "object",
@@ -498,10 +528,17 @@ function buildApp() {
                     valueWei: { type: "string" },
                     expectOfficialBaseUsdc: { type: "boolean" },
                     maxErc20AmountAtomic: { type: "string" },
+                    runSimulation: { type: "boolean" },
                   },
                   required: ["from", "to"],
                 },
-                output: { example: { decision: "ALLOW", findings: [] } },
+                output: {
+                  example: {
+                    decision: "ALLOW",
+                    onChainChecks: { targetIsContract: true, simulationSucceeded: true },
+                    findings: [],
+                  },
+                },
               }),
             },
           },
@@ -525,6 +562,8 @@ function buildApp() {
                     artifactType: { type: "string" },
                     payload: {},
                     schema: { type: "object" },
+                    draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
+                    policyVersion: { type: "string" },
                   },
                   required: ["agentId", "artifactType", "payload"],
                 },
@@ -553,10 +592,15 @@ function buildApp() {
                   properties: {
                     agentId: { type: "string" },
                     artifactType: { type: "string" },
+                    action: { type: "string" },
+                    amountUsd: { type: "number" },
                     payload: {},
                     schema: { type: "object" },
+                    draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
                     policy: { type: "object" },
                     ledgerEntries: { type: "array" },
+                    ledgerPrecision: { type: "integer" },
+                    policyVersion: { type: "string" },
                   },
                   required: ["agentId", "artifactType", "payload"],
                 },
@@ -605,7 +649,7 @@ function buildApp() {
     facilitatorUrl: c.env?.X402_FACILITATOR_URL || "https://facilitator.payai.network",
     payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
     prices: getPrices(c.env),
-    contactEmail: c.env?.CONTACT_EMAIL?.trim() || undefined,
+    contactEmail: sanitizeContactEmail(c.env?.CONTACT_EMAIL),
   });
 
   app.get("/favicon.ico", () => {
@@ -650,7 +694,16 @@ function buildApp() {
     return c.text(buildLlmsTxt(getDiscoveryConfig(c)));
   });
 
-  // Hardened Remote MCP Hub + Paid x402 Bridge (NO free bypass execution)
+  // MCP Streamable HTTP 2025-03-26 compliance: GET/DELETE return 405 Method Not Allowed (not 404!)
+  app.on(["GET", "DELETE"], "/mcp", (c) => {
+    c.header("Allow", "POST, OPTIONS");
+    return c.json(
+      rpcError(null, -32600, "SSE GET/DELETE stream not enabled; send JSON-RPC 2.0 requests via POST /mcp"),
+      405,
+    );
+  });
+
+  // Hardened Remote MCP Hub (Free Read-Only Tools + Batch JSON-RPC + Paid x402 Bridge)
   app.post("/mcp", async (c) => {
     const hasPaymentHeader = Boolean(
       c.req.header("payment-signature") ||
@@ -662,9 +715,9 @@ function buildApp() {
       ? { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 }
       : { maxDepth: 12, maxKeys: 500, maxArrayLen: 500 };
 
-    let body: JsonRpcRequest;
+    let rawBody: unknown;
     try {
-      body = await readBoundedJson<JsonRpcRequest>(c.req.raw, maxMcpBytes, mcpBounds);
+      rawBody = await readBoundedJson<unknown>(c.req.raw, maxMcpBytes, mcpBounds);
     } catch (err) {
       if (err instanceof PayloadLimitError) {
         return c.json({ error: err.message }, 413);
@@ -676,63 +729,142 @@ function buildApp() {
     }
 
     const origin = new URL(c.req.url).origin;
+    const mcpRuntime = {
+      payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
+      network: c.env?.X402_NETWORK || "eip155:8453",
+    };
 
-    // If caller supplied an x402 payment/recovery header on `tools/call`, bridge directly
-    // through the hardened pre-settled `/v1/*` route so paid MCP calls execute seamlessly!
-    if (body?.jsonrpc === "2.0" && body.method === "tools/call" && hasPaymentHeader) {
-      const toolName = typeof body.params?.name === "string" ? body.params.name : "";
-      const route = findMcpToolRoute(toolName);
-      if (!route) {
-        return c.json(rpcError(body.id, -32602, `Unknown tool: "${toolName}"`), 200);
-      }
-      const forwardHeaders = new Headers({ "Content-Type": "application/json" });
-      for (const h of ["payment-signature", "x-payment", "x-settlement-recovery-token", "user-agent"]) {
-        const val = c.req.header(h);
-        if (val) forwardHeaders.set(h, val);
-      }
-      const subRes = await app.request(
-        `${origin}${route.path}`,
-        {
-          method: "POST",
-          headers: forwardHeaders,
-          body: JSON.stringify(body.params?.arguments ?? {}),
-        },
-        c.env,
-      );
-
-      for (const expose of ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-Settlement-Recovery-Token"]) {
-        const hv = subRes.headers.get(expose);
-        if (hv) c.header(expose, hv);
+    const processSingleRpc = async (
+      item: JsonRpcRequest,
+    ): Promise<{ status: number; body: unknown | null; extraHeaders?: Record<string, string> }> => {
+      if (!item || typeof item !== "object" || Array.isArray(item) || item.jsonrpc !== "2.0") {
+        return { status: 400, body: rpcError(null, -32600, "Invalid JSON-RPC 2.0 request") };
       }
 
-      const subPayload = (await subRes
-        .json()
-        .catch(() => ({ error: "Upstream parse error" }))) as Record<string, unknown>;
-      if (subRes.status === 200) {
+      if (item.method === "tools/call") {
+        const toolName = typeof item.params?.name === "string" ? item.params.name : "";
+        const route = findMcpToolRoute(toolName);
+        if (!route) {
+          return { status: 200, body: rpcError(item.id, -32602, `Unknown tool: "${toolName}"`) };
+        }
+
+        // 1. Free Read-Only Discovery/Verification Tools execute immediately with 0 friction!
+        if (route.isFree) {
+          const args = (item.params?.arguments ?? {}) as Record<string, unknown>;
+          let targetPath = route.path;
+          if (route.name === "verify_icp_attestation_receipt") {
+            const rid = typeof args.receiptId === "string" ? args.receiptId.trim() : "";
+            if (!/^[a-zA-Z0-9_-]{4,64}$/.test(rid)) {
+              return {
+                status: 200,
+                body: rpcResult(item.id, {
+                  content: [{ type: "text", text: JSON.stringify({ error: "Invalid receiptId format" }) }],
+                  structuredContent: { error: "Invalid receiptId format" },
+                  isError: true,
+                }),
+              };
+            }
+            targetPath = `/v1/verify/${encodeURIComponent(rid)}`;
+          }
+
+          const freeRes = await app.request(`${origin}${targetPath}`, { method: "GET" }, c.env);
+          const freePayload = (await freeRes
+            .json()
+            .catch(() => ({ error: "Read error" }))) as Record<string, unknown>;
+          return {
+            status: 200,
+            body: rpcResult(item.id, {
+              content: [{ type: "text", text: JSON.stringify(freePayload) }],
+              structuredContent: freePayload,
+              isError: freeRes.status >= 400 && freeRes.status !== 404,
+            }),
+          };
+        }
+
+        // 2. Paid x402 Tool WITH payment/recovery header bridges through internal pre-settled route
+        if (hasPaymentHeader) {
+          const forwardHeaders = new Headers({ "Content-Type": "application/json" });
+          for (const h of ["payment-signature", "x-payment", "x-settlement-recovery-token", "user-agent"]) {
+            const val = c.req.header(h);
+            if (val) forwardHeaders.set(h, val);
+          }
+          const subRes = await app.request(
+            `${origin}${route.path}`,
+            {
+              method: "POST",
+              headers: forwardHeaders,
+              body: JSON.stringify(item.params?.arguments ?? {}),
+            },
+            c.env,
+          );
+
+          const extraHeaders: Record<string, string> = {};
+          for (const expose of ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-Settlement-Recovery-Token"]) {
+            const hv = subRes.headers.get(expose);
+            if (hv) extraHeaders[expose] = hv;
+          }
+
+          const subPayload = (await subRes
+            .json()
+            .catch(() => ({ error: "Upstream parse error" }))) as Record<string, unknown>;
+          if (subRes.status === 200) {
+            return {
+              status: 200,
+              extraHeaders,
+              body: rpcResult(item.id, {
+                content: [{ type: "text", text: JSON.stringify(subPayload) }],
+                structuredContent: subPayload,
+                isError: false,
+              }),
+            };
+          }
+          return {
+            status: subRes.status === 402 ? 402 : 200,
+            extraHeaders,
+            body: rpcResult(item.id, {
+              content: [{ type: "text", text: JSON.stringify(subPayload) }],
+              structuredContent: { httpStatus: subRes.status, ...subPayload },
+              isError: true,
+            }),
+          };
+        }
+      }
+
+      const outcome = handleMcpRequest(item, origin, mcpRuntime);
+      return { status: outcome.status, body: outcome.body };
+    };
+
+    // Support JSON-RPC 2.0 Batch Arrays (up to 10 requests per batch)
+    if (Array.isArray(rawBody)) {
+      if (rawBody.length === 0 || rawBody.length > 10) {
         return c.json(
-          rpcResult(body.id, {
-            content: [{ type: "text", text: JSON.stringify(subPayload) }],
-            structuredContent: subPayload,
-            isError: false,
-          }),
-          200,
+          rpcError(null, -32600, "JSON-RPC batch must contain between 1 and 10 requests"),
+          400,
         );
       }
-      return c.json(
-        rpcResult(body.id, {
-          content: [{ type: "text", text: JSON.stringify(subPayload) }],
-          structuredContent: { httpStatus: subRes.status, ...subPayload },
-          isError: true,
-        }),
-        subRes.status === 402 ? 402 : 200,
-      );
+      const batchResponses: unknown[] = [];
+      for (const entry of rawBody) {
+        const res = await processSingleRpc(entry as JsonRpcRequest);
+        if (res.body !== null) {
+          batchResponses.push(res.body);
+        }
+      }
+      if (batchResponses.length === 0) {
+        return c.body(null, 202);
+      }
+      return c.json(batchResponses, 200);
     }
 
-    const outcome = handleMcpRequest(body, origin);
-    if (outcome.body === null) {
+    const single = await processSingleRpc(rawBody as JsonRpcRequest);
+    if (single.extraHeaders) {
+      for (const [hk, hv] of Object.entries(single.extraHeaders)) {
+        c.header(hk, hv);
+      }
+    }
+    if (single.body === null) {
       return c.body(null, 202);
     }
-    return c.json(outcome.body, outcome.status as 200 | 400);
+    return c.json(single.body, single.status as 200 | 400 | 402);
   });
 
   app.get("/", (c) => {
@@ -740,7 +872,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.0.1",
+      version: "1.1.0",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -749,6 +881,7 @@ function buildApp() {
       x402Manifest: "/.well-known/x402",
       openapi: "/openapi.json",
       llmsTxt: "/llms.txt",
+      reputationStats: "/v1/oracle/reputation-stats",
       verifyProxy: "/v1/verify/{receiptId}",
       endpoints: [
         { method: "POST", path: "/v1/state/budget-guard", price: p.budgetGuard },
@@ -764,12 +897,14 @@ function buildApp() {
   app.get("/health", (c) =>
     c.json({
       status: "ok",
-      version: "1.0.1",
+      version: "1.1.0",
       endpointCount: 6,
+      freeDiscoveryCount: 2,
       preSettled: true,
       x402Enabled: (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false",
       icpOracleConfigured: Boolean(c.env?.ICP_ORACLE_BASE_URL),
       icpBudgetGuardConfigured: Boolean(c.env?.ICP_BUDGET_GUARD_BASE_URL),
+      reputationKvBound: Boolean(c.env?.REPUTATION_KV),
     }),
   );
 
@@ -788,7 +923,48 @@ function buildApp() {
     return c.json(telemetry.getIsolateDiagnosticSummary());
   });
 
-  // Admin-authenticated ICP Reputation Snapshot Anchor (used by 6h autonomous crawler)
+  // Admin-authenticated Immediate Edge Reputation Sweep + KV Save + IC Mainnet Anchor
+  app.post("/admin/reputation-sweep", async (c) => {
+    const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
+    if (!expected) {
+      return c.json({ error: "ADMIN_METRICS_SECRET is not configured" }, 503);
+    }
+    const headerSecret = c.req.header("x-admin-secret")?.trim();
+    const bearer = c.req.header("authorization")?.replace(/^Bearer\s+/i, "").trim();
+    const supplied = headerSecret || bearer || "";
+    if (!supplied || !(await sha256TimingSafeEqual(supplied, expected))) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const origin = new URL(c.req.url).origin;
+    const prev = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    const updated = await executeReputationSweep({
+      foundryOrigin: origin,
+      prevSnapshot: prev,
+      pageLimit: 16,
+      maxProbes: 14,
+      concurrency: 6,
+      icpOracleBaseUrl: c.env?.ICP_ORACLE_BASE_URL,
+      icpSharedSecret: c.env?.ICP_ORACLE_SHARED_SECRET,
+      // Cloudflare Edge fetch() enforces socket-level private-IP blocking natively;
+      // skipping redundant DoH lookups keeps subrequests strictly <= 17 (well under CF Free 50 cap).
+      ssrfOptions: { dnsLookup: async () => [] },
+    });
+    await saveLiveReputationSnapshot(c.env?.REPUTATION_KV, updated);
+
+    return c.json({
+      ok: true,
+      totalSweeps: updated.totalSweeps,
+      totalObservationsCum: updated.totalObservationsCum,
+      endpointCount: updated.endpointCount,
+      walletCount: updated.walletCount,
+      snapshotSha256: updated.snapshotSha256,
+      icpAnchorReceiptId: updated.icpAnchorReceiptId,
+      feedCursors: updated.feedCursors,
+    });
+  });
+
+  // Admin-authenticated ICP Reputation Snapshot Anchor (used by manual CLI seed refreshes)
   app.post("/admin/reputation-anchor", async (c) => {
     const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
     if (!expected) {
@@ -838,7 +1014,7 @@ function buildApp() {
             totalObservationsCum: Number(body.totalObservationsCum ?? 0),
             updatedAtUtc: String(body.updatedAtUtc ?? new Date().toISOString()),
           },
-          policyVersion: "reputation-v1",
+          policyVersion: "reputation-v1.1",
         },
         {
           icpOracleBaseUrl: c.env.ICP_ORACLE_BASE_URL,
@@ -857,27 +1033,70 @@ function buildApp() {
   });
 
   // Public Cached Reputation Ledger Summary (discovery magnet -> funnels to paid $0.01 oracle)
-  app.get("/v1/oracle/reputation-stats", (c) => {
+  app.get("/v1/oracle/reputation-stats", async (c) => {
     const origin = new URL(c.req.url).origin;
-    c.header("Cache-Control", "public, max-age=1800");
+    const ledger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    if (
+      !kvGenesisBootstrapTriggered &&
+      c.env?.REPUTATION_KV &&
+      !ledger.icpAnchorReceiptId &&
+      c.env?.ICP_ORACLE_BASE_URL
+    ) {
+      kvGenesisBootstrapTriggered = true;
+      try {
+        c.executionCtx.waitUntil(runScheduledReputationSweep(c.env));
+      } catch {
+        // Ignore in unit-test contexts without ExecutionContext
+      }
+    }
+    const epValues = Object.values(ledger.endpoints ?? {});
+    const recentBaitAndSwitchCount = epValues.reduce(
+      (acc, ep) => acc + (ep.baitAndSwitchCount || 0),
+      0,
+    );
+    const seenSampleOrigins = new Set<string>();
+    const sampleHealthyEndpoints = epValues
+      .filter((ep) => ep.valid402Count > 0 && ep.baitAndSwitchCount === 0)
+      .sort((a, b) => b.observations - a.observations || a.emaLatencyMs - b.emaLatencyMs)
+      .filter((ep) => {
+        if (seenSampleOrigins.has(ep.origin)) return false;
+        seenSampleOrigins.add(ep.origin);
+        return true;
+      })
+      .slice(0, 3)
+      .map((ep) => ({
+        origin: ep.origin,
+        method: ep.method,
+        observations: ep.observations,
+        emaLatencyMs: ep.emaLatencyMs,
+        lastLiveUsd: ep.lastLiveUsd,
+      }));
+
+    const price = getPrices(c.env).x402Oracle;
+    c.header("Cache-Control", "public, max-age=300");
     return c.json({
       service: "machine-utility-foundry-reputation-ledger",
-      schemaVersion: REPUTATION_SNAPSHOT.schemaVersion,
-      updatedAtUtc: REPUTATION_SNAPSHOT.updatedAtUtc,
-      totalSweeps: REPUTATION_SNAPSHOT.totalSweeps,
-      totalObservationsCum: REPUTATION_SNAPSHOT.totalObservationsCum,
-      trackedEndpoints: REPUTATION_SNAPSHOT.endpointCount,
-      trackedMerchantWallets: REPUTATION_SNAPSHOT.walletCount,
-      snapshotSha256: REPUTATION_SNAPSHOT.snapshotSha256,
-      icpAnchorReceiptId: REPUTATION_SNAPSHOT.icpAnchorReceiptId,
-      icpVerifyUrl: REPUTATION_SNAPSHOT.icpAnchorReceiptId
-        ? `${origin}/v1/verify/${encodeURIComponent(REPUTATION_SNAPSHOT.icpAnchorReceiptId)}`
+      schemaVersion: ledger.schemaVersion,
+      updatedAtUtc: ledger.updatedAtUtc,
+      totalSweeps: ledger.totalSweeps,
+      totalObservationsCum: ledger.totalObservationsCum,
+      trackedEndpoints: ledger.endpointCount,
+      trackedMerchantWallets: ledger.walletCount,
+      recentBaitAndSwitchCount,
+      snapshotSha256: ledger.snapshotSha256,
+      icpAnchorReceiptId: ledger.icpAnchorReceiptId,
+      icpVerifyUrl: ledger.icpAnchorReceiptId
+        ? `${origin}/v1/verify/${encodeURIComponent(ledger.icpAnchorReceiptId)}`
         : null,
+      sampleHealthyEndpoints,
       paidQueryEndpoint: {
         method: "POST",
         url: `${origin}/v1/oracle/x402-counterparty`,
-        price: getPrices(c.env).x402Oracle,
+        price,
+        amountAtomic: usdPriceToAtomic(price),
         network: c.env?.X402_NETWORK || "eip155:8453",
+        asset: BASE_USDC_ASSET,
+        payTo: c.env?.EVM_PAY_TO || ZERO_ADDRESS,
       },
     });
   });
@@ -913,7 +1132,6 @@ function buildApp() {
     const body = c.get("parsedBody") as BudgetGuardRequest;
     const payer = normalizeEvmPayerAddress(c.get("x402Payer"));
     if (!payer) {
-      // Fail closed: NEVER fall back to a shared 0x0000...0000 namespace
       return c.json(
         { error: "Verified non-zero x402 payer address is required for vault isolation" },
         401,
@@ -935,9 +1153,11 @@ function buildApp() {
   app.post("/v1/oracle/x402-counterparty", async (c) => {
     const body = c.get("parsedBody") as CounterpartyProbeRequest;
     const reqUrl = new URL(c.req.url);
+    const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
     const res = await probeX402Counterparty(body, {
       selfOriginHost: reqUrl.hostname,
       publicOrigin: reqUrl.origin,
+      snapshotOverride: liveLedger,
     });
     return c.json(res, 200);
   });
@@ -993,4 +1213,26 @@ function buildApp() {
 }
 
 export const app = buildApp();
-export default app;
+
+export async function runScheduledReputationSweep(env: Bindings): Promise<void> {
+  const origin = (env.PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, "");
+  const prev = await loadLiveReputationSnapshot(env.REPUTATION_KV);
+  const updated = await executeReputationSweep({
+    foundryOrigin: origin,
+    prevSnapshot: prev,
+    pageLimit: 16,
+    maxProbes: 14,
+    concurrency: 6,
+    icpOracleBaseUrl: env.ICP_ORACLE_BASE_URL,
+    icpSharedSecret: env.ICP_ORACLE_SHARED_SECRET,
+    ssrfOptions: { dnsLookup: async () => [] },
+  });
+  await saveLiveReputationSnapshot(env.REPUTATION_KV, updated);
+}
+
+export default {
+  fetch: app.fetch,
+  scheduled(_event: ScheduledEvent, env: Bindings, ctx: ExecutionContext): void {
+    ctx.waitUntil(runScheduledReputationSweep(env));
+  },
+};

@@ -12,6 +12,12 @@ import {
   extractPayerFromPayload,
   deriveCanonicalPaymentLockKey,
 } from "../src/x402Gate.js";
+import {
+  sanitizePayToAddress,
+  sanitizeNetworkId,
+  normalizeSafeCandidateUrl,
+  executeReputationSweep,
+} from "../src/reputationCrawler.js";
 import { app } from "../src/index.js";
 
 afterEach(() => {
@@ -85,30 +91,65 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     expect(listRes.status).toBe(200);
-    const listJson = (await listRes.json()) as { result: { tools: unknown[] } };
-    expect(listJson.result.tools.length).toBe(6);
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; outputSchema?: unknown }> } };
+    expect(listJson.result.tools.length).toBe(8);
+    expect(listJson.result.tools.every((t) => Boolean(t.outputSchema))).toBe(true);
 
-    // Unpaid MCP tools/call -> strictly blocked with routing metadata
-    const unpaidCall = await app.request("https://foundry.test/mcp", {
+    // Free read-only MCP tool executes with 0 friction (isError: false)
+    const freeCall = await app.request("https://foundry.test/mcp", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: 2,
+        id: 19,
         method: "tools/call",
-        params: {
-          name: "diff_breaking_openapi",
-          arguments: { previous: { paths: {} }, current: { paths: {} } },
-        },
+        params: { name: "get_x402_reputation_stats", arguments: {} },
       }),
     });
+    expect(freeCall.status).toBe(200);
+    const freeJson = (await freeCall.json()) as {
+      result: { isError: boolean; structuredContent: { trackedEndpoints: number } };
+    };
+    expect(freeJson.result.isError).toBe(false);
+    expect(freeJson.result.structuredContent.trackedEndpoints).toBeGreaterThan(0);
+
+    // Unpaid MCP tools/call on paid tool -> strictly blocked WITH complete payTo & Base64 challenge
+    const unpaidCall = await app.request(
+      "https://foundry.test/mcp",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "diff_breaking_openapi",
+            arguments: { previous: { paths: {} }, current: { paths: {} } },
+          },
+        }),
+      },
+      { EVM_PAY_TO: PAY_TO },
+    );
     expect(unpaidCall.status).toBe(200);
     const unpaidJson = (await unpaidCall.json()) as {
-      result: { isError: boolean; structuredContent: { paymentRequired: boolean; mcpDirectPaymentSupported: boolean } };
+      result: {
+        isError: boolean;
+        structuredContent: {
+          paymentRequired: boolean;
+          mcpDirectPaymentSupported: boolean;
+          payTo: string;
+          amountAtomic: string;
+          paymentRequiredHeaderBase64: string;
+        };
+      };
     };
     expect(unpaidJson.result.isError).toBe(true);
     expect(unpaidJson.result.structuredContent.paymentRequired).toBe(true);
     expect(unpaidJson.result.structuredContent.mcpDirectPaymentSupported).toBe(true);
+    expect(unpaidJson.result.structuredContent.payTo).toBe(PAY_TO);
+    expect(unpaidJson.result.structuredContent.amountAtomic).toBe("20000");
+    expect(unpaidJson.result.structuredContent.paymentRequiredHeaderBase64).toBeTruthy();
 
     // Paid MCP tools/call -> bridges directly through /v1/diff/breaking-openapi after facilitator settle
     const payHdr = makeX402PaymentHeader({
@@ -866,5 +907,163 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     const cats = diff.changes.map((c) => c.category);
     expect(cats).toContain("PARAMETER_BECAME_REQUIRED");
     expect(cats).toContain("RESPONSE_REQUIRED_FIELD_DROPPED");
+  });
+
+  it("v3 Audit Regression Suite: blocks crawler __proto__/oversized/DNS-rebinding poisoning, sanitizes OpenAPI email, and enforces MCP 2025-03-26 CORS/405/batch", async () => {
+    // 1. Crawler prototype pollution & 60KB payTo DoS defenses
+    expect(sanitizePayToAddress("__proto__", "eip155:8453")).toBeNull();
+    expect(sanitizePayToAddress("constructor", "solana:mainnet")).toBeNull();
+    expect(sanitizePayToAddress("0x" + "a".repeat(60000), "eip155:8453")).toBeNull();
+    expect(sanitizePayToAddress("0x0000000000000000000000000000000000000000", "eip155:8453")).toBeNull();
+    expect(sanitizePayToAddress(PAY_TO, "eip155:8453")).toBe(PAY_TO);
+    expect(sanitizeNetworkId("__proto__")).toBeNull();
+    expect(sanitizeNetworkId("eip155:8453")).toBe("eip155:8453");
+
+    // DNS rebinding to private IP in crawler candidate normalization MUST return null
+    const rebindNorm = await normalizeSafeCandidateUrl(
+      "https://evil-bazaar-item.example/v1/pay",
+      "foundry.test",
+      { dnsLookup: async () => ["169.254.169.254"] },
+    );
+    expect(rebindNorm).toBeNull();
+
+    // Object.prototype keys in x402Counterparty wallet lookup MUST NOT trigger knownMerchantWallet
+    const constructorHeader = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "solana:mainnet",
+            asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            payTo: "constructor",
+            amount: "10000",
+          },
+        ],
+      }),
+    );
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": constructorHeader } }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 404 }));
+
+    const protoProbe = await probeX402Counterparty({
+      targetUrl: "https://proto.example.com/pay",
+    });
+    expect(protoProbe.historicalReputation.knownMerchantWallet).toBe(false);
+    expect(protoProbe.historicalReputation.merchantWalletEndpoints).toBe(0);
+
+    // 2. OpenAPI 3.1 sanitizes corrupted CONTACT_EMAIL ("npm.cmd run deploy") & includes 200 schemas
+    const oaRes = await app.request(
+      "https://foundry.test/openapi.json",
+      { method: "GET" },
+      { CONTACT_EMAIL: "npm.cmd run deploy", EVM_PAY_TO: PAY_TO },
+    );
+    expect(oaRes.status).toBe(200);
+    const oaJson = (await oaRes.json()) as {
+      info: { contact: { email: string } };
+      paths: Record<string, { post?: { responses: { "200": { content?: unknown } } } }>;
+    };
+    expect(oaJson.info.contact.email).toBe("sapphire-japan@users.noreply.github.com");
+    expect(oaJson.paths["/v1/oracle/x402-counterparty"]?.post?.responses["200"]?.content).toBeTruthy();
+
+    // 3. MCP 2025-03-26 compliance: GET -> 405, OPTIONS allows Mcp-Protocol-Version, Batch array -> 200
+    const getMcp = await app.request("https://foundry.test/mcp", { method: "GET" });
+    expect(getMcp.status).toBe(405);
+
+    const optMcp = await app.request("https://foundry.test/mcp", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://inspector.modelcontextprotocol.io",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,mcp-protocol-version,mcp-session-id",
+      },
+    });
+    expect(optMcp.status).toBe(204);
+    const allowedHdrs = (optMcp.headers.get("access-control-allow-headers") || "").toLowerCase();
+    expect(allowedHdrs).toContain("mcp-protocol-version");
+    expect(allowedHdrs).toContain("mcp-session-id");
+
+    const batchMcp = await app.request("https://foundry.test/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 101, method: "ping" },
+        { jsonrpc: "2.0", id: 102, method: "tools/list" },
+      ]),
+    });
+    expect(batchMcp.status).toBe(200);
+    const batchJson = (await batchMcp.json()) as unknown[];
+    expect(Array.isArray(batchJson)).toBe(true);
+    expect(batchJson.length).toBe(2);
+
+    // 4. Dual-feed paginated sweep advances offsets & anchors on ICP
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("api.cdp.coinbase.com")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                resource: "https://cdp-merchant.example.com/v1/data",
+                accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "10000" }],
+              },
+            ],
+            pagination: { total: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("facilitator.payai.network")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                resource: "https://payai-merchant.example.com/v1/data",
+                accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "20000" }],
+              },
+            ],
+            pagination: { total: 500 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("icp-oracle.unit/api/attest")) {
+        return new Response(JSON.stringify({ receiptId: "icp-att-000999" }), { status: 200 });
+      }
+      // Simulated live 402 response from discovered merchants
+      const h402 = btoa(
+        JSON.stringify({
+          x402Version: 2,
+          accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "10000" }],
+        }),
+      );
+      return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h402 } });
+    });
+
+    const swept = await executeReputationSweep({
+      foundryOrigin: "https://foundry.test",
+      prevSnapshot: {
+        schemaVersion: 1,
+        updatedAtUtc: "2026-11-29T00:00:00Z",
+        totalSweeps: 1,
+        totalObservationsCum: 0,
+        endpointCount: 0,
+        walletCount: 0,
+        snapshotSha256: "0".repeat(64),
+        icpAnchorReceiptId: null,
+        endpoints: {},
+        wallets: {},
+      },
+      pageLimit: 5,
+      maxProbes: 4,
+      icpOracleBaseUrl: "https://icp-oracle.unit",
+      icpSharedSecret: "sec",
+      ssrfOptions: { dnsLookup: async () => ["93.184.216.34"] },
+    });
+    expect(swept.endpointCount).toBe(2);
+    expect(swept.icpAnchorReceiptId).toBe("icp-att-000999");
   });
 });

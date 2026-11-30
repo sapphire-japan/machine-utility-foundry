@@ -1,9 +1,10 @@
-name: Foundry Autonomous Pulse, Reputation Ledger Crawl & On-Chain Audit
+name: Foundry Autonomous Pulse & Base On-Chain Revenue Audit
 
 on:
   schedule:
-    # Every 6 hours: crawls global x402 Bazaar, anchors reputation digest on ICP v2,
-    # redeploys updated edge ledger (if token configured), and audits Base USDC inflows
+    # Every 6 hours: verifies live Cloudflare Edge health, OpenAPI/MCP compliance,
+    # REPUTATION_KV + ICP anchor freshness, and paginated Base Mainnet USDC revenue.
+    # (Zero Git commits to main -> zero repository bloat over 6+ months!)
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
@@ -13,10 +14,14 @@ on:
         default: "168"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: foundry-autonomous-pulse
+  cancel-in-progress: false
 
 jobs:
-  autonomous-pulse-and-reputation:
+  autonomous-pulse-audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,38 +32,21 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
 
-      - name: Crawl Public x402 Bazaar & Anchor Snapshot on ICP v2
+      - name: Optional Edge Reputation Sweep Trigger (when ADMIN_SECRET is configured)
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
         run: |
-          node scripts/crawl-x402-reputation.mjs
-          npm run typecheck
-          npm test
-
-      - name: Deploy Updated Reputation Ledger to Cloudflare Edge
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            npm run deploy
-          else
-            echo "::notice::CLOUDFLARE_API_TOKEN not set in GitHub Secrets; ledger saved to Git repository only."
+          if [ -n "$ADMIN_SECRET" ]; then
+            curl -fsS -X POST "$FOUNDRY_BASE_URL/admin/reputation-sweep" \
+              -H "X-Admin-Secret: $ADMIN_SECRET" \
+              -H "Content-Type: application/json" || echo "::warning::Admin reputation sweep call returned non-200"
           fi
 
-      - name: Persist Reputation Ledger History to Repository
-        run: |
-          git config user.name "foundry-autonomous-bot"
-          git config user.email "foundry-bot@users.noreply.github.com"
-          git add src/data/reputationSnapshot.ts apify-actor/src/data/reputationSnapshot.ts
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(reputation): autonomous 6h x402 ledger sweep [skip ci]"
-            git push origin main
-          fi
-
-      - name: Run Live Pulse & Paginated Base On-Chain USDC Audit
+      - name: Run Live Pulse, Schema/MCP Audit & Paginated Base On-Chain USDC Audit
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
           SCAN_HOURS: ${{ github.event.inputs.scan_hours || '8' }}
@@ -66,7 +54,7 @@ jobs:
           set +e
           node scripts/foundry-pulse.mjs > pulse-report.json 2> pulse-error.log
           EXIT_CODE=$?
-          echo "## Foundry Pulse & Reputation Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Foundry Pulse & On-Chain Revenue Audit (Exit: $EXIT_CODE)" >> "$GITHUB_STEP_SUMMARY"
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat pulse-report.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
@@ -77,3 +65,13 @@ jobs:
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $EXIT_CODE
+
+      - name: Archive Pulse Report Artifact (30-day retention, 0 Git bloat)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundry-pulse-report-${{ github.run_id }}
+          path: |
+            pulse-report.json
+            pulse-error.log
+          retention-days: 30
