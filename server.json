@@ -3,7 +3,7 @@
   "name": "io.github.sapphire-japan/machine-utility-foundry",
   "title": "Machine Utility Foundry (x402 + ICP Trust & Safety Oracles)",
   "description": "ICP-anchored x402 reputation oracle, Base EVM preflight simulator, budget guard & OpenAPI diff.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
   "remotes": [
     {

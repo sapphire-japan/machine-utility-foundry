@@ -968,7 +968,13 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     expect(oaJson.info.contact.email).toBe("sapphire-japan@users.noreply.github.com");
     expect(oaJson.paths["/v1/oracle/x402-counterparty"]?.post?.responses["200"]?.content).toBeTruthy();
 
-    // 3. MCP 2025-03-26 compliance: GET -> 405, OPTIONS allows Mcp-Protocol-Version, Batch array -> 200
+    // 3. MCP 2025-03-26 compliance: GET -> 405, OPTIONS allows Mcp-Protocol-Version, Batch array -> 200, Glama claim -> 200
+    const glamaMcp = await app.request("https://foundry.test/mcp/.well-known/glama.json", { method: "GET" });
+    expect(glamaMcp.status).toBe(200);
+    const glamaJson = (await glamaMcp.json()) as { $schema: string; claim: string };
+    expect(glamaJson.$schema).toBe("https://glama.ai/mcp/schemas/connector.json");
+    expect(glamaJson.claim).toBe("glama_claim_ufF9-QSr1twgUlDgHpVzbPT1XvZ90JwV");
+
     const getMcp = await app.request("https://foundry.test/mcp", { method: "GET" });
     expect(getMcp.status).toBe(405);
 

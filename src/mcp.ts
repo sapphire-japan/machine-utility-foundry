@@ -5,16 +5,13 @@ import {
 } from "./discovery.js";
 
 /**
- * Hardened Streamable HTTP MCP Discovery, Free Read-Only Tools & Paid x402 Execution Bridge (v1.1.0).
+ * Hardened Streamable HTTP MCP Discovery, Free Read-Only Tools & Paid x402 Execution Bridge (v1.1.1).
  *
- * v3 Audit Upgrades:
- *  1. Exposes 2 zero-cost FREE read-only tools (`get_x402_reputation_stats` & `verify_icp_attestation_receipt`)
- *     so MCP playgrounds, Claude/Cursor hosts, and autonomous agents can immediately test & verify live
- *     ICP-anchored data before paying.
- *  2. Adds complete `outputSchema` and missing input fields (`catalogQuotedUsd`, `runSimulation`, `draft`,
- *     `policyVersion`) across all tools.
- *  3. Includes complete EIP-3009 signing parameters (`payTo`, `amountAtomic`, `extra: { name: "USD Coin", version: "2" }`,
- *     and `paymentRequiredHeaderBase64`) in unpaid `tools/call` responses so x402 MCP agents can sign in 0 extra round-trips.
+ * TDQS Grade-A Optimization:
+ *  - Every input property includes explicit types, constraints, and rich descriptions.
+ *  - Strict `additionalProperties: false` on all tool input schemas.
+ *  - MCP 2025-03-26 `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
+ *    declared on all 8 tools for maximum directory search ranking & agent disambiguation.
  */
 
 const BASE_USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -27,6 +24,14 @@ export interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+export interface McpToolAnnotations {
+  title: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
 export interface McpToolRoute {
   name: string;
   path: string;
@@ -34,6 +39,7 @@ export interface McpToolRoute {
   isFree: boolean;
   price: string;
   description: string;
+  annotations: McpToolAnnotations;
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
 }
@@ -51,7 +57,14 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: true,
     price: "$0",
     description:
-      "[FREE Read-Only] Query live x402 ecosystem reputation ledger statistics, sample verified healthy endpoints, bait-and-switch anomaly count, and the current IC Mainnet attestation anchor receipt.",
+      "[FREE Read-Only] Retrieve live x402 ecosystem reputation ledger statistics, sample verified healthy endpoints, bait-and-switch anomaly count, and the current IC Mainnet attestation anchor receipt.",
+    annotations: {
+      title: "Get x402 Reputation Ledger Stats (Free)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {},
@@ -66,17 +79,25 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: true,
     price: "$0",
     description:
-      "[FREE Read-Only] Verify an immutable Internet Computer (IC Mainnet) attestation receipt ID (e.g. from `reputation-stats` or `attest_artifact_onchain_icp`).",
+      "[FREE Read-Only] Verify an immutable Internet Computer (IC Mainnet) attestation receipt ID returned by `get_x402_reputation_stats`, `attest_artifact_onchain_icp`, or `attest_compliance_bundle_icp`.",
+    annotations: {
+      title: "Verify ICP On-Chain Attestation Receipt (Free)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
         receiptId: {
           type: "string",
           pattern: "^[a-zA-Z0-9_-]{4,64}$",
-          description: "IC Mainnet attestation receipt identifier (e.g. icp-att-000001)",
+          description: "IC Mainnet attestation receipt identifier to verify (e.g. icp-att-000002).",
         },
       },
       required: ["receiptId"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.verifyReceipt as unknown as Record<string, unknown>,
   },
@@ -87,19 +108,55 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.015",
     description:
-      "[x402 Paid: $0.015 Base USDC] Payer-isolated stateful shared budget cap & atomic nonce replay-protection gate on Internet Computer (ICP).",
+      "[x402 Paid: $0.015 Base USDC] Enforce payer-isolated stateful shared spending caps and atomic nonce replay protection across multi-agent swarms on Internet Computer (ICP).",
+    annotations: {
+      title: "Stateful Multi-Agent Budget & Nonce Guard (ICP)",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        vaultId: { type: "string", pattern: "^[a-zA-Z0-9._:-]{1,64}$" },
-        agentId: { type: "string" },
-        nonce: { type: "string" },
-        action: { type: "string" },
-        amountMicroUsd: { type: "integer", minimum: 0 },
-        budgetCapMicroUsd: { type: "integer", minimum: 1 },
-        maxSingleMicroUsd: { type: "integer", minimum: 0 },
+        vaultId: {
+          type: "string",
+          pattern: "^[a-zA-Z0-9._:-]{1,64}$",
+          description: "Logical budget vault identifier isolated under the verified x402 payer address (1..64 chars).",
+        },
+        agentId: {
+          type: "string",
+          maxLength: 128,
+          description: "Identifier of the autonomous agent worker requesting spend approval.",
+        },
+        nonce: {
+          type: "string",
+          maxLength: 128,
+          description: "Unique idempotency/replay-protection nonce for this spend attempt (7-day on-chain TTL).",
+        },
+        action: {
+          type: "string",
+          maxLength: 128,
+          description: "Short action label describing the intended expenditure (e.g. x402_api_call).",
+        },
+        amountMicroUsd: {
+          type: "integer",
+          minimum: 0,
+          description: "Requested spend amount in micro-USD (1 USD = 1,000,000 micro-USD).",
+        },
+        budgetCapMicroUsd: {
+          type: "integer",
+          minimum: 1,
+          description: "Maximum cumulative spending cap for this vault in micro-USD.",
+        },
+        maxSingleMicroUsd: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional per-transaction spending ceiling in micro-USD.",
+        },
       },
       required: ["vaultId", "agentId", "nonce", "action", "amountMicroUsd", "budgetCapMicroUsd"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.budgetGuard as unknown as Record<string, unknown>,
   },
@@ -110,20 +167,41 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.01",
     description:
-      "[x402 Paid: $0.01 Base USDC] Live x402 counterparty liveness, 402 header integrity, official Base USDC asset check, bait-and-switch detection, and ICP-anchored historical 0-100 trust scoring oracle.",
+      "[x402 Paid: $0.01 Base USDC] Probe an unknown x402 endpoint for live HTTP 402 compliance, official Base USDC asset verification, price bait-and-switch anomalies, and ICP-anchored historical 0-100 trust score.",
+    annotations: {
+      title: "x402 Counterparty Trust & Reputation Oracle",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        targetUrl: { type: "string", format: "uri" },
-        method: { type: "string", enum: ["GET", "POST"] },
-        maxAcceptableUsd: { type: "number", minimum: 0 },
+        targetUrl: {
+          type: "string",
+          format: "uri",
+          maxLength: 2048,
+          description: "Public https:// URL of the external x402 paid endpoint to inspect before paying.",
+        },
+        method: {
+          type: "string",
+          enum: ["GET", "POST"],
+          description: "HTTP method used by the target x402 endpoint (auto-detected if omitted).",
+        },
+        maxAcceptableUsd: {
+          type: "number",
+          minimum: 0,
+          description: "Optional maximum price in USD your agent is willing to pay; triggers DO_NOT_PAY if exceeded.",
+        },
         catalogQuotedUsd: {
           type: "number",
           minimum: 0,
-          description: "Optional catalog price in USD to detect live 402 price bait-and-switch",
+          description: "Optional advertised catalog price in USD to cross-check against live 402 bait-and-switch inflation.",
         },
       },
       required: ["targetUrl"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.x402Counterparty as unknown as Record<string, unknown>,
   },
@@ -134,19 +212,50 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.02",
     description:
-      "[x402 Paid: $0.02 Base USDC] Base Mainnet fail-closed transaction preflight safety gate (live eth_call simulation, eth_getCode, unlimited ERC-20 approve / Permit2 / EIP-3009 / counterfeit USDC detection).",
+      "[x402 Paid: $0.02 Base USDC] Simulate a Base Mainnet EVM transaction via fail-closed eth_call and eth_getCode to block unlimited ERC-20 approvals, Permit2/EIP-3009 signature drains, and counterfeit USDC contracts.",
+    annotations: {
+      title: "Base Mainnet EVM Transaction Preflight Safety Gate",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        from: { type: "string" },
-        to: { type: "string" },
-        data: { type: "string" },
-        valueWei: { type: "string" },
-        expectOfficialBaseUsdc: { type: "boolean" },
-        maxErc20AmountAtomic: { type: "string" },
-        runSimulation: { type: "boolean" },
+        from: {
+          type: "string",
+          pattern: "^0x[a-fA-F0-9]{40}$",
+          description: "Sender 0x EVM wallet address on Base Mainnet (eip155:8453).",
+        },
+        to: {
+          type: "string",
+          pattern: "^0x[a-fA-F0-9]{40}$",
+          description: "Target contract or recipient 0x EVM address on Base Mainnet.",
+        },
+        data: {
+          type: "string",
+          description: "0x-prefixed even-length hex calldata to decode and simulate (default '0x').",
+        },
+        valueWei: {
+          type: "string",
+          description: "Native ETH value in decimal wei string (default '0').",
+        },
+        expectOfficialBaseUsdc: {
+          type: "boolean",
+          description: "When true, denies execution unless `to` matches official Base USDC (0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913).",
+        },
+        maxErc20AmountAtomic: {
+          type: "string",
+          description: "Optional non-negative integer string capping maximum allowed ERC-20 token transfer/approval in atomic units.",
+        },
+        runSimulation: {
+          type: "boolean",
+          description: "Whether to execute live Base Mainnet eth_getCode and eth_call RPC simulation (default true).",
+        },
       },
       required: ["from", "to"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.evmPreflight as unknown as Record<string, unknown>,
   },
@@ -157,18 +266,48 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.01",
     description:
-      "[x402 Paid: $0.01 Base USDC] Deterministic schema/digest verifier with payer-bound tamper-proof IC Mainnet attestation receipt.",
+      "[x402 Paid: $0.01 Base USDC] Deterministically validate an agent output artifact against an optional JSON Schema and anchor a tamper-proof payer-bound SHA-256 receipt on IC Mainnet.",
+    annotations: {
+      title: "Deterministic Artifact Verifier & ICP Attestation",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        agentId: { type: "string" },
-        artifactType: { type: "string" },
-        payload: {},
-        schema: { type: "object" },
-        draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
-        policyVersion: { type: "string" },
+        agentId: {
+          type: "string",
+          maxLength: 128,
+          description: "Identifier of the agent producing the artifact.",
+        },
+        artifactType: {
+          type: "string",
+          maxLength: 128,
+          description: "Category label of the attested artifact (e.g. task-result, audit-report).",
+        },
+        payload: {
+          type: ["object", "array", "string", "number", "boolean"],
+          description: "JSON value produced by the agent to canonically hash, validate, and anchor on IC Mainnet.",
+        },
+        schema: {
+          type: "object",
+          description: "Optional JSON Schema object (ReDoS-checked, no remote $ref) to validate `payload` before anchoring.",
+        },
+        draft: {
+          type: "string",
+          enum: ["4", "7", "2019-09", "2020-12"],
+          description: "JSON Schema draft version when `schema` is supplied (default '2020-12').",
+        },
+        policyVersion: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional policy version tag recorded alongside the IC Mainnet receipt.",
+        },
       },
       required: ["agentId", "artifactType", "payload"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.attestArtifact as unknown as Record<string, unknown>,
   },
@@ -179,23 +318,73 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.05",
     description:
-      "[x402 Paid: $0.05 Base USDC] High-assurance atomic compliance bundle (JSON Schema + Pre-Action Policy + BigInt Ledger Audit + rulesCommitmentSha256 anchored on IC Mainnet).",
+      "[x402 Paid: $0.05 Base USDC] Run an all-in-one high-assurance audit (JSON Schema + Pre-Action Policy + BigInt Double-Entry Ledger) and anchor the combined `rulesCommitmentSha256` receipt on IC Mainnet.",
+    annotations: {
+      title: "Atomic Compliance Bundle & ICP Attestation",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        agentId: { type: "string" },
-        artifactType: { type: "string" },
-        action: { type: "string" },
-        amountUsd: { type: "number" },
-        payload: {},
-        schema: { type: "object" },
-        draft: { type: "string", enum: ["4", "7", "2019-09", "2020-12"] },
-        policy: { type: "object" },
-        ledgerEntries: { type: "array" },
-        ledgerPrecision: { type: "integer" },
-        policyVersion: { type: "string" },
+        agentId: {
+          type: "string",
+          maxLength: 128,
+          description: "Identifier of the autonomous agent undergoing compliance verification.",
+        },
+        artifactType: {
+          type: "string",
+          maxLength: 128,
+          description: "Artifact category label (e.g. payout-batch, treasury-settlement).",
+        },
+        action: {
+          type: "string",
+          maxLength: 128,
+          description: "Action name evaluated against `policy.allowedActions` / `policy.blockedActions`.",
+        },
+        amountUsd: {
+          type: "number",
+          minimum: 0,
+          description: "Transaction USD amount checked against `policy.maxAmountUsd`.",
+        },
+        payload: {
+          type: ["object", "array", "string", "number", "boolean"],
+          description: "Primary JSON artifact payload to validate and canonically hash.",
+        },
+        schema: {
+          type: "object",
+          description: "Optional JSON Schema object for deterministic structural validation.",
+        },
+        draft: {
+          type: "string",
+          enum: ["4", "7", "2019-09", "2020-12"],
+          description: "JSON Schema draft version (default '2020-12').",
+        },
+        policy: {
+          type: "object",
+          description: "Optional pre-action policy rule set (allowedActions, blockedActions, maxAmountUsd, blockPromptInjection).",
+        },
+        ledgerEntries: {
+          type: "array",
+          items: { type: "object" },
+          description: "Optional double-entry accounting lines audited with exact BigInt balance invariants.",
+        },
+        ledgerPrecision: {
+          type: "integer",
+          minimum: 0,
+          maximum: 18,
+          description: "Decimal precision for BigInt ledger verification (default 6).",
+        },
+        policyVersion: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional compliance policy version identifier.",
+        },
       },
       required: ["agentId", "artifactType", "payload"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.attestBundle as unknown as Record<string, unknown>,
   },
@@ -206,14 +395,28 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.02",
     description:
-      "[x402 Paid: $0.02 Base USDC] Exhaustive OpenAPI 3.x breaking-change auditor with memoized local $ref/allOf resolution (up to 2 MB specs).",
+      "[x402 Paid: $0.02 Base USDC] Audit two OpenAPI 3.x specifications (up to 2 MB) with memoized local $ref and allOf resolution to detect breaking endpoint, parameter, request, and response contract changes.",
+    annotations: {
+      title: "OpenAPI 3.x Breaking-Change Contract Auditor",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
-        previous: { type: "object" },
-        current: { type: "object" },
+        previous: {
+          type: "object",
+          description: "Baseline OpenAPI 3.x specification JSON object (before change).",
+        },
+        current: {
+          type: "object",
+          description: "Candidate OpenAPI 3.x specification JSON object (after change).",
+        },
       },
       required: ["previous", "current"],
+      additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.diffOpenApi as unknown as Record<string, unknown>,
   },
@@ -253,7 +456,7 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.1.0",
+            version: "1.1.1",
           },
           instructions:
             "2 read-only tools (`get_x402_reputation_stats`, `verify_icp_attestation_receipt`) are FREE to call immediately. All 6 stateful/live-probe tools are x402-monetized on Base Mainnet (eip155:8453 USDC): attach `PAYMENT-SIGNATURE` on `POST /mcp` (`tools/call`) or invoke `POST /v1/*` directly.",
@@ -267,9 +470,10 @@ export function handleMcpRequest(
       return {
         status: 200,
         body: rpcResult(req.id, {
-          tools: MCP_TOOL_ROUTES.map(({ name, description, inputSchema, outputSchema }) => ({
+          tools: MCP_TOOL_ROUTES.map(({ name, description, annotations, inputSchema, outputSchema }) => ({
             name,
             description,
+            annotations,
             inputSchema,
             outputSchema,
           })),

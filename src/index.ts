@@ -694,6 +694,20 @@ function buildApp() {
     return c.text(buildLlmsTxt(getDiscoveryConfig(c)));
   });
 
+  // Public Glama Connector & Domain Ownership Verification Routes (must precede /mcp handler)
+  const glamaClaimPayload = {
+    $schema: "https://glama.ai/mcp/schemas/connector.json",
+    claim: "glama_claim_ufF9-QSr1twgUlDgHpVzbPT1XvZ90JwV",
+  };
+  app.get("/mcp/.well-known/glama.json", (c) => {
+    c.header("Cache-Control", PUBLIC_CACHE);
+    return c.json(glamaClaimPayload, 200);
+  });
+  app.get("/.well-known/glama.json", (c) => {
+    c.header("Cache-Control", PUBLIC_CACHE);
+    return c.json(glamaClaimPayload, 200);
+  });
+
   // MCP Streamable HTTP 2025-03-26 compliance: GET/DELETE return 405 Method Not Allowed (not 404!)
   app.on(["GET", "DELETE"], "/mcp", (c) => {
     c.header("Allow", "POST, OPTIONS");
