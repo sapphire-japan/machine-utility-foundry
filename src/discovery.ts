@@ -754,8 +754,8 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
 
 export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
-    $schema: "https://modelcontextprotocol.io/schema/server.json",
-    name: "dev.workers.meritoriousmatrix00/machine-utility-foundry",
+    $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    name: "io.github.sapphire-japan/machine-utility-foundry",
     title: "Machine Utility Foundry v1.1.0 (x402 + ICP Trust & Stateful Oracles)",
     version: "1.1.0",
     description:

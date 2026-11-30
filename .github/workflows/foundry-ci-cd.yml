@@ -1,4 +1,4 @@
-name: Foundry CI/CD (Auto-Test & Deploy on Owner Go)
+name: Foundry CI/CD (Auto-Test, Deploy & Official MCP Registry Publish)
 
 on:
   pull_request:
@@ -23,10 +23,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  deploy:
+  deploy-and-publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,6 +37,7 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+
       - name: Deploy to Cloudflare Workers (when CLOUDFLARE_API_TOKEN is configured)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -44,5 +48,26 @@ jobs:
           else
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured in GitHub Secrets; skipping CI deploy (Cloudflare Edge runs native 2h Cron + REPUTATION_KV)."
           fi
+
+      - name: Publish to Official MCP Registry via Zero-Secret GitHub OIDC
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.21/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-pub.tar.gz
+          tar -xzf /tmp/mcp-pub.tar.gz -C /tmp
+          chmod +x /tmp/mcp-publisher
+          /tmp/mcp-publisher validate server.json
+          /tmp/mcp-publisher login github-oidc
+          set +e
+          PUB_OUT=$(/tmp/mcp-publisher publish server.json 2>&1)
+          PUB_CODE=$?
+          set -e
+          echo "$PUB_OUT"
+          if [ $PUB_CODE -ne 0 ]; then
+            if echo "$PUB_OUT" | grep -qiE "already exists|duplicate|409|version"; then
+              echo "::notice::Current server.json version is already published on Official MCP Registry."
+            else
+              exit $PUB_CODE
+            fi
+          fi
+
       - name: Live Production Pulse Verification
         run: npm run pulse
