@@ -234,6 +234,64 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     outputSchema: SHARED_OUTPUT_SCHEMAS.x402Recommend as unknown as Record<string, unknown>,
   },
   {
+    name: "plan_safe_x402_failover_route",
+    path: "/v1/x402/route-plan",
+    method: "POST",
+    isFree: false,
+    price: "$0.015",
+    description:
+      "[x402 Paid: $0.015 Base USDC — FREE if 0 matches] Parallel-quarantined x402 failover route planner: ranks top wash-filtered candidates for `need`, live-probes all candidates in parallel to eliminate dead/bait-and-switch endpoints, and returns an Ed25519-signed primary + fallback execution ticket.",
+    annotations: {
+      title: "Plan Parallel-Quarantined x402 Failover Route (Zero Charge if Empty)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        need: {
+          type: "string",
+          minLength: 2,
+          maxLength: 300,
+          description: "Plain-language capability or data need (e.g. 'weather forecast', 'crypto yields', 'erc20 balance').",
+        },
+        maxPriceUsd: {
+          type: "number",
+          minimum: 0,
+          description: "Optional maximum per-call USD price cap enforced against live 402 challenges.",
+        },
+        maxRoutes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 3,
+          description: "Maximum number of live-verified failover routes to return (1..3, default 3).",
+        },
+        method: {
+          type: "string",
+          enum: ["GET", "POST"],
+          description: "Optional HTTP method filter.",
+        },
+        excludeSelf: {
+          type: "boolean",
+          description: "Exclude any endpoint operated by Machine Utility Foundry (default false).",
+        },
+        allowCautionFallback: {
+          type: "boolean",
+          description: "Include CAUTION endpoints as lower-priority fallbacks behind SAFE_TO_PAY (default true; DO_NOT_PAY is strictly excluded).",
+        },
+        requireOfficialBaseUsdc: {
+          type: "boolean",
+          description: "Require live 402 challenges to settle in official Base Mainnet USDC (default true).",
+        },
+      },
+      required: ["need"],
+      additionalProperties: false,
+    },
+    outputSchema: SHARED_OUTPUT_SCHEMAS.x402RoutePlan as unknown as Record<string, unknown>,
+  },
+  {
     name: "stateful_budget_guard_icp",
     path: "/v1/state/budget-guard",
     method: "POST",
@@ -591,7 +649,7 @@ export function handleMcpRequest(
             version: "1.2.0",
           },
           instructions:
-            "4 tools (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) are FREE to call immediately. All 7 stateful/oracle tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `/v1/*` directly. All oracle verdicts include offline-verifiable Ed25519 signatures (`/.well-known/jwks.json`).",
+            "4 tools (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) are FREE to call immediately. All 8 stateful/oracle tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `/v1/*` directly. All oracle verdicts include offline-verifiable Ed25519 signatures (`/.well-known/jwks.json`).",
         }),
       };
 

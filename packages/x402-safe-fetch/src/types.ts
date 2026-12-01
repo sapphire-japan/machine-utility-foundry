@@ -105,6 +105,55 @@ export interface RecommendX402Result {
   evaluatedAtUtc: string;
 }
 
+export type FailoverRouteRole = "primary" | "fallback_1" | "fallback_2";
+
+export interface ExecutableFailoverRoute {
+  role: FailoverRouteRole;
+  rank: number;
+  url: string;
+  method: "GET" | "POST";
+  verdict: "SAFE_TO_PAY" | "CAUTION";
+  trustScore: number;
+  liveLatencyMs: number;
+  paymentTerms: {
+    network: string | null;
+    asset: string | null;
+    isOfficialBaseUsdc: boolean;
+    payTo: string | null;
+    amountAtomic: string | null;
+    estimatedUsd: number | null;
+  };
+  selfListed: boolean;
+  counterpartyProbe: CounterpartyProbeResult;
+}
+
+export interface QuarantinedCandidateSummary {
+  url: string;
+  verdict: CounterpartyVerdict;
+  httpStatus: number | null;
+  reason: string;
+}
+
+export interface RoutePlanResult {
+  need: string;
+  charged: boolean;
+  readyToExecute: boolean;
+  primaryUrl: string | null;
+  executableRoutes: ExecutableFailoverRoute[];
+  quarantinedOut: QuarantinedCandidateSummary[];
+  totalCatalogCandidatesEvaluated: number;
+  liveProbedCount: number;
+  neutralityPolicy: string;
+  ledgerProof: {
+    snapshotSha256: string;
+    icpAnchorReceiptId: string | null;
+    [key: string]: unknown;
+  };
+  routePlanSha256: string;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
+  plannedAtUtc: string;
+}
+
 export interface DeliveryFeedbackRequest {
   targetUrl: string;
   txHash: string;
@@ -148,6 +197,14 @@ export interface ParsedX402SettleReceipt {
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export type SafeX402Fetch = FetchLike & {
+  /**
+   * Verifies a Foundry `CounterpartyProbeResult` offline via Ed25519 JWKS and seeds it into
+   * the local LRU verdict cache so subsequent calls to `targetUrl` execute with $0 extra Oracle fee.
+   */
+  seedVerifiedVerdict: (probe: CounterpartyProbeResult) => Promise<boolean>;
+};
 
 /**
  * Optional zero-extra-roundtrip payment adapter (e.g. wrapping `@x402/core`'s `x402HTTPClient`).

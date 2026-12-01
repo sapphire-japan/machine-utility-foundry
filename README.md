@@ -34,10 +34,11 @@ See [`packages/x402-safe-fetch/README.md`](./packages/x402-safe-fetch/README.md)
 - `GET /v1/verify/:receiptId` — Cached ICP on-chain attestation verification proxy
 
 ### Streamable HTTP MCP Hub (`2025-03-26` + `@x402/mcp`)
-- `POST /mcp` — Exposes **4 free tools** (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) + **7 paid x402 tools** with full `outputSchema`, JSON-RPC batch support, browser CORS (`Mcp-Protocol-Version` / `Mcp-Session-Id`), official `@x402/mcp` `params._meta["x402/payment"]` & `_meta["x402/payment-response"]` settlement, and `PAYMENT-SIGNATURE` HTTP header bridging
+- `POST /mcp` — Exposes **4 free tools** (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) + **8 paid x402 tools** with full `outputSchema`, JSON-RPC batch support, browser CORS (`Mcp-Protocol-Version` / `Mcp-Session-Id`), official `@x402/mcp` `params._meta["x402/payment"]` & `_meta["x402/payment-response"]` settlement, and `PAYMENT-SIGNATURE` HTTP header bridging
 
 ### Pre-Settled x402 Paid Endpoints (`eip155:8453` Base USDC + optional `eip155:137` Polygon JPYC)
 - `GET|POST /v1/x402/recommend` (`$0.005`) — Neutral, wash-filtered x402 API recommendation oracle (`neutralityPolicy: "ZERO_SELF_PREFERENCE"`, **zero charge (`200 OK`, `charged: false`) whenever 0 verified endpoints match**)
+- `POST /v1/x402/route-plan` (`$0.015`) — Parallel-quarantined x402 failover route planner returning live-probed `primary` + `fallback` execution ticket with Ed25519 signatures & locked `paymentTerms` (**zero charge whenever 0 verified endpoints match**)
 - `POST /v1/state/budget-guard` (`$0.005`) — Payer-isolated HMAC-keyed ICP shared budget cap & atomic nonce replay guard
 - `POST /v1/oracle/x402-counterparty` (`$0.005`) — Live x402 counterparty liveness, 402 header, SSRF/DNS-rebinding-safe probe, official Base USDC check, wash-trade detection & ICP-anchored historical reputation score
 - `POST /v1/guard/evm-preflight` (`$0.01`) — Fail-closed Base Mainnet `eth_call` simulator & unlimited approve / Permit2 / EIP-3009 / counterfeit USDC guard

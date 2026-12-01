@@ -29,6 +29,7 @@ export interface EndpointCounter {
 
 const KNOWN_ENDPOINTS = [
   "/v1/x402/recommend",
+  "/v1/x402/route-plan",
   "/v1/state/budget-guard",
   "/v1/oracle/x402-counterparty",
   "/v1/guard/evm-preflight",

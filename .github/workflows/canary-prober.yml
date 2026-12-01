@@ -1,0 +1,87 @@
+name: Foundry Active Micro-Canary Prober (Mystery Shopper)
+
+on:
+  schedule:
+    # Every 12 hours at :25 (offset from :00 load spikes and scheduled 50m before
+    # Foundry's 15 */2 * * * ICP anchor cron so new on-chain proofs anchor promptly).
+    - cron: "25 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Force dry-run mode even if CANARY_PRIVATE_KEY is configured ('true' or 'false')"
+        required: false
+        default: "false"
+      limit:
+        description: "Max endpoints to probe in this run (1..10)"
+        required: false
+        default: "2"
+      max_run_usd:
+        description: "Hard circuit-breaker spend cap for this run in USD"
+        required: false
+        default: "0.01"
+      max_per_call_usd:
+        description: "Maximum price per single endpoint call in USD"
+        required: false
+        default: "0.005"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foundry-active-canary-prober
+  cancel-in-progress: false
+
+jobs:
+  micro-canary-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run build:sdk
+
+      - name: Execute Isolated Micro-Canary Sweep (Auto Dry-Run Fallback if Secret Unset)
+        env:
+          FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
+          CANARY_PRIVATE_KEY: ${{ secrets.CANARY_PRIVATE_KEY }}
+          FORCE_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          CANARY_LIMIT: ${{ github.event.inputs.limit || '2' }}
+          CANARY_MAX_RUN_USD: ${{ github.event.inputs.max_run_usd || '0.01' }}
+          CANARY_MAX_PER_CALL_USD: ${{ github.event.inputs.max_per_call_usd || '0.005' }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE_DRY_RUN" = "true" ] || [ -z "${CANARY_PRIVATE_KEY:-}" ]; then
+            echo "Running in SAFE DRY-RUN mode (CANARY_PRIVATE_KEY unset or dry_run=true)..."
+            node scripts/canary-prober.mjs \
+              --dry-run \
+              --limit "$CANARY_LIMIT" \
+              --max-per-call-usd "$CANARY_MAX_PER_CALL_USD" \
+              --max-run-usd "$CANARY_MAX_RUN_USD" | tee canary-output.log
+          else
+            echo "Running LIVE isolated micro-canary probe..."
+            node scripts/canary-prober.mjs \
+              --live \
+              --limit "$CANARY_LIMIT" \
+              --max-per-call-usd "$CANARY_MAX_PER_CALL_USD" \
+              --max-run-usd "$CANARY_MAX_RUN_USD" \
+              --max-wallet-usd "10.0" | tee canary-output.log
+          fi
+          echo "## Active Micro-Canary Prober Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat canary-output.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Archive Canary Log Artifact (30-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundry-canary-log-${{ github.run_id }}
+          path: canary-output.log
+          retention-days: 30

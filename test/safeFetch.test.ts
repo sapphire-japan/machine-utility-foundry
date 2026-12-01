@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import app from "../src/index";
 import { getFoundryPublicJwks, signFoundryVerdictDigest } from "../src/security";
 import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
 import { recommendX402Endpoints } from "../src/engines/x402Recommend";
+import { planSafeFailoverRoute } from "../src/engines/x402RoutePlan";
 import {
   JwksVerdictVerifier,
   OFFICIAL_BASE_USDC,
@@ -14,6 +16,7 @@ import {
   type CounterpartyProbeResult,
   type DeliveryFeedbackRequest,
   type FetchLike,
+  type RoutePlanResult,
 } from "../packages/x402-safe-fetch/src/index.js";
 // @ts-expect-error -- ESM CLI script exported helper
 import { inspectCanaryDeliveryPayload, loadRankedCandidates } from "../scripts/canary-prober.mjs";
@@ -514,5 +517,184 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(ranked.length).toBeGreaterThan(5);
     expect(ranked[0].quotedUsd).toBeLessThanOrEqual(0.005);
     expect(ranked[0].infoGainScore).toBeGreaterThanOrEqual(ranked[ranked.length - 1].infoGainScore);
+  });
+
+  it("enforces $0.015 x402 paywall on /v1/x402/route-plan when matches exist AND guarantees $0 uncharged 200 OK when 0 matches", async () => {
+    const env = {
+      X402_ENABLED: "true",
+      EVM_PAY_TO: HONEST_MERCHANT,
+      ADMIN_METRICS_SECRET: TEST_SIGNING_SECRET,
+      PRICE_X402_ROUTE_PLAN: "$0.015",
+    };
+
+    // 1. Unmatched need on MCP `plan_safe_x402_failover_route` -> 200 OK uncharged even without payment!
+    const mcpEmptyRes = await app.fetch(
+      new Request(`${TEST_FOUNDRY_ORIGIN}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: {
+            name: "plan_safe_x402_failover_route",
+            arguments: { need: "zzznonexistentquantumteleport999" },
+          },
+        }),
+      }) as never,
+      env,
+    );
+    expect(mcpEmptyRes.status).toBe(200);
+    const mcpEmptyJson = (await mcpEmptyRes.json()) as {
+      result: { isError: boolean; structuredContent: { charged: boolean; executableRoutes: unknown[] } };
+    };
+    expect(mcpEmptyJson.result.isError).toBe(false);
+    expect(mcpEmptyJson.result.structuredContent.charged).toBe(false);
+    expect(mcpEmptyJson.result.structuredContent.executableRoutes).toHaveLength(0);
+
+    // 2. Matched need on `POST /v1/x402/route-plan` without payment -> HTTP 402 demanding 15000 atomic ($0.015)
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+          extensions: ["bazaar"],
+          signers: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    try {
+      const unpaidMatchRes = await app.fetch(
+        new Request(`${TEST_FOUNDRY_ORIGIN}/v1/x402/route-plan`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ need: "weather forecast" }),
+        }) as never,
+        env,
+      );
+      expect(unpaidMatchRes.status).toBe(402);
+      const payHdr = unpaidMatchRes.headers.get("payment-required");
+      expect(Boolean(payHdr)).toBe(true);
+      const decoded402 = JSON.parse(atob(payHdr!)) as { accepts: Array<{ amount: string }> };
+      expect(decoded402.accepts[0]?.amount).toBe("15000");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("quarantines dead candidates in parallel, verifies nested Ed25519 route-plan tickets, and executes failover with ZERO extra Oracle calls", async () => {
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+
+    // Build real server-side RoutePlanResult where 1st candidate is dead (503), 2nd is SAFE_TO_PAY, 3rd is CAUTION
+    let callIdx = 0;
+    const plan = await planSafeFailoverRoute(
+      { need: "weather forecast", maxRoutes: 3 },
+      {
+        publicOrigin: TEST_FOUNDRY_ORIGIN,
+        signingSecret: TEST_SIGNING_SECRET,
+        charged: true,
+        probeFn: async (req) => {
+          callIdx++;
+          if (callIdx === 1) {
+            const dead = await buildSignedCounterpartyVerdict({
+              targetUrl: req.targetUrl,
+              verdict: "DO_NOT_PAY",
+              trustScore: 0,
+            });
+            return { ...dead, httpStatus: 503 } as never;
+          }
+          if (callIdx === 2) {
+            return (await buildSignedCounterpartyVerdict({
+              targetUrl: req.targetUrl,
+              verdict: "SAFE_TO_PAY",
+              trustScore: 92,
+              amountAtomic: "2000",
+            })) as never;
+          }
+          return (await buildSignedCounterpartyVerdict({
+            targetUrl: req.targetUrl,
+            verdict: "CAUTION",
+            trustScore: 72,
+            amountAtomic: "3000",
+          })) as never;
+        },
+      },
+    );
+
+    expect(plan.charged).toBe(true);
+    expect(plan.quarantinedOut.length).toBeGreaterThanOrEqual(1);
+    expect(plan.executableRoutes.length).toBeGreaterThanOrEqual(1);
+    expect(plan.executableRoutes[0]?.role).toBe("primary");
+    expect(plan.executableRoutes[0]?.verdict).toBe("SAFE_TO_PAY");
+
+    const sdkPlan = plan as unknown as RoutePlanResult;
+
+    // Verify both outer routePlanSha256 and inner counterpartyProbe Ed25519 signatures
+    expect(await verifier.verifyRoutePlanResult(sdkPlan)).toBe(true);
+
+    // Tamper primaryUrl -> must fail verification
+    expect(
+      await verifier.verifyRoutePlanResult({
+        ...sdkPlan,
+        primaryUrl: "https://evil.example/hijack",
+      }),
+    ).toBe(false);
+
+    // Now wire `fetchWithSafeFailover` in default `route-plan` mode and prove:
+    //  - `/v1/oracle/x402-counterparty` is called ZERO times (cache pre-seeded by route-plan!)
+    //  - If primary returns 502 post-settlement, fallback_1 automatically succeeds (when >=2 routes exist)
+    let perEndpointOracleCalls = 0;
+    const primaryUrl = plan.executableRoutes[0]!.url;
+    const fallbackUrl = plan.executableRoutes[1]?.url;
+
+    const rawFetch: FetchLike = async (input) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) return Response.json(jwks);
+      const matchingRoute = plan.executableRoutes.find((r) => r.url === u);
+      const amt = matchingRoute?.paymentTerms.amountAtomic ?? "2000";
+      return new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: amt }) },
+      });
+    };
+
+    const paidFetch: FetchLike = async (input) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/v1/x402/route-plan`) {
+        return Response.json(plan);
+      }
+      if (u === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+        perEndpointOracleCalls++;
+        throw new Error("Should NOT call individual counterparty oracle when route-plan seeded cache!");
+      }
+      if (fallbackUrl && u === primaryUrl) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      return Response.json({ forecast: "sunny", source: u });
+    };
+
+    const safeFetch = wrapFetchWithSafeX402(paidFetch, {
+      rawFetch,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      telemetry: { enabled: false },
+    });
+
+    const execOut = await fetchWithSafeFailover({
+      safeFetch,
+      need: "weather forecast",
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+    });
+
+    expect(perEndpointOracleCalls).toBe(0);
+    expect(execOut.routePlan?.routePlanSha256).toBe(plan.routePlanSha256);
+    expect(execOut.selectedUrl).toBe(fallbackUrl ?? primaryUrl);
+    const body = (await execOut.response.json()) as { forecast: string };
+    expect(body.forecast).toBe("sunny");
   });
 });

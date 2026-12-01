@@ -30,7 +30,7 @@ const BASE_RPC_URLS = [
   "https://base-rpc.publicnode.com",
 ];
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const REQUIRED_ATOMIC_USDC = 55_000n; // $0.055 total ($0.005 + $0.005 + $0.005 + $0.01 + $0.005 + $0.015 + $0.01)
+const REQUIRED_ATOMIC_USDC = 70_000n; // $0.070 total across all 8 paid endpoints
 
 const BOOTSTRAP_CALLS = [
   {
@@ -39,6 +39,14 @@ const BOOTSTRAP_CALLS = [
     body: {
       need: "twitter search and social data",
       limit: 3,
+    },
+  },
+  {
+    path: "/v1/x402/route-plan",
+    expectedUsd: 0.015,
+    body: {
+      need: "weather forecast",
+      maxRoutes: 3,
     },
   },
   {

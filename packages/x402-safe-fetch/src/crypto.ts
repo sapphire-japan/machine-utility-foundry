@@ -5,6 +5,7 @@ import type {
   FoundryJwksResponse,
   FoundryPublicJwk,
   RecommendX402Result,
+  RoutePlanResult,
 } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN } from "./types.js";
 
@@ -262,6 +263,43 @@ export class JwksVerdictVerifier {
     });
     if (sha256 !== result.recommendationSha256) return false;
     return this.verifyAttestation(result.cryptographicAttestation, result.recommendationSha256);
+  }
+
+  /**
+   * Recomputes `routePlanSha256`, verifies Foundry's outer Ed25519 signature on `/v1/x402/route-plan`,
+   * AND verifies every embedded `counterpartyProbe` signature inside `executableRoutes`.
+   */
+  public async verifyRoutePlanResult(result: RoutePlanResult): Promise<boolean> {
+    if (!result || typeof result.routePlanSha256 !== "string") return false;
+    const routes = Array.isArray(result.executableRoutes) ? result.executableRoutes : [];
+    const { sha256 } = await canonicalHash({
+      need: result.need,
+      primaryUrl: result.primaryUrl ?? null,
+      executableRoutes: routes.map((r) => ({
+        url: r.url,
+        role: r.role,
+        verdict: r.verdict,
+        trustScore: r.trustScore,
+        payTo: r.paymentTerms?.payTo ?? null,
+        asset: r.paymentTerms?.asset ?? null,
+        amountAtomic: r.paymentTerms?.amountAtomic ?? null,
+      })),
+      snapshotSha256: result.ledgerProof?.snapshotSha256,
+      plannedAtUtc: result.plannedAtUtc,
+    });
+    if (sha256 !== result.routePlanSha256) return false;
+    const outerOk = await this.verifyAttestation(
+      result.cryptographicAttestation,
+      result.routePlanSha256,
+    );
+    if (!outerOk) return false;
+
+    for (const route of routes) {
+      if (!route.counterpartyProbe) return false;
+      const innerOk = await this.verifyCounterpartyProbeResult(route.counterpartyProbe);
+      if (!innerOk) return false;
+    }
+    return true;
   }
 }
 

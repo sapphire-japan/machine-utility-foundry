@@ -13,6 +13,7 @@ export interface DiscoveryConfig {
     budgetGuard: string;
     x402Oracle: string;
     x402Recommend: string;
+    x402RoutePlan: string;
     evmPreflight: string;
     attestArtifact: string;
     attestBundle: string;
@@ -557,6 +558,57 @@ export const SHARED_OUTPUT_SCHEMAS = {
       reason: { type: "string" },
     },
   },
+  x402RoutePlan: {
+    type: "object",
+    required: [
+      "need",
+      "charged",
+      "readyToExecute",
+      "primaryUrl",
+      "executableRoutes",
+      "quarantinedOut",
+      "totalCatalogCandidatesEvaluated",
+      "liveProbedCount",
+      "neutralityPolicy",
+      "ledgerProof",
+      "routePlanSha256",
+      "cryptographicAttestation",
+      "plannedAtUtc",
+    ],
+    properties: {
+      need: { type: "string" },
+      charged: { type: "boolean" },
+      readyToExecute: { type: "boolean" },
+      primaryUrl: { type: ["string", "null"] },
+      executableRoutes: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["role", "rank", "url", "method", "verdict", "trustScore", "liveLatencyMs", "paymentTerms"],
+          properties: {
+            role: { type: "string", enum: ["primary", "fallback_1", "fallback_2"] },
+            rank: { type: "integer" },
+            url: { type: "string" },
+            method: { type: "string", enum: ["GET", "POST"] },
+            verdict: { type: "string", enum: ["SAFE_TO_PAY", "CAUTION"] },
+            trustScore: { type: "number" },
+            liveLatencyMs: { type: "number" },
+            paymentTerms: { type: "object" },
+            selfListed: { type: "boolean" },
+            counterpartyProbe: { type: "object" },
+          },
+        },
+      },
+      quarantinedOut: { type: "array", items: { type: "object" } },
+      totalCatalogCandidatesEvaluated: { type: "integer" },
+      liveProbedCount: { type: "integer" },
+      neutralityPolicy: { type: "string" },
+      ledgerProof: { type: "object" },
+      routePlanSha256: { type: "string" },
+      cryptographicAttestation: { type: "object" },
+      plannedAtUtc: { type: "string" },
+    },
+  },
 } as const;
 
 export function buildX402Manifest(cfg: DiscoveryConfig) {
@@ -594,6 +646,11 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
       "/v1/x402/recommend",
       cfg.prices.x402Recommend,
       "Neutral, wash-filtered & bait-and-switch-clean x402 API recommendation oracle: returns up to 5 verified paid APIs for any plain-language task need with organic payer evidence and ICP proof (zero charge when 0 matches).",
+    ),
+    makeService(
+      "/v1/x402/route-plan",
+      cfg.prices.x402RoutePlan,
+      "Parallel-quarantined x402 failover route planner: ranks top wash-filtered candidates and live-probes all candidates in parallel to return an Ed25519-signed primary + fallback execution ticket with locked paymentTerms (zero charge when 0 catalog matches).",
     ),
     makeService(
       "/v1/guard/evm-preflight",
@@ -1037,6 +1094,40 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
           },
         },
       },
+      "/v1/x402/route-plan": {
+        post: {
+          operationId: "planSafeFailoverRoute",
+          summary: "Parallel-quarantined x402 failover route planner (primary + fallbacks with Ed25519 ticket; zero charge if 0 matches)",
+          "x-payment-info": paymentExt(cfg.prices.x402RoutePlan),
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["need"],
+                  properties: {
+                    need: { type: "string", minLength: 2, maxLength: 300 },
+                    maxPriceUsd: { type: "number", minimum: 0 },
+                    maxRoutes: { type: "integer", minimum: 1, maximum: 3 },
+                    method: { type: "string", enum: ["GET", "POST"] },
+                    excludeSelf: { type: "boolean" },
+                    allowCautionFallback: { type: "boolean" },
+                    requireOfficialBaseUsdc: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Live-probed, Ed25519-signed primary & fallback x402 execution ticket",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.x402RoutePlan } },
+            },
+            "402": response402,
+          },
+        },
+      },
     },
   };
 }
@@ -1048,7 +1139,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
     title: "Machine Utility Foundry v1.2.0 (x402 + ICP Trust & Stateful Oracles)",
     version: "1.2.0",
     description:
-      "4 free discovery/verification/feedback tools + 7 pre-settled x402 services: wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
+      "4 free discovery/verification/feedback tools + 8 pre-settled x402 services: parallel-quarantined failover route planner, wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
     iconUrl: `${cfg.origin}/favicon.ico`,
     authentication: { required: false },
@@ -1092,6 +1183,7 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     "",
     "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
     `- GET|POST ${cfg.origin}/v1/x402/recommend (${cfg.prices.x402Recommend}) - Neutral wash-filtered x402 API recommender (ZERO charge if 0 verified endpoints match)`,
+    `- POST ${cfg.origin}/v1/x402/route-plan (${cfg.prices.x402RoutePlan}) - Parallel-quarantined x402 failover route planner returning live-probed primary + fallback execution ticket (ZERO charge if 0 matches)`,
     `- POST ${cfg.origin}/v1/state/budget-guard (${cfg.prices.budgetGuard}) - Payer-isolated ICP shared budget cap & atomic nonce replay guard`,
     `- POST ${cfg.origin}/v1/oracle/x402-counterparty (${cfg.prices.x402Oracle}) - Live x402 counterparty liveness, USDC contract, bait-and-switch, wash-trade & historical trust score oracle`,
     `- POST ${cfg.origin}/v1/guard/evm-preflight (${cfg.prices.evmPreflight}) - Base Mainnet eth_call simulator & unlimited approve/Permit2/EIP-3009/counterfeit USDC guard`,

@@ -7,6 +7,8 @@ import type {
   FetchLike,
   ParsedX402Challenge,
   RecommendX402Result,
+  RoutePlanResult,
+  SafeX402Fetch,
   SafeX402FetchOptions,
 } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError } from "./types.js";
@@ -252,7 +254,7 @@ async function postDeliveryFeedbackWithRetry(params: {
 export function wrapFetchWithSafeX402(
   paidFetch: FetchLike,
   options?: SafeX402FetchOptions & { verifier?: JwksVerdictVerifier },
-): FetchLike {
+): SafeX402Fetch {
   const rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
   const foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
   const foundryHost = new URL(foundryOrigin).hostname.toLowerCase();
@@ -335,7 +337,7 @@ export function wrapFetchWithSafeX402(
     return (await oracleRes.json()) as CounterpartyProbeResult;
   };
 
-  return async function safeX402Fetch(
+  const safeX402Fetch: FetchLike = async function safeX402Fetch(
     input: string | URL | Request,
     init?: RequestInit,
   ): Promise<Response> {
@@ -558,6 +560,15 @@ export function wrapFetchWithSafeX402(
 
     return paidRes;
   };
+
+  return Object.assign(safeX402Fetch, {
+    async seedVerifiedVerdict(probe: CounterpartyProbeResult): Promise<boolean> {
+      const ok = await verifier.verifyCounterpartyProbeResult(probe);
+      if (!ok) return false;
+      verdictCache.set(normalizeEndpointKey(probe.targetUrl), probe);
+      return true;
+    },
+  });
 }
 
 /**
@@ -569,7 +580,7 @@ export function createSafeX402Fetch(
     paymentAdapter: NonNullable<SafeX402FetchOptions["paymentAdapter"]>;
     verifier?: JwksVerdictVerifier;
   },
-): FetchLike {
+): SafeX402Fetch {
   const rawFetch = options.rawFetch ?? globalThis.fetch.bind(globalThis);
   const directAdapterFetch: FetchLike = async (input, init) => {
     const prepared = await prepareReplayableRequest(input, init);
@@ -595,65 +606,125 @@ export interface SafeFailoverResult {
   response: Response;
   selectedUrl: string;
   attempts: SafeFailoverAttempt[];
+  routePlan?: RoutePlanResult;
 }
 
 /**
- * Client-side preview of Step 3 (Autonomous Failover Router):
- * Iterates through ranked candidate x402 URLs (or fetches verified candidates from Foundry's
- * `/v1/x402/recommend`), automatically skipping `DO_NOT_PAY` honeypots and failing over if an
- * upstream returns 5xx after settlement.
+ * Autonomous Failover Execution Client:
+ *  - When `need` is passed (default `strategy: "route-plan"`), calls Foundry's `$0.015`
+ *    `POST /v1/x402/route-plan` (1 roundtrip for parallel live quarantine of up to 4 candidates),
+ *    verifies Ed25519 `routePlanSha256` + embedded `counterpartyProbe` proofs offline, and
+ *    pre-seeds `safeFetch`'s verdict cache so executing `primary` / `fallback_1` costs $0 extra Oracle fee!
+ *  - Also supports explicit `candidates: string[]` or `strategy: "recommend"`.
  */
 export async function fetchWithSafeFailover(params: {
-  safeFetch: FetchLike;
+  safeFetch: FetchLike | SafeX402Fetch;
   candidates?: string[];
   need?: string;
+  maxPriceUsd?: number;
   limit?: number;
+  strategy?: "route-plan" | "recommend";
   requestInit?: RequestInit;
   foundryOrigin?: string;
+  rawFetch?: FetchLike;
   verifier?: JwksVerdictVerifier;
 }): Promise<SafeFailoverResult> {
   const foundryOrigin = (params.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
-  let urls = [...(params.candidates ?? [])];
-
-  if (urls.length === 0 && params.need) {
-    const recRes = await params.safeFetch(`${foundryOrigin}/v1/x402/recommend`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ need: params.need, limit: params.limit ?? 3 }),
+  const verifier =
+    params.verifier ??
+    new JwksVerdictVerifier({
+      foundryOrigin,
+      rawFetch: params.rawFetch,
     });
-    if (!recRes.ok) {
-      throw new Error(`Foundry /v1/x402/recommend failed with HTTP ${recRes.status}`);
-    }
-    const recJson = (await recRes.json()) as RecommendX402Result;
-    if (params.verifier) {
-      const ok = await params.verifier.verifyRecommendationResult(recJson);
+
+  let targets: Array<{ url: string; defaultMethod?: "GET" | "POST" }> = (
+    params.candidates ?? []
+  ).map((url) => ({ url }));
+  let routePlan: RoutePlanResult | undefined;
+
+  if (targets.length === 0 && params.need) {
+    const strategy = params.strategy ?? "route-plan";
+    if (strategy === "route-plan") {
+      const planRes = await params.safeFetch(`${foundryOrigin}/v1/x402/route-plan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          need: params.need,
+          maxRoutes: Math.min(3, Math.max(1, params.limit ?? 3)),
+          ...(params.maxPriceUsd !== undefined ? { maxPriceUsd: params.maxPriceUsd } : {}),
+        }),
+      });
+      if (!planRes.ok) {
+        throw new Error(`Foundry /v1/x402/route-plan failed with HTTP ${planRes.status}`);
+      }
+      const planJson = (await planRes.json()) as RoutePlanResult;
+      const sigOk = await verifier.verifyRoutePlanResult(planJson);
+      if (!sigOk) {
+        throw new Error(
+          "Foundry /v1/x402/route-plan Ed25519 signature or embedded probe verification failed",
+        );
+      }
+      routePlan = planJson;
+
+      const seedFn = (params.safeFetch as Partial<SafeX402Fetch>).seedVerifiedVerdict;
+      for (const r of planJson.executableRoutes ?? []) {
+        if (typeof seedFn === "function" && r.counterpartyProbe) {
+          await seedFn(r.counterpartyProbe);
+        }
+        targets.push({ url: r.url, defaultMethod: r.method });
+      }
+    } else {
+      const recRes = await params.safeFetch(`${foundryOrigin}/v1/x402/recommend`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          need: params.need,
+          limit: params.limit ?? 3,
+          ...(params.maxPriceUsd !== undefined ? { maxPriceUsd: params.maxPriceUsd } : {}),
+        }),
+      });
+      if (!recRes.ok) {
+        throw new Error(`Foundry /v1/x402/recommend failed with HTTP ${recRes.status}`);
+      }
+      const recJson = (await recRes.json()) as RecommendX402Result;
+      const ok = await verifier.verifyRecommendationResult(recJson);
       if (!ok) {
         throw new Error("Foundry /v1/x402/recommend Ed25519 signature verification failed");
       }
+      targets = (recJson.picks ?? []).map((p) => ({ url: p.url, defaultMethod: p.method }));
     }
-    urls = (recJson.picks ?? []).map((p) => p.url);
   }
 
-  if (urls.length === 0) {
-    throw new Error("No candidate x402 endpoints available for failover execution");
+  if (targets.length === 0) {
+    throw new Error("No executable x402 endpoints available for failover execution");
   }
 
   const attempts: SafeFailoverAttempt[] = [];
   let lastError: unknown = null;
 
-  for (const url of urls) {
+  for (const target of targets) {
+    const effectiveInit: RequestInit | undefined =
+      params.requestInit?.method || !target.defaultMethod
+        ? params.requestInit
+        : { ...params.requestInit, method: target.defaultMethod };
+
     try {
-      const res = await params.safeFetch(url, params.requestInit);
+      const res = await params.safeFetch(target.url, effectiveInit);
       if (res.ok) {
-        attempts.push({ url, ok: true, status: res.status });
-        return { response: res, selectedUrl: url, attempts };
+        attempts.push({ url: target.url, ok: true, status: res.status });
+        return {
+          response: res,
+          selectedUrl: target.url,
+          attempts,
+          ...(routePlan ? { routePlan } : {}),
+        };
       }
-      attempts.push({ url, ok: false, status: res.status, error: `HTTP ${res.status}` });
+      attempts.push({ url: target.url, ok: false, status: res.status, error: `HTTP ${res.status}` });
       await res.body?.cancel().catch(() => {});
     } catch (err) {
       lastError = err;
       attempts.push({
-        url,
+        url: target.url,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       });

@@ -100,7 +100,7 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; outputSchema?: unknown }> } };
-    expect(listJson.result.tools.length).toBe(11);
+    expect(listJson.result.tools.length).toBe(12);
     expect(listJson.result.tools.every((t) => Boolean(t.outputSchema))).toBe(true);
 
     // Free read-only MCP tool executes with 0 friction (isError: false)

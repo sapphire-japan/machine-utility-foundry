@@ -51,3 +51,20 @@ const safeFetch = createSafeX402Fetch({
   maxAcceptableUsd: 0.05,
 });
 ```
+
+## Parallel-Quarantined Autonomous Failover (`v0.2.0+`)
+
+Fetch an Ed25519-signed execution plan (`POST /v1/x402/route-plan`, `$0.015`; `$0` if 0 matches) where Foundry probes top candidates in parallel to quarantine dead/bait-and-switch endpoints upfront, pre-seeding your local verdict cache so `primary` + `fallback` calls incur **$0 extra oracle cost**:
+
+```ts
+import { fetchWithSafeFailover, wrapFetchWithSafeX402 } from "foundry-x402";
+
+const safeFetch = wrapFetchWithSafeX402(paidFetch, { maxAcceptableUsd: 0.02 });
+
+const { response, selectedUrl, routePlan } = await fetchWithSafeFailover({
+  safeFetch,
+  need: "weather forecast",
+  maxPriceUsd: 0.01,
+});
+```
+

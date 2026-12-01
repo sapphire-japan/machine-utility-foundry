@@ -79,6 +79,12 @@ import {
   type RecommendX402Result,
 } from "./engines/x402Recommend.js";
 import {
+  buildEmptyUnchargedRoutePlan,
+  planSafeFailoverRoute,
+  precheckRoutePlanCandidates,
+  type RoutePlanRequest,
+} from "./engines/x402RoutePlan.js";
+import {
   buildFacilitatorConfig,
   buildPolygonJpycAcceptOption,
   POLYGON_MAINNET_CAIP2,
@@ -96,6 +102,7 @@ export interface Bindings {
   PRICE_BUDGET_GUARD?: string;
   PRICE_X402_ORACLE?: string;
   PRICE_X402_RECOMMEND?: string;
+  PRICE_X402_ROUTE_PLAN?: string;
   PRICE_EVM_PREFLIGHT?: string;
   PRICE_ATTEST_ARTIFACT?: string;
   PRICE_ATTEST_BUNDLE?: string;
@@ -117,6 +124,7 @@ type Variables = {
   x402Payer?: string;
   x402Settled?: boolean;
   precomputedRecommend?: RecommendX402Result;
+  precomputedRouteCandidates?: RecommendX402Result;
 };
 
 const DEFAULT_PUBLIC_ORIGIN = "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
@@ -165,6 +173,7 @@ function getPrices(env?: Bindings) {
     budgetGuard: env?.PRICE_BUDGET_GUARD || "$0.005",
     x402Oracle: env?.PRICE_X402_ORACLE || "$0.005",
     x402Recommend: env?.PRICE_X402_RECOMMEND || "$0.005",
+    x402RoutePlan: env?.PRICE_X402_ROUTE_PLAN || "$0.015",
     evmPreflight: env?.PRICE_EVM_PREFLIGHT || "$0.01",
     attestArtifact: env?.PRICE_ATTEST_ARTIFACT || "$0.005",
     attestBundle: env?.PRICE_ATTEST_BUNDLE || "$0.015",
@@ -287,6 +296,32 @@ function preValidatePaidRequest(
       }
       if (body.excludeSelf !== undefined && typeof body.excludeSelf !== "boolean") {
         return { status: 400, error: "Optional field 'excludeSelf' must be a boolean." };
+      }
+      return null;
+    }
+    case "/v1/x402/route-plan": {
+      if (typeof body.need !== "string" || body.need.trim().length < 2 || body.need.trim().length > 300) {
+        return { status: 400, error: "Required field: need (plain-language task string, 2..300 chars)." };
+      }
+      if (
+        body.maxRoutes !== undefined &&
+        (typeof body.maxRoutes !== "number" || !Number.isInteger(body.maxRoutes) || body.maxRoutes < 1 || body.maxRoutes > 3)
+      ) {
+        return { status: 400, error: "Optional field 'maxRoutes' must be an integer between 1 and 3." };
+      }
+      if (
+        body.maxPriceUsd !== undefined &&
+        (typeof body.maxPriceUsd !== "number" || !Number.isFinite(body.maxPriceUsd) || body.maxPriceUsd < 0)
+      ) {
+        return { status: 400, error: "Optional field 'maxPriceUsd' must be a non-negative number." };
+      }
+      if (body.method !== undefined && body.method !== "GET" && body.method !== "POST") {
+        return { status: 400, error: "Optional field 'method' must be 'GET' or 'POST'." };
+      }
+      for (const boolKey of ["excludeSelf", "allowCautionFallback", "requireOfficialBaseUsdc"] as const) {
+        if (body[boolKey] !== undefined && typeof body[boolKey] !== "boolean") {
+          return { status: 400, error: `Optional field '${boolKey}' must be a boolean.` };
+        }
       }
       return null;
     }
@@ -420,6 +455,7 @@ function buildApp() {
       "/v1/state/budget-guard": p.budgetGuard,
       "/v1/oracle/x402-counterparty": p.x402Oracle,
       "/v1/x402/recommend": p.x402Recommend,
+      "/v1/x402/route-plan": p.x402RoutePlan,
       "/v1/guard/evm-preflight": p.evmPreflight,
       "/v1/attest/artifact": p.attestArtifact,
       "/v1/attest/bundle": p.attestBundle,
@@ -584,6 +620,27 @@ function buildApp() {
         return c.json(preEval, 200);
       }
       c.set("precomputedRecommend", preEval);
+    }
+
+    // For POST /v1/x402/route-plan: run <2ms KV/seed match BEFORE settlement; skip $0.015 charge if 0 candidates!
+    if (path === "/v1/x402/route-plan") {
+      const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+      const reqPlan = parsed as RoutePlanRequest;
+      const preEval = await precheckRoutePlanCandidates(reqPlan, {
+        snapshotOverride: liveLedger,
+        publicOrigin: reqUrl.origin,
+        foundryPayTo: c.env?.EVM_PAY_TO,
+        signingSecret: getVerdictSigningSecret(c.env),
+      });
+      if (preEval.picks.length === 0) {
+        const emptyPlan = await buildEmptyUnchargedRoutePlan(reqPlan, preEval, {
+          snapshotOverride: liveLedger,
+          publicOrigin: reqUrl.origin,
+          signingSecret: getVerdictSigningSecret(c.env),
+        });
+        return c.json(emptyPlan, 200);
+      }
+      c.set("precomputedRouteCandidates", preEval);
     }
 
     const { sha256 } = await canonicalHash(parsed);
@@ -751,6 +808,40 @@ function buildApp() {
                     charged: true,
                     neutralityPolicy: "ZERO_SELF_PREFERENCE",
                     picks: [],
+                  },
+                },
+              }),
+            },
+          },
+          "POST /v1/x402/route-plan": {
+            accepts: accept(p.x402RoutePlan),
+            description:
+              "Parallel-quarantined x402 failover route planner: selects top wash-filtered candidates and live-probes all candidates in parallel to return an Ed25519-signed primary + fallback execution ticket with locked paymentTerms. Zero charge if 0 matches.",
+            mimeType: "application/json",
+            extensions: {
+              ...declareDiscoveryExtension({
+                bodyType: "json",
+                input: { need: "weather forecast", maxPriceUsd: 0.02, maxRoutes: 3 },
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    need: { type: "string" },
+                    maxPriceUsd: { type: "number" },
+                    maxRoutes: { type: "integer" },
+                    method: { type: "string", enum: ["GET", "POST"] },
+                    excludeSelf: { type: "boolean" },
+                    allowCautionFallback: { type: "boolean" },
+                    requireOfficialBaseUsdc: { type: "boolean" },
+                  },
+                  required: ["need"],
+                },
+                output: {
+                  example: {
+                    need: "weather forecast",
+                    charged: true,
+                    readyToExecute: true,
+                    primaryUrl: "https://x402.tbs-digital.com/weather/current",
+                    executableRoutes: [],
                   },
                 },
               }),
@@ -1089,6 +1180,7 @@ function buildApp() {
         "/v1/state/budget-guard": p.budgetGuard,
         "/v1/oracle/x402-counterparty": p.x402Oracle,
         "/v1/x402/recommend": p.x402Recommend,
+        "/v1/x402/route-plan": p.x402RoutePlan,
         "/v1/guard/evm-preflight": p.evmPreflight,
         "/v1/attest/artifact": p.attestArtifact,
         "/v1/attest/bundle": p.attestBundle,
@@ -1202,6 +1294,36 @@ function buildApp() {
                 body: rpcResult(item.id, {
                   content: [{ type: "text", text: JSON.stringify(preEval) }],
                   structuredContent: preEval,
+                  isError: false,
+                }),
+              };
+            }
+          }
+        } else if (route.name === "plan_safe_x402_failover_route") {
+          const args = (item.params?.arguments ?? {}) as Record<string, unknown>;
+          const needStr = typeof args.need === "string" ? args.need.trim() : "";
+          const preErr = preValidatePaidRequest("/v1/x402/route-plan", args, c.env);
+          if (!preErr && needStr.length >= 2 && needStr.length <= 300) {
+            const applyPaidFilters = Boolean(hasPaymentHeader || isPlausibleX402PaymentHeader(metaPaySig));
+            const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+            const planReq = applyPaidFilters ? (args as unknown as RoutePlanRequest) : { need: needStr };
+            const preEval = await precheckRoutePlanCandidates(planReq, {
+              snapshotOverride: liveLedger,
+              publicOrigin: origin,
+              foundryPayTo: c.env?.EVM_PAY_TO,
+              signingSecret: getVerdictSigningSecret(c.env),
+            });
+            if (preEval.picks.length === 0) {
+              const emptyPlan = await buildEmptyUnchargedRoutePlan(planReq, preEval, {
+                snapshotOverride: liveLedger,
+                publicOrigin: origin,
+                signingSecret: getVerdictSigningSecret(c.env),
+              });
+              return {
+                status: 200,
+                body: rpcResult(item.id, {
+                  content: [{ type: "text", text: JSON.stringify(emptyPlan) }],
+                  structuredContent: emptyPlan,
                   isError: false,
                 }),
               };
@@ -1367,6 +1489,7 @@ function buildApp() {
       deliveryFeedback: "/v1/oracle/delivery-feedback",
       endpoints: [
         { method: "GET|POST", path: "/v1/x402/recommend", price: p.x402Recommend },
+        { method: "POST", path: "/v1/x402/route-plan", price: p.x402RoutePlan },
         { method: "POST", path: "/v1/state/budget-guard", price: p.budgetGuard },
         { method: "POST", path: "/v1/oracle/x402-counterparty", price: p.x402Oracle },
         { method: "POST", path: "/v1/guard/evm-preflight", price: p.evmPreflight },
@@ -1386,7 +1509,7 @@ function buildApp() {
     return c.json({
       status: "ok",
       version: "1.2.0",
-      endpointCount: 7,
+      endpointCount: 8,
       freeDiscoveryCount: 4,
       preSettled: true,
       facilitatorMode: facResolved.mode,
@@ -1765,6 +1888,23 @@ function buildApp() {
   };
   app.get("/v1/x402/recommend", (c) => handlePaidRecommend(c as never));
   app.post("/v1/x402/recommend", (c) => handlePaidRecommend(c as never));
+
+  // 2c. Parallel-Quarantined x402 Failover Route Planner ($0.015; $0.00 when 0 matches!)
+  app.post("/v1/x402/route-plan", async (c) => {
+    const reqUrl = new URL(c.req.url);
+    const body = c.get("parsedBody") as RoutePlanRequest;
+    const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    const res = await planSafeFailoverRoute(body, {
+      selfOriginHost: reqUrl.hostname,
+      publicOrigin: reqUrl.origin,
+      foundryPayTo: c.env?.EVM_PAY_TO,
+      snapshotOverride: liveLedger,
+      precomputedRecommend: c.get("precomputedRouteCandidates"),
+      charged: Boolean(c.get("x402Settled")),
+      signingSecret: getVerdictSigningSecret(c.env),
+    });
+    return c.json(res, 200);
+  });
 
   // 3. Base Mainnet EVM Transaction Preflight Safety Gate ($0.02)
   app.post("/v1/guard/evm-preflight", async (c) => {
