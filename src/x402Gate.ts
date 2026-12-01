@@ -9,6 +9,7 @@ import {
 } from "@x402/core/server";
 import {
   createSettlementRecoveryToken,
+  decodeUtf8Base64,
   verifySettlementRecoveryToken,
 } from "./security.js";
 import { sha256Hex } from "./engines/canonical.js";
@@ -51,8 +52,7 @@ export function isPlausibleX402PaymentHeader(raw?: string | null): boolean {
   const trimmed = raw.trim();
   if (trimmed.length < 16 || trimmed.length > 32768) return false;
   try {
-    const normB64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
-    const decoded = JSON.parse(atob(normB64)) as Record<string, unknown>;
+    const decoded = JSON.parse(decodeUtf8Base64(trimmed)) as Record<string, unknown>;
     if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return false;
     const ver = decoded.x402Version;
     if (ver !== 1 && ver !== 2) return false;
@@ -119,8 +119,7 @@ export function extractPayerFromPayload(
 export async function deriveCanonicalPaymentLockKey(rawHeader: string): Promise<string> {
   const trimmed = rawHeader.trim();
   try {
-    const normalizedB64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
-    const decoded = JSON.parse(atob(normalizedB64)) as {
+    const decoded = JSON.parse(decodeUtf8Base64(trimmed)) as {
       payload?: {
         authorization?: { from?: unknown; nonce?: unknown };
         permit2Authorization?: { from?: unknown; nonce?: unknown };

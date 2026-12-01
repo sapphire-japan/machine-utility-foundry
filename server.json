@@ -1,10 +1,48 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.sapphire-japan/machine-utility-foundry",
-  "title": "Machine Utility Foundry (x402 + ICP Trust & Safety Oracles)",
-  "description": "x402 API recommender, counterparty & wash-trade oracle, EVM preflight, ICP budget & OpenAPI diff.",
-  "version": "1.2.0",
+  "title": "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
+  "description": "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
+  "version": "1.2.1",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "foundry-x402",
+      "version": "0.4.1",
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "EVM_PRIVATE_KEY",
+          "description": "Optional isolated Base Mainnet USDC micro-wallet private key (0x...) from `npx -y foundry-x402 new-wallet` for automatic EIP-3009 payment.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "MAX_PAYMENT_USD",
+          "description": "Maximum USD allowed on any single paid x402 call.",
+          "default": "0.05",
+          "isRequired": false
+        },
+        {
+          "name": "SESSION_BUDGET_USD",
+          "description": "Maximum cumulative USD spend allowed per MCP session.",
+          "default": "1.00",
+          "isRequired": false
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",

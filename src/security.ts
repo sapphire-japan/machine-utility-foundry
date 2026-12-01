@@ -310,6 +310,26 @@ export async function hmacSha256Hex(secret: string, message: string): Promise<st
     .join("");
 }
 
+export function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin);
+}
+
+export function decodeUtf8Base64(raw: string): string {
+  const clean = raw.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (clean.length % 4)) % 4;
+  const bin = atob(clean + "=".repeat(padLen));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
 export interface RecoveryTokenClaims {
   payer: string;
   path: string;
@@ -323,7 +343,7 @@ export async function createSettlementRecoveryToken(
   claims: RecoveryTokenClaims,
 ): Promise<string> {
   const payloadJson = JSON.stringify(claims);
-  const payloadB64 = btoa(payloadJson);
+  const payloadB64 = encodeUtf8Base64(payloadJson);
   const mac = await hmacSha256Hex(secret, payloadB64);
   return `${payloadB64}.${mac}`;
 }
@@ -344,7 +364,7 @@ export async function verifySettlementRecoveryToken(
     return null;
   }
   try {
-    const claims = JSON.parse(atob(payloadB64)) as RecoveryTokenClaims;
+    const claims = JSON.parse(decodeUtf8Base64(payloadB64)) as RecoveryTokenClaims;
     if (
       typeof claims.payer !== "string" ||
       typeof claims.path !== "string" ||

@@ -42,6 +42,36 @@ const PAID_ENDPOINTS = [
   "/v1/diff/breaking-openapi",
 ];
 
+const PAID_MCP_TOOLS = [
+  ["recommend_x402_api", { need: "weather" }],
+  ["plan_safe_x402_failover_route", { need: "weather" }],
+  [
+    "stateful_budget_guard_icp",
+    {
+      vaultId: "pulse-v1",
+      agentId: "pulse",
+      nonce: "n1",
+      action: "check",
+      amountMicroUsd: 100,
+      budgetCapMicroUsd: 1000,
+    },
+  ],
+  ["oracle_x402_counterparty", { targetUrl: "https://x402.org" }],
+  [
+    "guard_evm_preflight_base",
+    {
+      from: "0x1111111111111111111111111111111111111111",
+      to: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    },
+  ],
+  ["attest_artifact_onchain_icp", { agentId: "pulse", artifactType: "probe", payload: { ok: true } }],
+  [
+    "attest_compliance_bundle_icp",
+    { agentId: "pulse", artifactType: "probe", payload: { ok: true }, policy: { maxAmountUsd: 1 } },
+  ],
+  ["diff_breaking_openapi", { previous: { paths: {} }, current: { paths: {} } }],
+];
+
 async function baseRpcCall(method, params) {
   let lastErr = new Error("No Base RPC URL available");
   for (const url of BASE_RPC_URLS) {
@@ -184,34 +214,47 @@ async function main() {
   });
   const mcpFreeJson = await mcpFreeRes.json().catch(() => ({}));
 
-  const mcpPaidUnpaidRes = await fetch(`${BASE}/mcp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 3,
-      method: "tools/call",
-      params: {
-        name: "oracle_x402_counterparty",
-        arguments: { targetUrl: "https://example.com" },
-      },
-    }),
-  });
-  const mcpPaidUnpaidJson = await mcpPaidUnpaidRes.json().catch(() => ({}));
-  const sc = mcpPaidUnpaidJson?.result?.structuredContent;
-
-  report.mcpChecks = {
-    getReturns405: mcpGetRes.status === 405,
-    toolCount: toolList.length,
-    allToolsHaveOutputSchema: toolList.length >= 10 && toolList.every((t) => Boolean(t.outputSchema)),
-    freeDiscoveryToolWorks: mcpFreeJson?.result?.isError === false,
-    paidBypassBlockedWithPayTo:
+  const mcpPaidToolChecks = [];
+  for (const [idx, [toolName, toolArgs]] of PAID_MCP_TOOLS.entries()) {
+    const mcpPaidUnpaidRes = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 100 + idx,
+        method: "tools/call",
+        params: {
+          name: toolName,
+          arguments: toolArgs,
+        },
+      }),
+    });
+    const mcpPaidUnpaidJson = await mcpPaidUnpaidRes.json().catch(() => ({}));
+    const sc = mcpPaidUnpaidJson?.result?.structuredContent;
+    const toolOk =
+      mcpPaidUnpaidRes.status === 200 &&
       sc?.paymentRequired === true &&
+      typeof sc?.paymentRequiredHeaderBase64 === "string" &&
+      sc.paymentRequiredHeaderBase64.length > 20 &&
       Array.isArray(sc?.accepts) &&
       sc.accepts.length >= 1 &&
       typeof sc?.payTo === "string" &&
       /^0x[a-fA-F0-9]{40}$/.test(sc.payTo) &&
-      sc.payTo !== "0x0000000000000000000000000000000000000000",
+      sc.payTo !== "0x0000000000000000000000000000000000000000";
+    mcpPaidToolChecks.push({
+      tool: toolName,
+      status: mcpPaidUnpaidRes.status,
+      ok: toolOk,
+    });
+  }
+
+  report.mcpChecks = {
+    getReturns405: mcpGetRes.status === 405,
+    toolCount: toolList.length,
+    allToolsHaveOutputSchema: toolList.length >= 12 && toolList.every((t) => Boolean(t.outputSchema)),
+    freeDiscoveryToolWorks: mcpFreeJson?.result?.isError === false,
+    paidBypassBlockedWithPayTo: mcpPaidToolChecks.every((t) => t.ok),
+    paidToolChallengeChecks: mcpPaidToolChecks,
   };
 
   // 4. Reputation Ledger, Free Recommend Preview & Zero-Charge Empty Guarantee check

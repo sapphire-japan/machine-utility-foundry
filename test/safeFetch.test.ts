@@ -1024,4 +1024,137 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("prevents /mcp UTF-8 btoa 500 crashes across all 8 paid tools and hardens local bridge against DNS rebinding & 5xx text", async () => {
+    const pk = ("0x" + "55".repeat(32)) as `0x${string}`;
+    const env = {
+      EVM_PAY_TO: HONEST_MERCHANT,
+      X402_NETWORK: "eip155:8453",
+      X402_FACILITATOR_URL: "https://facilitator.test",
+      X402_ENABLED: "true",
+      FOUNDRY_SIGNING_SECRET: TEST_SIGNING_SECRET,
+      ADMIN_METRICS_SECRET: "adm-secret-test-999",
+    };
+
+    const origGlobalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://facilitator.test")) {
+        if (url.endsWith("/supported")) {
+          return Response.json({ kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }] });
+        }
+        if (url.endsWith("/verify")) {
+          return Response.json({ isValid: true, payer: "0x1111111111111111111111111111111111111111" });
+        }
+        if (url.endsWith("/settle")) {
+          return Response.json({
+            success: true,
+            transaction: "0x" + "dd".repeat(32),
+            network: "eip155:8453",
+            payer: "0x1111111111111111111111111111111111111111",
+          });
+        }
+      }
+      return origGlobalFetch(input as never, init);
+    });
+
+    try {
+      // 1. Every single paid MCP tool returns 200 JSON-RPC with valid paymentRequiredHeaderBase64 (never 500!)
+      const paidToolProbes: Array<[string, Record<string, unknown>]> = [
+        ["recommend_x402_api", { need: "weather" }],
+        ["plan_safe_x402_failover_route", { need: "weather" }],
+        [
+          "stateful_budget_guard_icp",
+          { vaultId: "v1", agentId: "a1", nonce: "n1", action: "act", amountMicroUsd: 100, budgetCapMicroUsd: 1000 },
+        ],
+        ["oracle_x402_counterparty", { targetUrl: "https://x402.org" }],
+        [
+          "guard_evm_preflight_base",
+          { from: "0x1111111111111111111111111111111111111111", to: OFFICIAL_BASE_USDC },
+        ],
+        ["attest_artifact_onchain_icp", { agentId: "a1", artifactType: "t1", payload: { ok: true } }],
+        [
+          "attest_compliance_bundle_icp",
+          { agentId: "a1", artifactType: "t1", payload: { ok: true }, policy: { maxAmountUsd: 1 } },
+        ],
+        ["diff_breaking_openapi", { previous: { paths: {} }, current: { paths: {} } }],
+      ];
+
+      for (const [toolName, toolArgs] of paidToolProbes) {
+        const res = await app.fetch(
+          new Request(`${TEST_FOUNDRY_ORIGIN}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: toolName, arguments: toolArgs },
+            }),
+          }) as never,
+          env,
+        );
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as {
+          result?: { structuredContent?: { paymentRequired?: boolean; paymentRequiredHeaderBase64?: string } };
+        };
+        expect(json.result?.structuredContent?.paymentRequired).toBe(true);
+        expect(typeof json.result?.structuredContent?.paymentRequiredHeaderBase64).toBe("string");
+      }
+
+      // 2. FoundryLocalMcpBridge auto-pays `recommend_x402_api` (need="weather") end-to-end!
+      const bridge = new FoundryLocalMcpBridge({
+        privateKeyHex: pk,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        maxPerCallUsd: 0.05,
+        sessionBudgetUsd: 0.5,
+        rawFetch: async (input, init) => app.fetch(new Request(input.toString(), init) as never, env),
+        dnsLookup: async (host) => (host === "rebind.attacker.example" ? ["192.168.1.25"] : ["93.184.216.34"]),
+      });
+
+      const recPaid = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "recommend_x402_api", arguments: { need: "weather", limit: 2 } },
+      })) as { result: { isError: boolean; structuredContent: { charged: boolean; picks: unknown[] } } };
+      expect(recPaid.result.isError).toBe(false);
+      expect(recPaid.result.structuredContent.charged).toBe(true);
+      expect(recPaid.result.structuredContent.picks.length).toBeGreaterThan(0);
+
+      // 3. Exhaustive SSRF & DNS-rebinding blocks on `safe_x402_request`
+      for (const badUrl of [
+        "https://127.0.0.1.nip.io/api",
+        "https://[::ffff:127.0.0.1]/api",
+        "https://2130706433/api",
+        "https://abcde-cai.icp0.io/api",
+        "https://rebind.attacker.example/api",
+      ]) {
+        const blocked = (await bridge.handleRpcMessage({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "safe_x402_request", arguments: { url: badUrl } },
+        })) as { result: { isError: boolean; structuredContent: { error: string } } };
+        expect(blocked.result.isError).toBe(true);
+      }
+
+      // 4. Non-JSON 502 upstream response returns clean structured MCP error instead of throwing SyntaxError
+      const errBridge = new FoundryLocalMcpBridge({
+        privateKeyHex: pk,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        rawFetch: async () => new Response("Bad Gateway", { status: 502 }),
+      });
+      const nonJsonResp = (await errBridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "recommend_x402_api", arguments: { need: "weather" } },
+      })) as { result: { isError: boolean; structuredContent: { httpStatus: number } } };
+      expect(nonJsonResp.result.isError).toBe(true);
+      expect(nonJsonResp.result.structuredContent.httpStatus).toBe(502);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });

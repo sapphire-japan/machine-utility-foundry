@@ -31,6 +31,8 @@ import {
   assertSafeJsonSchema,
   sha256TimingSafeEqual,
   hmacSha256Hex,
+  encodeUtf8Base64,
+  decodeUtf8Base64,
   getFoundryPublicJwks,
   sanitizeUpstreamErrorMessage,
 } from "./security.js";
@@ -190,12 +192,12 @@ function extractMcpMetaPaymentSignature(params?: Record<string, unknown>): strin
   if (typeof payment === "string") {
     const trimmed = payment.trim();
     if (!trimmed || trimmed.length > 32768) return null;
-    return trimmed.startsWith("{") ? btoa(trimmed) : trimmed;
+    return trimmed.startsWith("{") ? encodeUtf8Base64(trimmed) : trimmed;
   }
   if (payment && typeof payment === "object" && !Array.isArray(payment)) {
     const serialized = JSON.stringify(payment);
     if (serialized.length > 32768) return null;
-    return btoa(serialized);
+    return encodeUtf8Base64(serialized);
   }
   return null;
 }
@@ -203,8 +205,7 @@ function extractMcpMetaPaymentSignature(params?: Record<string, unknown>): strin
 function decodeBase64JsonObject(raw?: string | null): Record<string, unknown> | null {
   if (!raw || raw.length > 65536) return null;
   try {
-    const norm = raw.trim().replace(/-/g, "+").replace(/_/g, "/");
-    const parsed = JSON.parse(atob(norm));
+    const parsed = JSON.parse(decodeUtf8Base64(raw));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
@@ -1537,7 +1538,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.2.0",
+      version: "1.2.1",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -1572,7 +1573,7 @@ function buildApp() {
     });
     return c.json({
       status: "ok",
-      version: "1.2.0",
+      version: "1.2.1",
       endpointCount: 8,
       freeDiscoveryCount: 4,
       preSettled: true,

@@ -29,39 +29,107 @@ export interface LocalMcpBridgeOptions {
   rawFetch?: FetchLike;
   /** Custom Base RPC URLs for balance lookup */
   rpcUrls?: string[];
+  /** Optional custom DNS resolver override for deterministic DNS-rebinding tests */
+  dnsLookup?: (hostname: string) => Promise<string[]>;
 }
 
-function isPrivateOrBlockedHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^[0-9]{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isPrivateOrReservedIp(rawHostOrIp: string): boolean {
+  const ip = rawHostOrIp.replace(/^\[|\]$/g, "").trim().toLowerCase();
+  if (!ip) return true;
+
+  const v4 = parseIpv4Octets(ip);
+  if (v4) {
+    const [a, b, c] = v4;
+    if (a === 0) return true;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  // Non-standard numeric or hex IPv4 forms (e.g. 2130706433 or 0x7f000001)
+  if (/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(ip)) {
     return true;
   }
-  if (!h.includes(".") && !h.includes(":")) return true;
 
-  // IPv4 literal check
-  const parts = h.split(".");
-  if (parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p) && Number(p) <= 255)) {
-    const [a = 0, b = 0] = parts.map(Number);
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      a >= 224
-    ) {
+  if (ip.includes(":")) {
+    if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:1" || ip === "0:0:0:0:0:0:0:0") {
       return true;
     }
+    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) {
+      return true;
+    }
+    if (ip.startsWith("fc") || ip.startsWith("fd")) return true;
+    if (ip.startsWith("ff")) return true;
+    if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return true;
+    if (ip.startsWith("64:ff9b:")) return true;
+    if (ip.startsWith("2002:")) return true;
+    if (ip.startsWith("100::") || ip.startsWith("0100:")) return true;
+
+    const mappedPrefix = "::ffff:";
+    if (ip.startsWith(mappedPrefix)) {
+      const tail = ip.slice(mappedPrefix.length);
+      if (tail.includes(".")) {
+        return isPrivateOrReservedIp(tail);
+      }
+      const hexParts = tail.split(":");
+      if (hexParts.length === 2) {
+        const hi = Number.parseInt(hexParts[0]!, 16);
+        const lo = Number.parseInt(hexParts[1]!, 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          const reconstructed = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isPrivateOrReservedIp(reconstructed);
+        }
+      }
+      return true;
+    }
+    return false;
   }
 
-  // IPv6 private/loopback check
-  if (h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) {
-    return true;
-  }
   return false;
 }
+
+const BLOCKED_EXTERNAL_HOST_PATTERNS: RegExp[] = [
+  /^localhost$/i,
+  /\.local$/i,
+  /\.internal$/i,
+  /\.localhost$/i,
+  /\.arpa$/i,
+  /\.lan$/i,
+  /\.home$/i,
+  /\.nip\.io$/i,
+  /\.sslip\.io$/i,
+  /\.xip\.io$/i,
+  /\.traefik\.me$/i,
+  /\.localtest\.me$/i,
+  /\.lvh\.me$/i,
+  /(?:^|\.)icp0\.io$/i,
+  /(?:^|\.)icp-api\.io$/i,
+  /(?:^|\.)ic0\.app$/i,
+  /(?:^|\.)caffeine\.xyz$/i,
+  /(?:^|\.)caffeine\.ai$/i,
+];
 
 export function assertSafeExternalHttpsUrl(rawUrl: string): URL {
   let u: URL;
@@ -79,10 +147,74 @@ export function assertSafeExternalHttpsUrl(rawUrl: string): URL {
   if (u.port && u.port !== "443") {
     throw new Error("Non-443 HTTPS ports are forbidden");
   }
-  if (isPrivateOrBlockedHost(u.hostname)) {
-    throw new Error(`Blocked private or non-public host: ${u.hostname}`);
+
+  const host = u.hostname.trim().toLowerCase();
+  if (!host) {
+    throw new Error("Missing hostname");
+  }
+
+  if (host.startsWith("[") && host.endsWith("]")) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(`Blocked private or reserved IPv6 literal: ${host}`);
+    }
+    return u;
+  }
+
+  if (!host.includes(".")) {
+    throw new Error(`Blocked non-public hostname: ${host}`);
+  }
+
+  if (/^[0-9.]+$/.test(host) || /^0x[0-9a-f.]+$/i.test(host)) {
+    if (!parseIpv4Octets(host) || isPrivateOrReservedIp(host)) {
+      throw new Error(`Blocked private or reserved IP literal: ${host}`);
+    }
+    return u;
+  }
+
+  for (const re of BLOCKED_EXTERNAL_HOST_PATTERNS) {
+    if (re.test(host)) {
+      throw new Error(`Blocked private or wildcard-rebinding host: ${host}`);
+    }
   }
   return u;
+}
+
+async function defaultLocalDnsLookup(hostname: string): Promise<string[]> {
+  try {
+    const specifier = "node:dns/promises";
+    const dnsMod = (await import(specifier)) as {
+      lookup?: (
+        h: string,
+        opts: { all: true; verbatim?: boolean },
+      ) => Promise<Array<{ address: string }>>;
+    };
+    if (typeof dnsMod.lookup !== "function") return [];
+    const records = await dnsMod.lookup(hostname, { all: true, verbatim: true });
+    return records.map((r) => r.address);
+  } catch {
+    return [];
+  }
+}
+
+export async function assertSafeExternalHttpsUrlAsync(
+  rawUrl: string,
+  dnsLookup?: (hostname: string) => Promise<string[]>,
+): Promise<URL> {
+  const parsed = assertSafeExternalHttpsUrl(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (host.startsWith("[") || parseIpv4Octets(host)) {
+    return parsed;
+  }
+  const resolver = dnsLookup ?? defaultLocalDnsLookup;
+  const addresses = await resolver(host);
+  for (const addr of addresses) {
+    if (isPrivateOrReservedIp(addr)) {
+      throw new Error(
+        `Blocked host "${host}" resolving to private/reserved IP "${addr}" (DNS rebinding guard)`,
+      );
+    }
+  }
+  return parsed;
 }
 
 function rpcOk(id: string | number | null, result: unknown) {
@@ -177,6 +309,7 @@ export class FoundryLocalMcpBridge {
   private readonly maxPerCallMicro: bigint;
   private readonly sessionBudgetMicro: bigint;
   private readonly rpcUrls?: string[];
+  private readonly dnsLookup?: (hostname: string) => Promise<string[]>;
   private sessionSpentMicro = 0n;
   private cachedRemoteTools: Array<Record<string, unknown>> | null = null;
 
@@ -186,6 +319,7 @@ export class FoundryLocalMcpBridge {
     this.maxPerCallMicro = usdToMicroUsdc(options?.maxPerCallUsd ?? 0.05);
     this.sessionBudgetMicro = usdToMicroUsdc(options?.sessionBudgetUsd ?? 1.0);
     this.rpcUrls = options?.rpcUrls;
+    this.dnsLookup = options?.dnsLookup;
 
     const rawKey = (options?.privateKeyHex ?? "").trim();
     if (rawKey) {
@@ -279,7 +413,7 @@ export class FoundryLocalMcpBridge {
     const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
     let safeUrl: URL;
     try {
-      safeUrl = assertSafeExternalHttpsUrl(rawUrl);
+      safeUrl = await assertSafeExternalHttpsUrlAsync(rawUrl, this.dnsLookup);
     } catch (err) {
       return toolResultPayload(
         { error: err instanceof Error ? err.message : "Unsafe target URL" },
@@ -406,6 +540,34 @@ export class FoundryLocalMcpBridge {
     }
   }
 
+  private async parseRemoteRpcResponse<T extends Record<string, unknown>>(
+    res: Response,
+    stage: string,
+  ): Promise<{ ok: true; json: T } | { ok: false; payload: ReturnType<typeof toolResultPayload> }> {
+    const rawText = await res.text();
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { ok: true, json: parsed as T };
+      }
+    } catch {
+      // Fall through to structured HTTP error below
+    }
+    const recoveryToken = res.headers.get("X-Settlement-Recovery-Token");
+    return {
+      ok: false,
+      payload: toolResultPayload(
+        {
+          error: `Upstream Foundry MCP (${stage}) returned non-JSON HTTP ${res.status}`,
+          httpStatus: res.status,
+          bodyPreview: rawText.slice(0, 200),
+          ...(recoveryToken ? { settlementRecoveryToken: recoveryToken } : {}),
+        },
+        true,
+      ),
+    };
+  }
+
   private async handleRemoteFoundryToolCall(
     id: string | number | null,
     name: string,
@@ -424,7 +586,7 @@ export class FoundryLocalMcpBridge {
       signal: AbortSignal.timeout(15_000),
     });
 
-    const unpaidJson = (await unpaidRes.json()) as {
+    const unpaidParsed = await this.parseRemoteRpcResponse<{
       result?: {
         isError?: boolean;
         structuredContent?: {
@@ -434,7 +596,11 @@ export class FoundryLocalMcpBridge {
         [key: string]: unknown;
       };
       error?: { code: number; message: string };
-    };
+    }>(unpaidRes, "challenge");
+    if (!unpaidParsed.ok) {
+      return rpcOk(id, unpaidParsed.payload);
+    }
+    const unpaidJson = unpaidParsed.json;
 
     if (unpaidJson.error) {
       return rpcErr(id, unpaidJson.error.code, unpaidJson.error.message);
@@ -515,10 +681,14 @@ export class FoundryLocalMcpBridge {
       signal: AbortSignal.timeout(25_000),
     });
 
-    const paidJson = (await paidRes.json()) as {
+    const paidParsed = await this.parseRemoteRpcResponse<{
       result?: { isError?: boolean; [key: string]: unknown };
       error?: { code: number; message: string };
-    };
+    }>(paidRes, "settlement");
+    if (!paidParsed.ok) {
+      return rpcOk(id, paidParsed.payload);
+    }
+    const paidJson = paidParsed.json;
 
     if (paidJson.error) {
       return rpcErr(id, paidJson.error.code, paidJson.error.message);
@@ -550,7 +720,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.0",
+            version: "0.4.1",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`

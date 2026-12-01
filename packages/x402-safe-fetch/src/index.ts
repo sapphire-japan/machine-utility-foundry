@@ -77,6 +77,7 @@ export {
 export {
   FoundryLocalMcpBridge,
   assertSafeExternalHttpsUrl,
+  assertSafeExternalHttpsUrlAsync,
   type JsonRpcMessage,
   type LocalMcpBridgeOptions,
 } from "./mcpStdioBridge.js";

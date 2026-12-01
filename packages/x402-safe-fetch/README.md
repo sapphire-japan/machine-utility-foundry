@@ -52,7 +52,7 @@ const safeFetch = createSafeX402Fetch({
 1. **402 Honeypots & Scam Contracts**: Intercepts `HTTP 402` challenges *before* your wallet signs EIP-3009 authorizations. Rejects fake USDC contracts, zero/invalid `payTo` wallets, and price spikes above `maxAcceptableUsd` in `0ms` using exact `BigInt` fixed-point math.
 2. **Offline-Verified Ed25519 Trust Verdicts**: Queries [Machine Utility Foundry](https://machine-utility-foundry.meritoriousmatrix00.workers.dev) (`/v1/oracle/x402-counterparty`), verifies both the RFC-8785 canonical SHA-256 digest and Ed25519 signature offline against `/.well-known/jwks.json`, and caches verified verdicts locally to amortize oracle costs below `$0.0001/call`.
 3. **Split-Horizon Bait-and-Switch**: Compares the live `402` `payTo`, `asset`, and `amount` served to your agent against Foundry's signed `paymentTerms`, defeating IP-cloaking scammers that serve honest challenges to crawlers and inflated prices to buyers.
-4. **Automatic Post-Payment Slashing**: If an endpoint settles your USDC on Base Mainnet and then returns `5xx`, `402`, or fails your `validateDelivery` check, `x402-safe-fetch` automatically submits the `txHash` from `PAYMENT-RESPONSE` to Foundry's free `/v1/oracle/delivery-feedback` endpoint to slash the merchant on-chain.
+4. **Automatic Post-Payment Slashing**: If an endpoint settles your USDC on Base Mainnet and then returns `5xx`, `402`, or fails your `validateDelivery` check, `foundry-x402` automatically signs an EIP-191 payer proof over the `txHash` from `PAYMENT-RESPONSE` and submits it to Foundry's free `/v1/oracle/delivery-feedback` endpoint to slash the merchant on-chain.
 
 ## Quick Start (1-Line Drop-In)
 

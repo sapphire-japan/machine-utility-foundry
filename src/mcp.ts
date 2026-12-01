@@ -8,6 +8,7 @@ import {
   POLYGON_MAINNET_CAIP2,
   usdPriceToJpycAtomic18,
 } from "./cdpFacilitator.js";
+import { encodeUtf8Base64 } from "./security.js";
 
 /**
  * Hardened Streamable HTTP MCP Discovery, Free Read-Only Tools & Paid x402 Execution Bridge (v1.1.1).
@@ -192,7 +193,7 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.005",
     description:
-      "[x402 Paid: $0.005 Base USDC — FREE if 0 matches] Recommend up to 5 verified, wash-trade-filtered, bait-and-switch-clean x402 APIs for any task need with organic payer counts, URLs, prices, and ICP proof. Zero self-preference.",
+      "[x402 Paid: $0.005 Base USDC -- FREE if 0 matches] Recommend up to 5 verified, wash-trade-filtered, bait-and-switch-clean x402 APIs for any task need with organic payer counts, URLs, prices, and ICP proof. Zero self-preference.",
     annotations: {
       title: "Recommend Verified x402 APIs for Task (Zero Charge if Empty)",
       readOnlyHint: true,
@@ -246,7 +247,7 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     isFree: false,
     price: "$0.015",
     description:
-      "[x402 Paid: $0.015 Base USDC — FREE if 0 matches] Parallel-quarantined x402 failover route planner: ranks top wash-filtered candidates for `need`, live-probes all candidates in parallel to eliminate dead/bait-and-switch endpoints, and returns an Ed25519-signed primary + fallback execution ticket.",
+      "[x402 Paid: $0.015 Base USDC -- FREE if 0 matches] Parallel-quarantined x402 failover route planner: ranks top wash-filtered candidates for `need`, live-probes all candidates in parallel to eliminate dead/bait-and-switch endpoints, and returns an Ed25519-signed primary + fallback execution ticket.",
     annotations: {
       title: "Plan Parallel-Quarantined x402 Failover Route (Zero Charge if Empty)",
       readOnlyHint: true,
@@ -652,7 +653,7 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.2.0",
+            version: "1.2.1",
           },
           instructions:
             "4 tools (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) are FREE to call immediately. All 8 stateful/oracle tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `/v1/*` directly. All oracle verdicts include offline-verifiable Ed25519 signatures (`/.well-known/jwks.json`).",
@@ -734,7 +735,7 @@ export function handleMcpRequest(
         accepts: acceptOptions,
       };
 
-      const paymentRequiredHeaderBase64 = btoa(JSON.stringify(x402ChallengeObj));
+      const paymentRequiredHeaderBase64 = encodeUtf8Base64(JSON.stringify(x402ChallengeObj));
 
       // Conforms natively to official `@x402/mcp` PaymentRequired structuredContent spec
       // (`x402Version`, `error`, `resource`, `accepts`) while retaining convenience fields.

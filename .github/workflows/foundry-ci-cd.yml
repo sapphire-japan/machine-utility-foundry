@@ -75,6 +75,21 @@ jobs:
           echo "${EXPECTED_SHA}  /tmp/mcp-pub.tar.gz" | sha256sum -c -
           tar -xzf /tmp/mcp-pub.tar.gz -C /tmp
           chmod +x /tmp/mcp-publisher
+          node -e '
+            const fs = require("node:fs");
+            const doc = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            (async () => {
+              if (Array.isArray(doc.packages) && doc.packages[0]?.identifier && doc.packages[0]?.version) {
+                const pkg = doc.packages[0];
+                const r = await fetch(`https://registry.npmjs.org/${pkg.identifier}/${pkg.version}`);
+                if (!r.ok) {
+                  console.log(`::notice::${pkg.identifier}@${pkg.version} not yet on npm (pending 2FA); publishing remotes-only to MCP Registry.`);
+                  delete doc.packages;
+                  fs.writeFileSync("server.json", JSON.stringify(doc, null, 2));
+                }
+              }
+            })();
+          '
           /tmp/mcp-publisher validate server.json
           /tmp/mcp-publisher login github-oidc
           set +e

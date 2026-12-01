@@ -683,7 +683,7 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     x402Version: 2,
     name: "machine-utility-foundry",
     description:
-      "7 pre-settled x402 services + 4 free verification & post-payment slashing endpoints for autonomous AI agents: neutral wash-filtered x402 recommender, ICP payer-isolated shared budget guard, Ed25519-signed & ICP-anchored x402 counterparty reputation oracle with on-chain delivery slashing, Base Mainnet EVM preflight safety gate, IC Mainnet attestations, and OpenAPI breaking-change auditing.",
+      "8 pre-settled x402 services + 4 free verification & post-payment slashing endpoints for autonomous AI agents: parallel-quarantined failover route planner, neutral wash-filtered x402 recommender, Ed25519-signed & ICP-anchored counterparty reputation oracle with on-chain delivery slashing, ICP payer-isolated shared budget guard, Base Mainnet EVM preflight safety gate, IC Mainnet attestations, and OpenAPI breaking-change auditing.",
     network: cfg.network,
     facilitator: cfg.facilitatorUrl,
     payTo: cfg.payTo,
@@ -746,10 +746,10 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.2.0 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.2.0",
+      title: "Machine Utility Foundry v1.2.1 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.2.1",
       description:
-        "7 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
+        "8 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
         name: "Machine Utility Foundry",
         url: cfg.origin,
@@ -1142,13 +1142,21 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     name: "io.github.sapphire-japan/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.2.0 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.2.0",
+    title: "Machine Utility Foundry v1.2.1 (x402 + ICP Trust & Stateful Oracles)",
+    version: "1.2.1",
     description:
       "4 free discovery/verification/feedback tools + 8 pre-settled x402 services: parallel-quarantined failover route planner, wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
     iconUrl: `${cfg.origin}/favicon.ico`,
     authentication: { required: false },
+    packages: [
+      {
+        registryType: "npm",
+        identifier: "foundry-x402",
+        version: "0.4.1",
+        transport: { type: "stdio" },
+      },
+    ],
     remotes: [
       {
         transport: "http",
@@ -1168,15 +1176,15 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.2.0)",
+    "# Machine Utility Foundry (v1.2.1)",
     "",
-    "> 4 free discovery/verification/feedback endpoints + 7 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
+    "> 4 free discovery/verification/feedback endpoints + 8 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
     `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, asset ${BASE_USDC_ASSET}, payTo ${cfg.payTo})`,
     `- OpenAPI 3.1 Spec (full input/output schemas): ${cfg.origin}/openapi.json`,
     `- Public Ed25519 Verdict JWKS: ${cfg.origin}/.well-known/jwks.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
-    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (4 free tools + 7 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
+    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (4 free tools + 8 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
     "",
     "## Free Endpoints (No Payment Required — Test Immediately)",
     `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, wash-trade counts, sample healthy endpoints, & IC Mainnet anchor receipt`,
