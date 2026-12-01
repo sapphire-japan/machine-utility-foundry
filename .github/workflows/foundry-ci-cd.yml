@@ -66,7 +66,7 @@ jobs:
           MCP_VER="v1.8.21"
           BASE_DL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_VER}"
           curl -fsSL "${BASE_DL}/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-pub.tar.gz
-          curl -fsSL "${BASE_DL}/checksums.txt" -o /tmp/mcp-checksums.txt
+          curl -fsSL "${BASE_DL}/registry_${MCP_VER#v}_checksums.txt" -o /tmp/mcp-checksums.txt
           EXPECTED_SHA=$(awk '/mcp-publisher_linux_amd64\.tar\.gz$/ {print $1}' /tmp/mcp-checksums.txt)
           if [ -z "$EXPECTED_SHA" ]; then
             echo "::error::Failed to locate mcp-publisher_linux_amd64.tar.gz checksum in checksums.txt"

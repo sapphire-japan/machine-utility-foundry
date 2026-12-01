@@ -257,11 +257,11 @@ async function main() {
     console.log(`  Address (Base Mainnet) : ${acc.address}`);
     console.log(`  Private Key (copy now) : ${pk}`);
     console.log("------------------------------------------------------------");
-    console.log("  1. Send $0.06 USDC on Base Mainnet to the Address above");
+    console.log("  1. Send $0.10 USDC on Base Mainnet to the Address above");
     console.log("     (NO ETH needed! EIP-3009 signature settlement is gasless).");
     console.log("  2. Run: npm.cmd run bazaar:bootstrap");
     console.log("     and paste the Private Key above at the masked **** prompt.");
-    console.log("     All $0.055 USDC settles directly into your own payTo wallet!");
+    console.log("     All $0.070 USDC settles directly into your own payTo wallet!");
     console.log("============================================================\n");
     return;
   }
@@ -296,10 +296,10 @@ async function main() {
 
   if (balanceAtomic < REQUIRED_ATOMIC_USDC) {
     console.error(
-      `\nInsufficient Base USDC: need at least $0.055 USDC, have $${(Number(balanceAtomic) / 1e6).toFixed(6)} USDC.`,
+      `\nInsufficient Base USDC: need at least $0.070 USDC, have $${(Number(balanceAtomic) / 1e6).toFixed(6)} USDC.`,
     );
     console.error(
-      `Send $0.06 USDC on Base Mainnet (eip155:8453) to ${account.address} (0 ETH gas required) and re-run.`,
+      `Send $0.10 USDC on Base Mainnet (eip155:8453) to ${account.address} (0 ETH gas required) and re-run.`,
     );
     process.exit(1);
   }
