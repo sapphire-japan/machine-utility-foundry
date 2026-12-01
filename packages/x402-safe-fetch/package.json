@@ -1,6 +1,6 @@
 {
   "name": "foundry-x402",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency x402 pre-settlement safety gate & parallel-quarantined failover client with offline Ed25519 verdict verification, split-horizon bait-and-switch protection, and on-chain post-payment slashing telemetry",
   "license": "MIT",
   "type": "module",
