@@ -1,0 +1,669 @@
+import { JwksVerdictVerifier } from "./crypto.js";
+import type {
+  CounterpartyProbeResult,
+  DeliveryFeedbackRequest,
+  DeliveryFeedbackResult,
+  DeliveryOutcome,
+  FetchLike,
+  ParsedX402Challenge,
+  RecommendX402Result,
+  SafeX402FetchOptions,
+} from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError } from "./types.js";
+import {
+  extractSettlementReceipt,
+  isTrustedNonBaseAsset,
+  isValidEvmPayTo,
+  normalizeEndpointKey,
+  parseX402Challenge,
+  usdToMicroUsdc,
+} from "./x402Headers.js";
+
+interface CachedVerdictEntry {
+  cachedAtMs: number;
+  probedAtMs: number;
+  result: CounterpartyProbeResult;
+}
+
+class BoundedVerdictCache {
+  private readonly store = new Map<string, CachedVerdictEntry>();
+  constructor(
+    private readonly ttlMs: number,
+    private readonly maxEntries: number,
+  ) {}
+
+  public get(key: string, nowMs = Date.now()): CounterpartyProbeResult | null {
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (
+      nowMs - entry.cachedAtMs >= this.ttlMs ||
+      (Number.isFinite(entry.probedAtMs) && nowMs - entry.probedAtMs >= this.ttlMs)
+    ) {
+      this.store.delete(key);
+      return null;
+    }
+    // Refresh LRU order
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.result;
+  }
+
+  public set(key: string, result: CounterpartyProbeResult, nowMs = Date.now()): void {
+    const probedAtMs = Date.parse(result.probedAtUtc);
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, { cachedAtMs: nowMs, probedAtMs, result });
+  }
+
+  public invalidate(key: string): void {
+    this.store.delete(key);
+  }
+}
+
+function challengeMatchesVerdictTerms(
+  challenge: ParsedX402Challenge,
+  verdict: CounterpartyProbeResult,
+): boolean {
+  const terms = verdict.paymentTerms;
+  if (!terms) return false;
+  const cPayTo = (challenge.payTo ?? "").toLowerCase();
+  const vPayTo = (terms.payTo ?? "").toLowerCase();
+  if (!cPayTo || cPayTo !== vPayTo) return false;
+
+  const cAsset = (challenge.asset ?? "").toLowerCase();
+  const vAsset = (terms.asset ?? "").toLowerCase();
+  if (!cAsset || cAsset !== vAsset) return false;
+
+  if (!challenge.amountAtomic || !terms.amountAtomic) return false;
+  try {
+    return BigInt(challenge.amountAtomic) === BigInt(terms.amountAtomic);
+  } catch {
+    return false;
+  }
+}
+
+async function prepareReplayableRequest(
+  input: string | URL | Request,
+  init?: RequestInit,
+): Promise<{ url: string; buildInit: (extraHeaders?: Record<string, string>) => RequestInit }> {
+  if (typeof input === "string" || input instanceof URL) {
+    const url = input.toString();
+    let bufferedBody: BodyInit | null | undefined = init?.body;
+    if (bufferedBody && typeof ReadableStream !== "undefined" && bufferedBody instanceof ReadableStream) {
+      const ab = await new Response(bufferedBody).arrayBuffer();
+      bufferedBody = new Uint8Array(ab);
+    }
+    return {
+      url,
+      buildInit(extraHeaders) {
+        const merged = new Headers(init?.headers);
+        if (extraHeaders) {
+          for (const [k, v] of Object.entries(extraHeaders)) {
+            merged.set(k, v);
+          }
+        }
+        return {
+          ...init,
+          headers: merged,
+          body: bufferedBody,
+        };
+      },
+    };
+  }
+
+  // `input` is a Request instance
+  const url = input.url;
+  const method = init?.method ?? input.method;
+  const baseHeaders = new Headers(input.headers);
+  if (init?.headers) {
+    const override = new Headers(init.headers);
+    override.forEach((v, k) => baseHeaders.set(k, v));
+  }
+  let bufferedBody: BodyInit | null | undefined = init?.body;
+  if (bufferedBody === undefined && method !== "GET" && method !== "HEAD" && input.body) {
+    const ab = await input.clone().arrayBuffer();
+    bufferedBody = new Uint8Array(ab);
+  }
+  return {
+    url,
+    buildInit(extraHeaders) {
+      const merged = new Headers(baseHeaders);
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) {
+          merged.set(k, v);
+        }
+      }
+      return {
+        method,
+        headers: merged,
+        body: bufferedBody,
+        redirect: init?.redirect ?? input.redirect,
+        signal: init?.signal ?? input.signal,
+      };
+    },
+  };
+}
+
+async function evaluateDeliveryHealth(
+  res: Response,
+  challenge: ParsedX402Challenge,
+  targetUrl: string,
+  customValidator?: SafeX402FetchOptions["validateDelivery"],
+): Promise<{ outcome: DeliveryOutcome; failureReason?: string }> {
+  if (res.status === 402) {
+    return {
+      outcome: "POST_PAYMENT_FAILURE",
+      failureReason: "Endpoint returned HTTP 402 again after payment settlement",
+    };
+  }
+  if (res.status >= 500) {
+    return {
+      outcome: "POST_PAYMENT_FAILURE",
+      failureReason: `Endpoint returned upstream server error HTTP ${res.status} after payment`,
+    };
+  }
+  if (customValidator) {
+    try {
+      const verdict = await customValidator(res.clone(), { targetUrl, challenge });
+      if (typeof verdict === "boolean") {
+        return verdict
+          ? { outcome: "DELIVERED_VALID" }
+          : { outcome: "POST_PAYMENT_FAILURE", failureReason: "Custom delivery schema validation failed" };
+      }
+      return verdict.valid
+        ? { outcome: "DELIVERED_VALID" }
+        : {
+            outcome: "POST_PAYMENT_FAILURE",
+            failureReason: (verdict.reason || "Custom delivery validation failed").slice(0, 240),
+          };
+    } catch (err) {
+      return {
+        outcome: "POST_PAYMENT_FAILURE",
+        failureReason: `Delivery validator threw error: ${err instanceof Error ? err.message : "unknown"}`.slice(
+          0,
+          240,
+        ),
+      };
+    }
+  }
+  if (res.status >= 400) {
+    // 4xx (other than 402) might be caller input error, but still failed delivery after charge
+    return {
+      outcome: "POST_PAYMENT_FAILURE",
+      failureReason: `Endpoint charged payment and returned HTTP ${res.status}`,
+    };
+  }
+  return { outcome: "DELIVERED_VALID" };
+}
+
+async function postDeliveryFeedbackWithRetry(params: {
+  rawFetch: FetchLike;
+  foundryOrigin: string;
+  payload: DeliveryFeedbackRequest;
+  timeoutMs: number;
+  retryDelayMs: number;
+  onFeedbackResult?: (result: DeliveryFeedbackResult | null, error?: unknown) => void;
+}): Promise<void> {
+  const endpoint = `${params.foundryOrigin}/v1/oracle/delivery-feedback`;
+  const sendOnce = async (): Promise<{ status: number; body: DeliveryFeedbackResult | null }> => {
+    const res = await params.rawFetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params.payload),
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+    const body = (await res.json().catch(() => null)) as DeliveryFeedbackResult | null;
+    return { status: res.status, body };
+  };
+
+  try {
+    let attempt = await sendOnce();
+    // Base Mainnet receipt indexing lag (~1-2s): retry once if HTTP 422 due to missing receipt
+    if (
+      attempt.status === 422 &&
+      attempt.body &&
+      !attempt.body.recorded &&
+      typeof attempt.body.reason === "string" &&
+      attempt.body.reason.includes("receipt not found") &&
+      params.retryDelayMs > 0
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, params.retryDelayMs));
+      attempt = await sendOnce();
+    }
+    params.onFeedbackResult?.(attempt.body);
+  } catch (err) {
+    params.onFeedbackResult?.(null, err);
+  }
+}
+
+/**
+ * Wraps any x402-capable `paidFetch` (such as `@x402/fetch` or a custom signer fetch) with:
+ *   1. Pre-settlement HTTP 402 inspection & fixed-point price cap enforcement
+ *   2. Foundry `/v1/oracle/x402-counterparty` consultation + offline Ed25519 JWKS verification + LRU caching
+ *   3. Split-horizon Bait-and-Switch detection (compares Foundry's signed `paymentTerms` against live 402 headers)
+ *   4. Zero-latency post-payment `/v1/oracle/delivery-feedback` slashing/reputation telemetry
+ */
+export function wrapFetchWithSafeX402(
+  paidFetch: FetchLike,
+  options?: SafeX402FetchOptions & { verifier?: JwksVerdictVerifier },
+): FetchLike {
+  const rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
+  const foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
+  const foundryHost = new URL(foundryOrigin).hostname.toLowerCase();
+  const policy = options?.policy ?? "block-do-not-pay";
+  const maxAcceptableMicroUsdc = usdToMicroUsdc(options?.maxAcceptableUsd ?? 1.0);
+  const paidProbeThresholdMicroUsdc = usdToMicroUsdc(options?.paidProbeThresholdUsd ?? 0);
+  const allowNonBaseUsdcAssets = options?.allowNonBaseUsdcAssets ?? false;
+  const verifier =
+    options?.verifier ??
+    new JwksVerdictVerifier({
+      foundryOrigin,
+      rawFetch,
+    });
+  const verdictCache = new BoundedVerdictCache(
+    options?.verdictCacheTtlMs ?? 600_000,
+    options?.maxVerdictCacheEntries ?? 500,
+  );
+
+  const telemetryCfg = {
+    enabled: options?.telemetry?.enabled ?? true,
+    reportSuccess: options?.telemetry?.reportSuccess ?? true,
+    timeoutMs: options?.telemetry?.timeoutMs ?? 2500,
+    receiptLagRetryDelayMs: options?.telemetry?.receiptLagRetryDelayMs ?? 2500,
+    waitUntil: options?.telemetry?.waitUntil,
+    onFeedbackResult: options?.telemetry?.onFeedbackResult,
+  };
+
+  const executePaidOracleCall = async (
+    targetUrl: string,
+    method: "GET" | "POST",
+  ): Promise<CounterpartyProbeResult> => {
+    const oracleUrl = `${foundryOrigin}/v1/oracle/x402-counterparty`;
+    const bodyText = JSON.stringify({
+      targetUrl,
+      method,
+      maxAcceptableUsd: options?.maxAcceptableUsd ?? 1.0,
+    });
+
+    let oracleRes: Response;
+    if (options?.paymentAdapter) {
+      const challengeRes = await rawFetch(oracleUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bodyText,
+      });
+      if (challengeRes.status === 402) {
+        const parsedOracleChallenge = await parseX402Challenge(challengeRes);
+        if (!parsedOracleChallenge) {
+          await challengeRes.body?.cancel().catch(() => {});
+          throw new Error("Foundry Oracle returned unparseable HTTP 402 challenge");
+        }
+        const payHeaders = await options.paymentAdapter.createPaymentHeaders(
+          challengeRes,
+          parsedOracleChallenge,
+        );
+        await challengeRes.body?.cancel().catch(() => {});
+        oracleRes = await rawFetch(oracleUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...payHeaders,
+          },
+          body: bodyText,
+        });
+      } else {
+        oracleRes = challengeRes;
+      }
+    } else {
+      oracleRes = await paidFetch(oracleUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bodyText,
+      });
+    }
+
+    if (!oracleRes.ok) {
+      const errBody = await oracleRes.text().catch(() => "");
+      throw new Error(`Foundry Oracle HTTP ${oracleRes.status}: ${errBody.slice(0, 200)}`);
+    }
+    return (await oracleRes.json()) as CounterpartyProbeResult;
+  };
+
+  return async function safeX402Fetch(
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const prepared = await prepareReplayableRequest(input, init);
+    const parsedTarget = new URL(prepared.url);
+
+    // Never recursively probe Foundry's own origin
+    if (parsedTarget.hostname.toLowerCase() === foundryHost) {
+      return paidFetch(prepared.url, prepared.buildInit());
+    }
+
+    // [1] Pre-settlement unpaid probe to inspect HTTP 402 challenge BEFORE signing any payment
+    const unpaidInit = prepared.buildInit();
+    const challengeRes = await rawFetch(prepared.url, unpaidInit);
+    if (challengeRes.status !== 402) {
+      return challengeRes;
+    }
+
+    const challenge = await parseX402Challenge(challengeRes);
+    if (!challenge) {
+      await challengeRes.body?.cancel().catch(() => {});
+      throw new X402BlockedError({
+        reasonCode: "MALFORMED_402_CHALLENGE",
+        message: `Blocked payment to ${prepared.url}: malformed or oversized HTTP 402 challenge`,
+        targetUrl: prepared.url,
+      });
+    }
+
+    // [2] Local 0ms, $0 hard safety checks (asset contract, payTo address, exact BigInt price cap)
+    if (!challenge.isOfficialBaseUsdc) {
+      const allowedAlt =
+        allowNonBaseUsdcAssets && isTrustedNonBaseAsset(challenge.network, challenge.asset);
+      if (!allowedAlt) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "UNTRUSTED_ASSET",
+          message: `Blocked payment to ${prepared.url}: untrusted settlement asset "${String(challenge.asset)}" on network "${String(challenge.network)}"`,
+          targetUrl: prepared.url,
+          challenge,
+        });
+      }
+    }
+
+    if (!isValidEvmPayTo(challenge.payTo)) {
+      await challengeRes.body?.cancel().catch(() => {});
+      throw new X402BlockedError({
+        reasonCode: "INVALID_PAYTO",
+        message: `Blocked payment to ${prepared.url}: invalid or zero merchant payTo address "${String(challenge.payTo)}"`,
+        targetUrl: prepared.url,
+        challenge,
+      });
+    }
+
+    if (
+      challenge.amountMicroUsdc !== null &&
+      challenge.amountMicroUsdc > maxAcceptableMicroUsdc
+    ) {
+      await challengeRes.body?.cancel().catch(() => {});
+      throw new X402BlockedError({
+        reasonCode: "MAX_PRICE_EXCEEDED",
+        message: `Blocked payment to ${prepared.url}: requested ${challenge.amountAtomic} micro-USDC exceeds maxAcceptableUsd (${maxAcceptableMicroUsdc.toString()} micro-USDC)`,
+        targetUrl: prepared.url,
+        challenge,
+      });
+    }
+
+    // [3] Foundry Signed Verdict lookup (LRU cache + live Bait-and-Switch diff + Ed25519 verification)
+    const cacheKey = normalizeEndpointKey(prepared.url);
+    let verdictResult = verdictCache.get(cacheKey);
+    let fromCache = false;
+
+    if (verdictResult) {
+      if (challengeMatchesVerdictTerms(challenge, verdictResult)) {
+        fromCache = true;
+      } else {
+        // Merchant changed payTo/asset/amount since verdict was cached -> force fresh Oracle probe
+        verdictCache.invalidate(cacheKey);
+        verdictResult = null;
+      }
+    }
+
+    const shouldCallPaidOracle =
+      verdictResult === null &&
+      (challenge.amountMicroUsdc === null ||
+        challenge.amountMicroUsdc >= paidProbeThresholdMicroUsdc);
+
+    if (shouldCallPaidOracle) {
+      const reqMethod: "GET" | "POST" =
+        (unpaidInit.method ?? "GET").toUpperCase() === "GET" ? "GET" : "POST";
+      const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod);
+      const sigOk = await verifier.verifyCounterpartyProbeResult(freshVerdict);
+      if (!sigOk) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "ORACLE_SIGNATURE_INVALID",
+          message: `Blocked payment to ${prepared.url}: Foundry verdict Ed25519 signature or canonical digest verification failed`,
+          targetUrl: prepared.url,
+          challenge,
+          oracleResult: freshVerdict,
+        });
+      }
+
+      // Split-Horizon Bait-and-Switch check: when Oracle got HTTP 402, its probed terms MUST match ours
+      if (
+        freshVerdict.verdict !== "DO_NOT_PAY" &&
+        freshVerdict.httpStatus === 402 &&
+        !challengeMatchesVerdictTerms(challenge, freshVerdict)
+      ) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "SPLIT_HORIZON_BAIT_AND_SWITCH",
+          message: `Blocked payment to ${prepared.url}: live 402 terms (payTo=${challenge.payTo}, amount=${challenge.amountAtomic}) do not match Foundry's probed terms (payTo=${freshVerdict.paymentTerms.payTo}, amount=${freshVerdict.paymentTerms.amountAtomic})`,
+          targetUrl: prepared.url,
+          challenge,
+          oracleResult: freshVerdict,
+        });
+      }
+
+      verdictCache.set(cacheKey, freshVerdict);
+      verdictResult = freshVerdict;
+    }
+
+    if (verdictResult) {
+      options?.onVerdict?.(verdictResult, fromCache);
+
+      // [4] Policy gate enforcement
+      if (policy !== "canary-observe-only") {
+        if (verdictResult.verdict === "DO_NOT_PAY") {
+          await challengeRes.body?.cancel().catch(() => {});
+          throw new X402BlockedError({
+            reasonCode: "ORACLE_VERDICT_DO_NOT_PAY",
+            message: `Blocked payment to ${prepared.url}: Foundry Oracle returned DO_NOT_PAY (trustScore=${verdictResult.trustScore})`,
+            targetUrl: prepared.url,
+            challenge,
+            oracleResult: verdictResult,
+          });
+        }
+        if (policy === "strict-safe-only" && verdictResult.verdict === "CAUTION") {
+          await challengeRes.body?.cancel().catch(() => {});
+          throw new X402BlockedError({
+            reasonCode: "ORACLE_VERDICT_CAUTION",
+            message: `Blocked payment to ${prepared.url}: Foundry Oracle returned CAUTION under strict-safe-only policy (trustScore=${verdictResult.trustScore})`,
+            targetUrl: prepared.url,
+            challenge,
+            oracleResult: verdictResult,
+          });
+        }
+      }
+    }
+
+    // [5] Execute real x402 settlement
+    let paidRes: Response;
+    if (options?.paymentAdapter) {
+      const paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
+        challengeRes,
+        challenge,
+      );
+      await challengeRes.body?.cancel().catch(() => {});
+      paidRes = await rawFetch(prepared.url, prepared.buildInit(paymentHeaders));
+    } else {
+      await challengeRes.body?.cancel().catch(() => {});
+      paidRes = await paidFetch(prepared.url, prepared.buildInit());
+    }
+
+    // [6] Asynchronous Post-Payment Delivery Validation & Slashing Telemetry
+    if (telemetryCfg.enabled) {
+      const telemetryTask = (async () => {
+        const evalOutcome = await evaluateDeliveryHealth(
+          paidRes,
+          challenge,
+          prepared.url,
+          options?.validateDelivery,
+        );
+        if (evalOutcome.outcome === "DELIVERED_VALID" && !telemetryCfg.reportSuccess) {
+          return;
+        }
+
+        const settleReceipt = extractSettlementReceipt(paidRes);
+        let txHash = settleReceipt?.txHash ?? null;
+        if (!txHash && options?.resolveMissingTxHash) {
+          txHash = await options
+            .resolveMissingTxHash({
+              targetUrl: prepared.url,
+              challenge,
+              response: paidRes.clone(),
+            })
+            .catch(() => null);
+        }
+        if (!txHash || !/^0x[0-9a-f]{64}$/i.test(txHash)) {
+          return;
+        }
+
+        // Immediately evict local cache if post-payment failure occurred
+        if (evalOutcome.outcome === "POST_PAYMENT_FAILURE") {
+          verdictCache.invalidate(cacheKey);
+        }
+
+        const payload: DeliveryFeedbackRequest = {
+          targetUrl: prepared.url,
+          txHash: txHash.toLowerCase(),
+          outcome: evalOutcome.outcome,
+          httpStatus: paidRes.status,
+          ...(evalOutcome.failureReason ? { failureReason: evalOutcome.failureReason } : {}),
+        };
+
+        await postDeliveryFeedbackWithRetry({
+          rawFetch,
+          foundryOrigin,
+          payload,
+          timeoutMs: telemetryCfg.timeoutMs,
+          retryDelayMs: telemetryCfg.receiptLagRetryDelayMs,
+          onFeedbackResult: telemetryCfg.onFeedbackResult,
+        });
+      })();
+
+      if (telemetryCfg.waitUntil) {
+        telemetryCfg.waitUntil(telemetryTask);
+      }
+    }
+
+    return paidRes;
+  };
+}
+
+/**
+ * Convenience constructor when using a `paymentAdapter` (such as `createX402HttpClientAdapter(httpClient)`)
+ * without needing a separate `paidFetch` wrapper.
+ */
+export function createSafeX402Fetch(
+  options: SafeX402FetchOptions & {
+    paymentAdapter: NonNullable<SafeX402FetchOptions["paymentAdapter"]>;
+    verifier?: JwksVerdictVerifier;
+  },
+): FetchLike {
+  const rawFetch = options.rawFetch ?? globalThis.fetch.bind(globalThis);
+  const directAdapterFetch: FetchLike = async (input, init) => {
+    const prepared = await prepareReplayableRequest(input, init);
+    const first = await rawFetch(prepared.url, prepared.buildInit());
+    if (first.status !== 402) return first;
+    const parsed = await parseX402Challenge(first);
+    if (!parsed) return first;
+    const headers = await options.paymentAdapter.createPaymentHeaders(first, parsed);
+    await first.body?.cancel().catch(() => {});
+    return rawFetch(prepared.url, prepared.buildInit(headers));
+  };
+  return wrapFetchWithSafeX402(directAdapterFetch, options);
+}
+
+export interface SafeFailoverAttempt {
+  url: string;
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+export interface SafeFailoverResult {
+  response: Response;
+  selectedUrl: string;
+  attempts: SafeFailoverAttempt[];
+}
+
+/**
+ * Client-side preview of Step 3 (Autonomous Failover Router):
+ * Iterates through ranked candidate x402 URLs (or fetches verified candidates from Foundry's
+ * `/v1/x402/recommend`), automatically skipping `DO_NOT_PAY` honeypots and failing over if an
+ * upstream returns 5xx after settlement.
+ */
+export async function fetchWithSafeFailover(params: {
+  safeFetch: FetchLike;
+  candidates?: string[];
+  need?: string;
+  limit?: number;
+  requestInit?: RequestInit;
+  foundryOrigin?: string;
+  verifier?: JwksVerdictVerifier;
+}): Promise<SafeFailoverResult> {
+  const foundryOrigin = (params.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
+  let urls = [...(params.candidates ?? [])];
+
+  if (urls.length === 0 && params.need) {
+    const recRes = await params.safeFetch(`${foundryOrigin}/v1/x402/recommend`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ need: params.need, limit: params.limit ?? 3 }),
+    });
+    if (!recRes.ok) {
+      throw new Error(`Foundry /v1/x402/recommend failed with HTTP ${recRes.status}`);
+    }
+    const recJson = (await recRes.json()) as RecommendX402Result;
+    if (params.verifier) {
+      const ok = await params.verifier.verifyRecommendationResult(recJson);
+      if (!ok) {
+        throw new Error("Foundry /v1/x402/recommend Ed25519 signature verification failed");
+      }
+    }
+    urls = (recJson.picks ?? []).map((p) => p.url);
+  }
+
+  if (urls.length === 0) {
+    throw new Error("No candidate x402 endpoints available for failover execution");
+  }
+
+  const attempts: SafeFailoverAttempt[] = [];
+  let lastError: unknown = null;
+
+  for (const url of urls) {
+    try {
+      const res = await params.safeFetch(url, params.requestInit);
+      if (res.ok) {
+        attempts.push({ url, ok: true, status: res.status });
+        return { response: res, selectedUrl: url, attempts };
+      }
+      attempts.push({ url, ok: false, status: res.status, error: `HTTP ${res.status}` });
+      await res.body?.cancel().catch(() => {});
+    } catch (err) {
+      lastError = err;
+      attempts.push({
+        url,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  throw new Error(
+    `All ${attempts.length} candidate x402 endpoints failed: ${attempts
+      .map((a) => `${a.url} -> ${a.error}`)
+      .join("; ")}`,
+    lastError ? { cause: lastError } : undefined,
+  );
+}

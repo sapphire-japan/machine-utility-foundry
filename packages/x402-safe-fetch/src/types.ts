@@ -1,0 +1,253 @@
+export const DEFAULT_FOUNDRY_ORIGIN =
+  "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
+
+export const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+export const OFFICIAL_POLYGON_JPYC = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
+
+export type CounterpartyVerdict = "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY";
+export type SafeX402Policy =
+  | "block-do-not-pay"
+  | "strict-safe-only"
+  | "canary-observe-only";
+export type DeliveryOutcome = "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+
+export interface FoundryPublicJwk {
+  kty: "OKP";
+  crv: "Ed25519";
+  use?: "sig";
+  alg?: "EdDSA";
+  kid: string;
+  x: string;
+}
+
+export interface FoundryJwksResponse {
+  keys: FoundryPublicJwk[];
+}
+
+export interface CryptographicVerdictAttestation {
+  alg: "EdDSA";
+  kid: string;
+  digestSha256: string;
+  signatureBase64Url: string;
+  jwksUrl: string;
+}
+
+export interface CounterpartyFinding {
+  code: string;
+  severity: "CRITICAL" | "WARN" | "INFO";
+  message: string;
+}
+
+export interface CounterpartyPaymentTerms {
+  network: string | null;
+  asset: string | null;
+  isOfficialBaseUsdc: boolean;
+  payTo: string | null;
+  amountAtomic: string | null;
+  estimatedUsd: number | null;
+  hasBazaarSchema: boolean;
+}
+
+export interface CounterpartyProbeResult {
+  verdict: CounterpartyVerdict;
+  trustScore: number;
+  targetUrl: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  x402Version: number | null;
+  paymentTerms: CounterpartyPaymentTerms;
+  hasWellKnownX402: boolean;
+  historicalReputation: {
+    knownEndpoint: boolean;
+    knownMerchantWallet: boolean;
+    verifiedPaidSuccessCount: number;
+    postPaymentFailureCount: number;
+    baitAndSwitchDetected: boolean;
+    washTradeSuspected: boolean;
+    ledgerProof: {
+      updatedAtUtc: string;
+      trackedEndpoints: number;
+      trackedWallets: number;
+      snapshotSha256: string;
+      icpAnchorReceiptId: string | null;
+      verifyUrl: string | null;
+    };
+    [key: string]: unknown;
+  };
+  findings: CounterpartyFinding[];
+  probeSha256: string;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
+  probedAtUtc: string;
+}
+
+export interface RecommendPick {
+  url: string;
+  method: "GET" | "POST";
+  network: string;
+  priceUsd: number;
+  trustScore: number;
+  [key: string]: unknown;
+}
+
+export interface RecommendX402Result {
+  need: string;
+  picks: RecommendPick[];
+  totalCandidatesEvaluated: number;
+  charged: boolean;
+  neutralityPolicy: string;
+  ledgerProof: {
+    snapshotSha256: string;
+    icpAnchorReceiptId: string | null;
+    [key: string]: unknown;
+  };
+  recommendationSha256: string;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
+  evaluatedAtUtc: string;
+}
+
+export interface DeliveryFeedbackRequest {
+  targetUrl: string;
+  txHash: string;
+  outcome: DeliveryOutcome;
+  httpStatus?: number;
+  failureReason?: string;
+}
+
+export interface DeliveryFeedbackResult {
+  recorded: boolean;
+  verifiedOnChain: boolean;
+  targetUrl: string;
+  txHash: string;
+  payerAddress: string | null;
+  merchantPayTo: string | null;
+  settledUsdc: number | null;
+  outcome: DeliveryOutcome;
+  endpointPostPaymentFailures: number;
+  endpointVerifiedDeliveries: number;
+  snapshotSha256: string;
+  reason?: string;
+}
+
+export interface ParsedX402Challenge {
+  x402Version: number | null;
+  headerSource: "payment-required" | "body-v1";
+  network: string | null;
+  asset: string | null;
+  payTo: string | null;
+  amountAtomic: string | null;
+  /** Fixed-point micro-USD (1 USD = 1_000_000n) when asset is 6-decimal Base USDC; null otherwise */
+  amountMicroUsdc: bigint | null;
+  isOfficialBaseUsdc: boolean;
+  rawDecoded: Record<string, unknown>;
+}
+
+export interface ParsedX402SettleReceipt {
+  txHash: string;
+  network: string | null;
+  payer: string | null;
+}
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+/**
+ * Optional zero-extra-roundtrip payment adapter (e.g. wrapping `@x402/core`'s `x402HTTPClient`).
+ * When supplied, `safeFetch` reuses the already-fetched HTTP 402 response to generate payment
+ * headers directly, eliminating the duplicate 402 roundtrip of black-box `paidFetch` wrappers.
+ */
+export interface X402PaymentAdapter {
+  createPaymentHeaders(
+    challengeResponse: Response,
+    parsedChallenge: ParsedX402Challenge,
+  ): Promise<Record<string, string>>;
+}
+
+export interface DeliveryValidationResult {
+  valid: boolean;
+  reason?: string;
+}
+
+export interface TelemetryOptions {
+  /** Enable automatic post-settlement reporting to `/v1/oracle/delivery-feedback` (default: true) */
+  enabled?: boolean;
+  /** Also report positive `DELIVERED_VALID` outcomes to strengthen organic reputation (default: true) */
+  reportSuccess?: boolean;
+  /** Timeout per feedback call in milliseconds (default: 2500) */
+  timeoutMs?: number;
+  /** Delay before 1 retry when Base RPC has not indexed the tx receipt yet (HTTP 422, default: 2500ms; 0 disables retry) */
+  receiptLagRetryDelayMs?: number;
+  /** Cloudflare Workers `ExecutionContext.waitUntil`-compatible hook for background promises */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /** Optional observer invoked after feedback completes or fails */
+  onFeedbackResult?: (result: DeliveryFeedbackResult | null, error?: unknown) => void;
+}
+
+export interface SafeX402FetchOptions {
+  /** Unpaid standard fetch used to inspect 402 challenges & fetch JWKS (defaults to `globalThis.fetch`) */
+  rawFetch?: FetchLike;
+  /** Foundry origin URL (defaults to production Machine Utility Foundry) */
+  foundryOrigin?: string;
+  /** Enforcement policy (default: `"block-do-not-pay"`) */
+  policy?: SafeX402Policy;
+  /** Local hard cap in USD per request (e.g. `0.05` = $0.05 max; default: `1.00`) */
+  maxAcceptableUsd?: number;
+  /**
+   * Minimum target price in USD required before triggering a paid `$0.005` Oracle lookup on cache miss.
+   * Default `0` (always query Oracle on cache miss). Set e.g. `0.02` for `"telemetry-first"` mode on micro-calls.
+   */
+  paidProbeThresholdUsd?: number;
+  /** Local TTL for verified Foundry verdicts in milliseconds (default: `600_000` = 10 minutes) */
+  verdictCacheTtlMs?: number;
+  /** Maximum cached endpoint verdicts in memory (default: `500`) */
+  maxVerdictCacheEntries?: number;
+  /** Allow non-Base-USDC assets such as official Polygon JPYC (default: `false`) */
+  allowNonBaseUsdcAssets?: boolean;
+  /** Optional zero-extra-RTT payment signer adapter */
+  paymentAdapter?: X402PaymentAdapter;
+  /** Optional custom post-payment response validator (receives a cloned Response) */
+  validateDelivery?: (
+    response: Response,
+    context: { targetUrl: string; challenge: ParsedX402Challenge },
+  ) => Promise<boolean | DeliveryValidationResult> | boolean | DeliveryValidationResult;
+  /** Optional fallback hook to recover txHash from Base RPC when a malicious server strips PAYMENT-RESPONSE */
+  resolveMissingTxHash?: (context: {
+    targetUrl: string;
+    challenge: ParsedX402Challenge;
+    response: Response;
+  }) => Promise<string | null>;
+  /** Optional hook called whenever a verified Foundry verdict is evaluated */
+  onVerdict?: (verdict: CounterpartyProbeResult, fromCache: boolean) => void;
+  /** Post-payment slashing & reputation telemetry settings */
+  telemetry?: TelemetryOptions;
+}
+
+export type X402BlockReasonCode =
+  | "MALFORMED_402_CHALLENGE"
+  | "UNTRUSTED_ASSET"
+  | "INVALID_PAYTO"
+  | "MAX_PRICE_EXCEEDED"
+  | "ORACLE_VERDICT_DO_NOT_PAY"
+  | "ORACLE_VERDICT_CAUTION"
+  | "ORACLE_SIGNATURE_INVALID"
+  | "SPLIT_HORIZON_BAIT_AND_SWITCH";
+
+export class X402BlockedError extends Error {
+  public readonly reasonCode: X402BlockReasonCode;
+  public readonly targetUrl: string;
+  public readonly challenge: ParsedX402Challenge | null;
+  public readonly oracleResult: CounterpartyProbeResult | null;
+
+  constructor(params: {
+    reasonCode: X402BlockReasonCode;
+    message: string;
+    targetUrl: string;
+    challenge?: ParsedX402Challenge | null;
+    oracleResult?: CounterpartyProbeResult | null;
+  }) {
+    super(params.message);
+    this.name = "X402BlockedError";
+    this.reasonCode = params.reasonCode;
+    this.targetUrl = params.targetUrl;
+    this.challenge = params.challenge ?? null;
+    this.oracleResult = params.oracleResult ?? null;
+  }
+}

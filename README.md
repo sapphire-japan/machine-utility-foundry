@@ -1,22 +1,40 @@
-# Machine Utility Foundry (v1.1.2 — Hardened Autonomous Production)
+# Machine Utility Foundry (v1.2.0 — Hardened Autonomous Production)
 
-Pre-settled, fail-closed, LLM-free safety gates, ICP-anchored trust & wash-trade oracles, and stateful multi-agent guardrails built exclusively for autonomous AI agents, monetized via **x402 v2** (Base Mainnet USDC `eip155:8453`) and backed by **Internet Computer (ICP)** orthogonal persistence + **Cloudflare Edge KV / Cron**.
+Pre-settled, fail-closed, LLM-free safety gates, Ed25519-signed & ICP-anchored trust oracles, on-chain post-payment slashing, and stateful multi-agent guardrails built exclusively for autonomous AI agents, monetized via **x402 v2** (Base Mainnet USDC `eip155:8453`) and backed by **Internet Computer (ICP)** orthogonal persistence + **Cloudflare Edge KV / Cron**.
+
+## Client Safety SDK (`foundry-x402` on npm)
+
+Wrap any x402-capable `fetch` in 1 line to automatically block `DO_NOT_PAY` honeypots, verify Ed25519 oracle verdicts offline via `/.well-known/jwks.json`, detect split-horizon bait-and-switch attacks, and submit post-payment `txHash` slashing proofs:
+
+```bash
+npm install foundry-x402
+```
+
+```ts
+import { wrapFetchWithSafeX402 } from "foundry-x402";
+
+const safeFetch = wrapFetchWithSafeX402(paidFetch, { maxAcceptableUsd: 0.05 });
+```
+
+See [`packages/x402-safe-fetch/README.md`](./packages/x402-safe-fetch/README.md) for zero-extra-roundtrip `@x402/core` adapter and client-side failover usage.
 
 ## Production Endpoints
 
-### Free Discovery & Verification (Zero Auth / Zero Payment)
+### Free Discovery, JWKS & On-Chain Slashing (Zero Auth / Zero Payment)
 - `GET /` — Machine-readable service metadata
 - `GET /health` — Health, Facilitator mode (`cdp` / `custom`), Polygon JPYC flag, ICP canister & `REPUTATION_KV` status
-- `GET /.well-known/x402` — x402 v2 service manifest (explicit USD & atomic token units)
+- `GET /.well-known/jwks.json` — Public Ed25519 JWKS for offline verification of signed oracle verdicts
+- `GET /.well-known/x402` — x402 v2 service manifest (explicit USD & atomic token units + `foundry-x402` SDK pointer)
 - `GET /.well-known/mcp.json` — SEP-2127 MCP Server Card
 - `GET /openapi.json` — Validated OpenAPI 3.1.0 contract with complete `200` & `402` JSON Schemas
 - `GET /llms.txt` — LLM-optimized capability index
 - `GET /v1/oracle/reputation-stats` — Live x402 ecosystem reputation ledger stats, wash-trade & bait-and-switch anomaly counts, sample verified endpoints, & IC Mainnet anchor proof
 - `GET /v1/x402/recommend-preview?need={task}` — Free availability & price-range preview of verified multi-payer x402 APIs before paying
+- `POST /v1/oracle/delivery-feedback` — Free Base Mainnet `eth_getTransactionReceipt`-verified post-payment delivery & 402-honeypot slashing endpoint
 - `GET /v1/verify/:receiptId` — Cached ICP on-chain attestation verification proxy
 
 ### Streamable HTTP MCP Hub (`2025-03-26` + `@x402/mcp`)
-- `POST /mcp` — Exposes **3 free read-only tools** (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`) + **7 paid x402 tools** with full `outputSchema`, JSON-RPC batch support, browser CORS (`Mcp-Protocol-Version` / `Mcp-Session-Id`), official `@x402/mcp` `params._meta["x402/payment"]` & `_meta["x402/payment-response"]` settlement, and `PAYMENT-SIGNATURE` HTTP header bridging
+- `POST /mcp` — Exposes **4 free tools** (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) + **7 paid x402 tools** with full `outputSchema`, JSON-RPC batch support, browser CORS (`Mcp-Protocol-Version` / `Mcp-Session-Id`), official `@x402/mcp` `params._meta["x402/payment"]` & `_meta["x402/payment-response"]` settlement, and `PAYMENT-SIGNATURE` HTTP header bridging
 
 ### Pre-Settled x402 Paid Endpoints (`eip155:8453` Base USDC + optional `eip155:137` Polygon JPYC)
 - `GET|POST /v1/x402/recommend` (`$0.005`) — Neutral, wash-filtered x402 API recommendation oracle (`neutralityPolicy: "ZERO_SELF_PREFERENCE"`, **zero charge (`200 OK`, `charged: false`) whenever 0 verified endpoints match**)
@@ -44,4 +62,9 @@ npm.cmd run deploy
 
 # Live pulse, OpenAPI/MCP compliance & paginated Base Mainnet USDC revenue audit
 npm.cmd run pulse
+
+# Isolated Micro-Canary Prober (dry-run target selection & live micro-settlement mystery shopper)
+npm.cmd run canary:plan
+npm.cmd run canary:new-wallet
+npm.cmd run canary:run
 ```

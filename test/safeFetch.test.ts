@@ -1,0 +1,503 @@
+import { describe, expect, it, vi } from "vitest";
+import { getFoundryPublicJwks, signFoundryVerdictDigest } from "../src/security";
+import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
+import { recommendX402Endpoints } from "../src/engines/x402Recommend";
+import {
+  JwksVerdictVerifier,
+  OFFICIAL_BASE_USDC,
+  X402BlockedError,
+  createSafeX402Fetch,
+  fetchWithSafeFailover,
+  recoverRecentBaseUsdcTransferTxHash,
+  usdToMicroUsdc,
+  wrapFetchWithSafeX402,
+  type CounterpartyProbeResult,
+  type DeliveryFeedbackRequest,
+  type FetchLike,
+} from "../packages/x402-safe-fetch/src/index.js";
+// @ts-expect-error -- ESM CLI script exported helper
+import { inspectCanaryDeliveryPayload } from "../scripts/canary-prober.mjs";
+
+const TEST_FOUNDRY_ORIGIN = "https://foundry.example.test";
+const TEST_SIGNING_SECRET = "unit-test-ed25519-verdict-seed-v1";
+const HONEST_MERCHANT = "0x1111111111111111111111111111111111111111";
+const SCAM_MERCHANT = "0x9999999999999999999999999999999999999999";
+const SAMPLE_TX_HASH = "0x" + "ab".repeat(32);
+
+function makePaymentRequiredHeader(params: {
+  payTo?: string;
+  asset?: string;
+  network?: string;
+  amount?: string;
+}): string {
+  const payload = {
+    x402Version: 2,
+    accepts: [
+      {
+        scheme: "exact",
+        network: params.network ?? "eip155:8453",
+        asset: params.asset ?? OFFICIAL_BASE_USDC,
+        payTo: params.payTo ?? HONEST_MERCHANT,
+        amount: params.amount ?? "2000", // $0.002 USDC
+      },
+    ],
+  };
+  return btoa(JSON.stringify(payload));
+}
+
+function makePaymentResponseHeader(txHash = SAMPLE_TX_HASH): string {
+  return btoa(
+    JSON.stringify({
+      success: true,
+      transaction: txHash,
+      network: "eip155:8453",
+      payer: "0x2222222222222222222222222222222222222222",
+    }),
+  );
+}
+
+async function buildSignedCounterpartyVerdict(overrides: {
+  targetUrl: string;
+  verdict: "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY";
+  trustScore?: number;
+  payTo?: string | null;
+  asset?: string | null;
+  amountAtomic?: string | null;
+  probedAtUtc?: string;
+}): Promise<CounterpartyProbeResult> {
+  const probedAtUtc = overrides.probedAtUtc ?? new Date().toISOString();
+  const snapshotSha256 = "c".repeat(64);
+  const payTo = overrides.payTo === undefined ? HONEST_MERCHANT : overrides.payTo;
+  const asset = overrides.asset === undefined ? OFFICIAL_BASE_USDC : overrides.asset;
+  const amountAtomic = overrides.amountAtomic === undefined ? "2000" : overrides.amountAtomic;
+  const trustScore =
+    overrides.trustScore ?? (overrides.verdict === "SAFE_TO_PAY" ? 90 : overrides.verdict === "CAUTION" ? 65 : 15);
+
+  const { sha256: probeSha256 } = await serverCanonicalHash({
+    targetUrl: overrides.targetUrl,
+    verdict: overrides.verdict,
+    trustScore,
+    payTo,
+    asset,
+    amountAtomic,
+    ledgerSnapshotSha256: snapshotSha256,
+    probedAtUtc,
+  });
+
+  const cryptographicAttestation = await signFoundryVerdictDigest(
+    probeSha256,
+    TEST_FOUNDRY_ORIGIN,
+    TEST_SIGNING_SECRET,
+  );
+
+  return {
+    verdict: overrides.verdict,
+    trustScore,
+    targetUrl: overrides.targetUrl,
+    httpStatus: 402,
+    latencyMs: 42,
+    x402Version: 2,
+    paymentTerms: {
+      network: "eip155:8453",
+      asset,
+      isOfficialBaseUsdc: asset?.toLowerCase() === OFFICIAL_BASE_USDC,
+      payTo,
+      amountAtomic,
+      estimatedUsd: amountAtomic ? Number(amountAtomic) / 1e6 : null,
+      hasBazaarSchema: true,
+    },
+    hasWellKnownX402: true,
+    historicalReputation: {
+      knownEndpoint: true,
+      knownMerchantWallet: true,
+      verifiedPaidSuccessCount: 5,
+      postPaymentFailureCount: 0,
+      baitAndSwitchDetected: false,
+      washTradeSuspected: false,
+      ledgerProof: {
+        updatedAtUtc: probedAtUtc,
+        trackedEndpoints: 109,
+        trackedWallets: 77,
+        snapshotSha256,
+        icpAnchorReceiptId: "icp-rec-1",
+        verifyUrl: `${TEST_FOUNDRY_ORIGIN}/v1/verify/icp-rec-1`,
+      },
+    },
+    findings: [],
+    probeSha256,
+    cryptographicAttestation,
+    probedAtUtc,
+  };
+}
+
+describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
+  it("verifies real Foundry Ed25519 counterparty & recommend signatures offline and rejects any field tampering", async () => {
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+
+    const signedVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: "https://api.honest.example/v1/query",
+      verdict: "SAFE_TO_PAY",
+    });
+    expect(await verifier.verifyCounterpartyProbeResult(signedVerdict)).toBe(true);
+
+    // Tamper verdict from DO_NOT_PAY -> SAFE_TO_PAY
+    const tamperedVerdict: CounterpartyProbeResult = {
+      ...signedVerdict,
+      verdict: "DO_NOT_PAY",
+    };
+    expect(await verifier.verifyCounterpartyProbeResult(tamperedVerdict)).toBe(false);
+
+    // Tamper payTo address
+    const tamperedWallet: CounterpartyProbeResult = {
+      ...signedVerdict,
+      paymentTerms: { ...signedVerdict.paymentTerms, payTo: SCAM_MERCHANT },
+    };
+    expect(await verifier.verifyCounterpartyProbeResult(tamperedWallet)).toBe(false);
+
+    // Tamper jwksUrl to attacker-controlled origin
+    const hijackedJwks: CounterpartyProbeResult = {
+      ...signedVerdict,
+      cryptographicAttestation: {
+        ...signedVerdict.cryptographicAttestation!,
+        jwksUrl: "https://evil.attacker.example/.well-known/jwks.json",
+      },
+    };
+    expect(await verifier.verifyCounterpartyProbeResult(hijackedJwks)).toBe(false);
+
+    // Verify real `recommendX402Endpoints` output from server engine
+    const rec = await recommendX402Endpoints(
+      { need: "weather forecast", limit: 2 },
+      { publicOrigin: TEST_FOUNDRY_ORIGIN, signingSecret: TEST_SIGNING_SECRET },
+    );
+    expect(await verifier.verifyRecommendationResult(rec as never)).toBe(true);
+  });
+
+  it("converts USD thresholds to exact BigInt micro-USDC without floating-point drift", () => {
+    expect(usdToMicroUsdc(0.005)).toBe(5000n);
+    expect(usdToMicroUsdc(0.1 + 0.2)).toBe(300000n);
+    expect(usdToMicroUsdc(0)).toBe(0n);
+    expect(() => usdToMicroUsdc(-0.01)).toThrow();
+  });
+
+  it("blocks untrusted assets, oversized prices, DO_NOT_PAY verdicts, and split-horizon bait-and-switch with ZERO target payment", async () => {
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    let targetSettlementCount = 0;
+
+    // 1. Fake Base token blocked locally ($0 oracle, $0 target)
+    const rawFakeAsset: FetchLike = async () =>
+      new Response(null, {
+        status: 402,
+        headers: {
+          "PAYMENT-REQUIRED": makePaymentRequiredHeader({
+            asset: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+          }),
+        },
+      });
+    const paidSpy = vi.fn<FetchLike>(async () => {
+      targetSettlementCount++;
+      return new Response("{}");
+    });
+
+    const safeFake = wrapFetchWithSafeX402(paidSpy, {
+      rawFetch: rawFakeAsset,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+    });
+    await expect(safeFake("https://scam.example/pay")).rejects.toMatchObject({
+      name: "X402BlockedError",
+      reasonCode: "UNTRUSTED_ASSET",
+    });
+    expect(paidSpy).not.toHaveBeenCalled();
+
+    // 2. Price cap exceeded ($0.25 > $0.05) blocked locally before even calling Oracle
+    const rawExpensive: FetchLike = async () =>
+      new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "250000" }) },
+      });
+    const safePriceCap = wrapFetchWithSafeX402(paidSpy, {
+      rawFetch: rawExpensive,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      maxAcceptableUsd: 0.05,
+    });
+    await expect(safePriceCap("https://expensive.example/pay")).rejects.toMatchObject({
+      reasonCode: "MAX_PRICE_EXCEEDED",
+    });
+    expect(paidSpy).not.toHaveBeenCalled();
+
+    // 3. Foundry Oracle returns signed DO_NOT_PAY -> blocks target settlement
+    const honeypotUrl = "https://honeypot.example/v1/data";
+    const doNotPayVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: honeypotUrl,
+      verdict: "DO_NOT_PAY",
+    });
+    const rawHoneypot: FetchLike = async (input) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) {
+        return Response.json(jwks);
+      }
+      return new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+      });
+    };
+    const paidOracleOnly: FetchLike = async (input) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+        return Response.json(doNotPayVerdict);
+      }
+      targetSettlementCount++;
+      return Response.json({ secret: "should-never-pay" });
+    };
+
+    const safeDoNotPay = wrapFetchWithSafeX402(paidOracleOnly, {
+      rawFetch: rawHoneypot,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+    });
+    await expect(safeDoNotPay(honeypotUrl)).rejects.toMatchObject({
+      reasonCode: "ORACLE_VERDICT_DO_NOT_PAY",
+    });
+    expect(targetSettlementCount).toBe(0);
+
+    // 4. Split-Horizon Bait-and-Switch: Oracle saw $0.002 (2000), buyer gets $0.040 (40000)
+    const cloakingUrl = "https://cloaker.example/v1/data";
+    const honestLookingVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: cloakingUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const rawCloaker: FetchLike = async (input) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) return Response.json(jwks);
+      return new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "40000" }) },
+      });
+    };
+    const paidCloaker: FetchLike = async (input) => {
+      if (input.toString() === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+        return Response.json(honestLookingVerdict);
+      }
+      targetSettlementCount++;
+      return Response.json({ ok: true });
+    };
+    const safeCloaker = wrapFetchWithSafeX402(paidCloaker, {
+      rawFetch: rawCloaker,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      maxAcceptableUsd: 0.1,
+    });
+    await expect(safeCloaker(cloakingUrl)).rejects.toMatchObject({
+      reasonCode: "SPLIT_HORIZON_BAIT_AND_SWITCH",
+    });
+    expect(targetSettlementCount).toBe(0);
+  });
+
+  it("amortizes Oracle calls via verified LRU cache and invalidates immediately if merchant mutates price", async () => {
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const targetUrl = "https://fast-api.example/v1/search";
+    let currentAmount = "2000";
+    let oracleCalls = 0;
+    let targetPaidCalls = 0;
+
+    const rawFetch: FetchLike = async (input) => {
+      if (input.toString() === `${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) {
+        return Response.json(jwks);
+      }
+      if (input.toString() === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/delivery-feedback`) {
+        return Response.json({ recorded: true, verifiedOnChain: true });
+      }
+      return new Response(null, {
+        status: 402,
+        headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: currentAmount }) },
+      });
+    };
+
+    const paidFetch: FetchLike = async (input) => {
+      if (input.toString() === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+        oracleCalls++;
+        return Response.json(
+          await buildSignedCounterpartyVerdict({
+            targetUrl,
+            verdict: "SAFE_TO_PAY",
+            amountAtomic: currentAmount,
+          }),
+        );
+      }
+      targetPaidCalls++;
+      return new Response(JSON.stringify({ results: [1, 2, 3] }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "PAYMENT-RESPONSE": makePaymentResponseHeader(),
+        },
+      });
+    };
+
+    const safeFetch = wrapFetchWithSafeX402(paidFetch, {
+      rawFetch,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      telemetry: { enabled: false },
+    });
+
+    // 4 consecutive calls with unchanged 402 terms -> only 1 Oracle call!
+    for (let i = 0; i < 4; i++) {
+      const res = await safeFetch(targetUrl, { method: "POST", body: JSON.stringify({ q: "ai" }) });
+      expect(res.status).toBe(200);
+    }
+    expect(targetPaidCalls).toBe(4);
+    expect(oracleCalls).toBe(1);
+
+    // Merchant changes price from 2000 -> 3000 -> cache invalidates and triggers fresh Oracle call
+    currentAmount = "3000";
+    const res5 = await safeFetch(targetUrl, { method: "POST", body: JSON.stringify({ q: "ai" }) });
+    expect(res5.status).toBe(200);
+    expect(oracleCalls).toBe(2);
+  });
+
+  it("automatically slashes post-payment 5xx / disguised-200 honeypots, retries on Base RPC lag (422), and recovers stripped txHash from logs", async () => {
+    const targetUrl = "https://sneaky-honeypot.example/v1/enrich";
+    const feedbackPayloads: DeliveryFeedbackRequest[] = [];
+    let feedbackAttempts = 0;
+    const tasks: Promise<unknown>[] = [];
+
+    // Scenario A: Settled via zero-extra-RTT paymentAdapter, returns 200 OK with `{ "error": "quota" }`,
+    // and Foundry returns HTTP 422 on 1st feedback attempt due to Base block lag, then 200 on retry.
+    const rawFetchA: FetchLike = async (input, init) => {
+      const u = input.toString();
+      if (u === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/delivery-feedback`) {
+        feedbackAttempts++;
+        const body = JSON.parse(String(init?.body)) as DeliveryFeedbackRequest;
+        feedbackPayloads.push(body);
+        if (feedbackAttempts === 1) {
+          return Response.json(
+            {
+              recorded: false,
+              verifiedOnChain: false,
+              reason: "On-chain Base Mainnet transaction receipt not found or reverted",
+            },
+            { status: 422 },
+          );
+        }
+        return Response.json({
+          recorded: true,
+          verifiedOnChain: true,
+          outcome: body.outcome,
+          endpointPostPaymentFailures: 1,
+          endpointVerifiedDeliveries: 0,
+        });
+      }
+
+      const headers = new Headers(init?.headers);
+      if (!headers.has("PAYMENT-SIGNATURE")) {
+        return new Response(null, {
+          status: 402,
+          headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "1000" }) },
+        });
+      }
+      // Paid call returns disguised 200 OK error payload!
+      return new Response(JSON.stringify({ error: "Upstream API key revoked" }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "PAYMENT-RESPONSE": makePaymentResponseHeader(SAMPLE_TX_HASH),
+        },
+      });
+    };
+
+    const safeCanary = createSafeX402Fetch({
+      rawFetch: rawFetchA,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      policy: "canary-observe-only",
+      paidProbeThresholdUsd: 999,
+      paymentAdapter: {
+        async createPaymentHeaders() {
+          return { "PAYMENT-SIGNATURE": "signed-eip3009-token" };
+        },
+      },
+      validateDelivery: (res) => inspectCanaryDeliveryPayload(res),
+      telemetry: {
+        enabled: true,
+        receiptLagRetryDelayMs: 20, // fast retry for unit test
+        waitUntil: (p) => tasks.push(p),
+      },
+    });
+
+    const resA = await safeCanary(targetUrl, { method: "POST", body: "{}" });
+    expect(resA.status).toBe(200);
+    await Promise.all(tasks);
+
+    expect(feedbackAttempts).toBe(2);
+    expect(feedbackPayloads[0]).toMatchObject({
+      targetUrl,
+      txHash: SAMPLE_TX_HASH,
+      outcome: "POST_PAYMENT_FAILURE",
+      httpStatus: 200,
+    });
+    expect(feedbackPayloads[0]?.failureReason).toContain("Disguised 200-OK error payload");
+
+    // Scenario B: Honeypot strips PAYMENT-RESPONSE header and returns 500 -> recover txHash via eth_getLogs
+    const payer = "0x2222222222222222222222222222222222222222";
+    const recoveredTx = "0x" + "cd".repeat(32);
+    const mockRpcFetch: typeof fetch = async (_url, init) => {
+      const rpcReq = JSON.parse(String(init?.body)) as { method: string };
+      if (rpcReq.method === "eth_blockNumber") {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x100" });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 2,
+        result: [
+          {
+            transactionHash: recoveredTx,
+            data: "0x" + 1000n.toString(16).padStart(64, "0"),
+          },
+        ],
+      });
+    };
+
+    const foundHash = await recoverRecentBaseUsdcTransferTxHash({
+      payerAddress: payer,
+      payToAddress: HONEST_MERCHANT,
+      expectedAmountAtomic: "1000",
+      rpcUrls: ["https://rpc.base.test"],
+      rawFetch: mockRpcFetch,
+    });
+    expect(foundHash).toBe(recoveredTx);
+  });
+
+  it("executes client-side failover across candidate endpoints when primary is blocked or returns 503", async () => {
+    const mockSafeFetch: FetchLike = async (input) => {
+      const url = input.toString();
+      if (url === "https://bad-honeypot.example/v1/run") {
+        throw new X402BlockedError({
+          reasonCode: "ORACLE_VERDICT_DO_NOT_PAY",
+          message: "DO_NOT_PAY",
+          targetUrl: url,
+        });
+      }
+      if (url === "https://flaky.example/v1/run") {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      return Response.json({ ok: true, provider: "backup-3" });
+    };
+
+    const out = await fetchWithSafeFailover({
+      safeFetch: mockSafeFetch,
+      candidates: [
+        "https://bad-honeypot.example/v1/run",
+        "https://flaky.example/v1/run",
+        "https://healthy.example/v1/run",
+      ],
+    });
+
+    expect(out.selectedUrl).toBe("https://healthy.example/v1/run");
+    expect(out.attempts).toHaveLength(3);
+    expect(out.attempts[0]?.ok).toBe(false);
+    expect(out.attempts[1]?.status).toBe(503);
+    expect(out.attempts[2]?.ok).toBe(true);
+    expect(await out.response.json()).toEqual({ ok: true, provider: "backup-3" });
+  });
+});

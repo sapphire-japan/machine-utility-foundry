@@ -629,6 +629,11 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     jwks: `${cfg.origin}/.well-known/jwks.json`,
     openapi: `${cfg.origin}/openapi.json`,
     mcp: `${cfg.origin}/mcp`,
+    clientSdk: {
+      npm: "foundry-x402",
+      description:
+        "Zero-dependency fetch wrapper with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing telemetry.",
+    },
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
       `GET ${cfg.origin}/v1/x402/recommend-preview?need={task}`,
@@ -1080,6 +1085,10 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, wash-trade counts, sample healthy endpoints, & IC Mainnet anchor receipt`,
     `- GET ${cfg.origin}/v1/x402/recommend-preview?need={task} - Free preview of verified multi-payer x402 API matches & price range before paying`,
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
+    `- POST ${cfg.origin}/v1/oracle/delivery-feedback - Free Base Mainnet tx-receipt verified post-payment delivery & 402-honeypot slashing oracle`,
+    "",
+    "## Drop-In Client Safety SDK (OSS)",
+    "- Package: `foundry-x402` (zero-dependency Web Crypto Ed25519 JWKS verifier + pre-settlement DO_NOT_PAY gate + automatic `/v1/oracle/delivery-feedback` slashing reporter)",
     "",
     "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
     `- GET|POST ${cfg.origin}/v1/x402/recommend (${cfg.prices.x402Recommend}) - Neutral wash-filtered x402 API recommender (ZERO charge if 0 verified endpoints match)`,

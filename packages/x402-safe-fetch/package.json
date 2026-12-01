@@ -1,0 +1,47 @@
+{
+  "name": "foundry-x402",
+  "version": "0.1.0",
+  "description": "Zero-dependency x402 pre-settlement safety gate with offline Ed25519 verdict verification, split-horizon bait-and-switch protection, and on-chain post-payment slashing telemetry",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "homepage": "https://github.com/sapphire-japan/machine-utility-foundry/tree/main/packages/x402-safe-fetch#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sapphire-japan/machine-utility-foundry.git",
+    "directory": "packages/x402-safe-fetch"
+  },
+  "bugs": {
+    "url": "https://github.com/sapphire-japan/machine-utility-foundry/issues"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit"
+  },
+  "keywords": [
+    "x402",
+    "ai-agents",
+    "mcp",
+    "usdc",
+    "base",
+    "eip-3009",
+    "oracle",
+    "ed25519",
+    "trust",
+    "payments"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
