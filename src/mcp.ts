@@ -140,6 +140,46 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
     outputSchema: SHARED_OUTPUT_SCHEMAS.recommendPreview as unknown as Record<string, unknown>,
   },
   {
+    name: "report_x402_delivery_outcome",
+    path: "/v1/oracle/delivery-feedback",
+    method: "POST",
+    isFree: true,
+    price: "$0",
+    description:
+      "[FREE — On-Chain Base USDC Tx Verified] Submit a settled Base Mainnet `txHash` to slash a 402-honeypot endpoint that failed after payment (`POST_PAYMENT_FAILURE`) or confirm valid delivery (`DELIVERED_VALID`). Anti-Sybil gated via live `eth_getTransactionReceipt`.",
+    annotations: {
+      title: "Report On-Chain Verified x402 Post-Payment Delivery or Fraud (Free)",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        targetUrl: {
+          type: "string",
+          format: "uri",
+          maxLength: 512,
+          description: "Public https:// URL of the paid x402 endpoint that settled your payment.",
+        },
+        txHash: {
+          type: "string",
+          pattern: "^0x[a-fA-F0-9]{64}$",
+          description: "66-char 0x-prefixed Base Mainnet settlement transaction hash from `PAYMENT-RESPONSE`.",
+        },
+        outcome: {
+          type: "string",
+          enum: ["DELIVERED_VALID", "POST_PAYMENT_FAILURE"],
+          description: "Whether the endpoint delivered valid data after settlement or failed/rugged post-payment.",
+        },
+      },
+      required: ["targetUrl", "txHash", "outcome"],
+      additionalProperties: false,
+    },
+    outputSchema: SHARED_OUTPUT_SCHEMAS.deliveryFeedback as unknown as Record<string, unknown>,
+  },
+  {
     name: "recommend_x402_api",
     path: "/v1/x402/recommend",
     method: "POST",
@@ -548,10 +588,10 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.1.2",
+            version: "1.2.0",
           },
           instructions:
-            "2 read-only tools (`get_x402_reputation_stats`, `verify_icp_attestation_receipt`) are FREE to call immediately. All 6 stateful/live-probe tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `POST /v1/*` directly.",
+            "4 tools (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) are FREE to call immediately. All 7 stateful/oracle tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `/v1/*` directly. All oracle verdicts include offline-verifiable Ed25519 signatures (`/.well-known/jwks.json`).",
         }),
       };
 

@@ -1,5 +1,6 @@
 import { canonicalHash } from "./canonical.js";
 import { validateJsonSchema, type SchemaDraft } from "./schema.js";
+import { sanitizeUpstreamErrorMessage } from "../security.js";
 import type { Schema } from "@cfworker/json-schema";
 
 /**
@@ -99,7 +100,7 @@ export async function attestArtifact(
     if (!canisterRes.ok) {
       const errText = await canisterRes.text().catch(() => "");
       throw new Error(
-        `ICP attestation anchoring failed (${canisterRes.status}): ${errText.slice(0, 200)}`,
+        `ICP attestation anchoring failed (${canisterRes.status}): ${sanitizeUpstreamErrorMessage(errText)}`,
       );
     }
 

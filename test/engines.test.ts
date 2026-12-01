@@ -100,7 +100,7 @@ describe("Red-Team v1 + v2 Comprehensive Security & Settlement Suite", () => {
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string; outputSchema?: unknown }> } };
-    expect(listJson.result.tools.length).toBe(10);
+    expect(listJson.result.tools.length).toBe(11);
     expect(listJson.result.tools.every((t) => Boolean(t.outputSchema))).toBe(true);
 
     // Free read-only MCP tool executes with 0 friction (isError: false)
@@ -628,10 +628,11 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
   it("Killer 1 (x402Counterparty): blocks all ICP/Caffeine/nip.io/DNS-rebinding SSRF, aborts >64KB 402 stream bombs, and accepts multi-chain Base USDC", async () => {
     expect(() => assertSafePublicHttpsUrl("http://127.0.0.1/admin")).toThrow();
     expect(() => assertSafePublicHttpsUrl("https://169.254.169.254/latest")).toThrow();
-    expect(() => assertSafePublicHttpsUrl("https://gch3j-siaaa-aaaae-ahhnq-cai.raw.icp0.io")).toThrow();
-    expect(() => assertSafePublicHttpsUrl("https://gch3j-siaaa-aaaae-ahhnq-cai.icp0.io")).toThrow();
-    expect(() => assertSafePublicHttpsUrl("https://gch3j-siaaa-aaaae-ahhnq-cai.ic0.app")).toThrow();
-    expect(() => assertSafePublicHttpsUrl("https://ai-agent-attestation-oracle-d25.caffeine.xyz")).toThrow();
+    expect(() => assertSafePublicHttpsUrl("https://zzzzz-zzzzz-zzzzz-zzzzz-cai.raw.icp0.io")).toThrow();
+    expect(() => assertSafePublicHttpsUrl("https://zzzzz-zzzzz-zzzzz-zzzzz-cai.icp0.io")).toThrow();
+    expect(() => assertSafePublicHttpsUrl("https://zzzzz-zzzzz-zzzzz-zzzzz-cai.icp-api.io")).toThrow();
+    expect(() => assertSafePublicHttpsUrl("https://zzzzz-zzzzz-zzzzz-zzzzz-cai.ic0.app")).toThrow();
+    expect(() => assertSafePublicHttpsUrl("https://mock-oracle-app.caffeine.xyz")).toThrow();
     expect(() => assertSafePublicHttpsUrl("https://169.254.169.254.nip.io/x")).toThrow();
     expect(() => assertSafePublicHttpsUrl("https://api.example.com:8443/v1")).toThrow();
     expect(() => assertSafePublicHttpsUrl("https://[::ffff:127.0.0.1]/v1")).toThrow();
@@ -1522,5 +1523,262 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     expect(paidRecJson.picks.length).toBeGreaterThan(0);
     expect(paidRecJson.picks.every((p) => p.selfListed === false)).toBe(true);
     expect(paidRecJson.picks[0]!.organicEvidence.uniquePayers30d ?? 0).toBeGreaterThanOrEqual(3);
+  });
+
+  it("Red-Team v1.2 Remediation & Future-Moat Suite: blocks %XX paywall bypass, $1B USDC 16-digit spoofing, (a|a)+ ReDoS, canister ID leaks, & verifies Ed25519 JWKS + on-chain 402-honeypot slashing", async () => {
+    // 1. [CRITICAL-1] Percent-encoded /v1/x402/%72ecommend MUST return 400 (zero unpaid bypass!)
+    const encodedBypass = await app.request(
+      "https://foundry.test/v1/x402/%72ecommend?need=twitter+search",
+      { method: "GET" },
+      { X402_ENABLED: "true", EVM_PAY_TO: PAY_TO },
+    );
+    expect(encodedBypass.status).toBe(400);
+
+    // 2. [CRITICAL-3] Overlapping alternation ReDoS `(a|a)+` & `(a?){25}` MUST be flagged before V8 hangs
+    expect(hasRedosRisk("^(a|a)+$")).toBe(true);
+    expect(hasRedosRisk("^([a-z]|[a-zA-Z])+$")).toBe(true);
+    expect(hasRedosRisk("^(a?){25}a{25}$")).toBe(true);
+    expect(hasRedosRisk(".*\\s*.*\\s*.*\\s*.*!")).toBe(true);
+
+    // 3. [CRITICAL-2 & HIGH-5] 16-digit Base USDC ($1B) caught at full scale; 18-decimal Polygon JPYC parsed accurately!
+    const billionUsdcHdr = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            asset: BASE_USDC,
+            payTo: PAY_TO,
+            amount: "1000000000000000", // 16 digits = $1,000,000,000 Base USDC!
+          },
+        ],
+        extensions: { bazaar: { info: {} } },
+      }),
+    );
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": billionUsdcHdr } }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+
+    const billionProbe = await probeX402Counterparty({
+      targetUrl: "https://billion-trap.example.com/v1/api",
+      catalogQuotedUsd: 0.01,
+    });
+    expect(billionProbe.verdict).toBe("DO_NOT_PAY");
+    expect(billionProbe.paymentTerms.estimatedUsd).toBe(1_000_000_000);
+    expect(billionProbe.findings.map((f) => f.code)).toContain("BAZAAR_PRICE_BAIT_AND_SWITCH");
+
+    const jpycHdr = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: POLYGON_MAINNET_CAIP2,
+            asset: POLYGON_JPYC_ASSET,
+            payTo: PAY_TO,
+            amount: "1000000000000000000", // 1 JPY (~$0.006452), NOT $1 Trillion!
+          },
+        ],
+        extensions: { bazaar: { info: {} } },
+      }),
+    );
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": jpycHdr } }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+
+    const jpycProbe = await probeX402Counterparty({
+      targetUrl: "https://jpyc-merchant.example.com/v1/api",
+      maxAcceptableUsd: 0.02,
+    });
+    expect(jpycProbe.verdict).toBe("SAFE_TO_PAY");
+    expect(jpycProbe.paymentTerms.estimatedUsd).toBeCloseTo(1 / 155, 5);
+
+    // 4. [HIGH-3] Bogus 1-byte `X-PAYMENT: 1` skips body parsing & returns 402 without crashing CPU
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+          extensions: ["bazaar"],
+          signers: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const spoofedXPay = await app.request(
+      "https://foundry.test/v1/diff/breaking-openapi",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-PAYMENT": "1" },
+        body: "{unparsed-2mb-bomb",
+      },
+      {
+        X402_ENABLED: "true",
+        X402_NETWORK: "eip155:8453",
+        X402_FACILITATOR_URL: "https://facilitator-spoof.unit.test",
+        EVM_PAY_TO: PAY_TO,
+      },
+    );
+    expect(spoofedXPay.status).toBe(402);
+
+    // 5. [HIGH-6] Upstream ICP canister trap error MUST redact canister principal IDs & URLs
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        "Canister abcde-fghij-klmno-pqrst-cai trapped at https://abcde-fghij-klmno-pqrst-cai.raw.icp0.io/api/attest",
+        { status: 500 },
+      ),
+    );
+    const leakTestRes = await app.request(
+      "https://foundry.test/v1/attest/artifact",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "a1", artifactType: "doc", payload: { x: 1 } }),
+      },
+      { X402_ENABLED: "false", ICP_ORACLE_BASE_URL: "https://abcde-fghij-klmno-pqrst-cai.raw.icp0.io" },
+    );
+    expect(leakTestRes.status).toBe(502);
+    const leakBodyTxt = await leakTestRes.text();
+    expect(leakBodyTxt).not.toContain("abcde-fghij-klmno-pqrst-cai");
+    expect(leakBodyTxt).not.toContain("icp0.io");
+    expect(leakBodyTxt).toContain("[redacted-");
+
+    // 6. [FUTURE MOAT 1] Offline cryptographic verification of oracle verdict via `/.well-known/jwks.json`
+    const jwksRes = await app.request(
+      "https://foundry.test/.well-known/jwks.json",
+      { method: "GET" },
+      { FOUNDRY_SIGNING_SECRET: "unit-test-ed25519-seed" },
+    );
+    expect(jwksRes.status).toBe(200);
+    const jwks = (await jwksRes.json()) as {
+      keys: Array<{ kty: string; crv: string; kid: string; x: string }>;
+    };
+    const pubKey = await crypto.subtle.importKey(
+      "jwk",
+      jwks.keys[0]!,
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+
+    const signedProbe = await probeX402Counterparty(
+      { targetUrl: "http://invalid-local" },
+      { publicOrigin: "https://foundry.test", signingSecret: "unit-test-ed25519-seed" },
+    );
+    expect(signedProbe.cryptographicAttestation?.kid).toBe(jwks.keys[0]!.kid);
+    const sigBytes = Buffer.from(signedProbe.cryptographicAttestation!.signatureBase64Url, "base64url");
+    const sigValid = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      sigBytes,
+      new TextEncoder().encode(`muf-verdict-v1:${signedProbe.probeSha256}`),
+    );
+    expect(sigValid).toBe(true);
+
+    // 7. [FUTURE MOAT 2] On-Chain Tx-Verified Post-Payment Slashing (`POST /v1/oracle/delivery-feedback`)
+    const memKvStore = new Map<string, string>();
+    const mockKv = {
+      async get(k: string) {
+        return memKvStore.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        memKvStore.set(k, v);
+      },
+    };
+
+    const merchantWallet = "0x9999999999999999999999999999999999999999";
+    const scamUrl = "https://honeypot402.example.com/v1/paid";
+    const validTxHash = "0x" + "ab".repeat(32);
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === scamUrl) {
+        const h = btoa(
+          JSON.stringify({
+            x402Version: 2,
+            accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: merchantWallet, amount: "5000" }],
+          }),
+        );
+        return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
+      }
+      // Base RPC eth_getTransactionReceipt mock
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            status: "0x1",
+            logs: [
+              {
+                address: BASE_USDC,
+                topics: [
+                  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                  "0x000000000000000000000000" + PAYER_ALICE.slice(2).toLowerCase(),
+                  "0x000000000000000000000000" + merchantWallet.slice(2).toLowerCase(),
+                ],
+                data: "0x0000000000000000000000000000000000000000000000000000000000001388", // 5000 ($0.005)
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const slashRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: scamUrl,
+          txHash: validTxHash,
+          outcome: "POST_PAYMENT_FAILURE",
+        }),
+      },
+      { REPUTATION_KV: mockKv },
+    );
+    expect(slashRes.status).toBe(200);
+    const slashJson = (await slashRes.json()) as {
+      recorded: boolean;
+      verifiedOnChain: boolean;
+      endpointPostPaymentFailures: number;
+    };
+    expect(slashJson.recorded).toBe(true);
+    expect(slashJson.verifiedOnChain).toBe(true);
+    expect(slashJson.endpointPostPaymentFailures).toBe(1);
+
+    // Duplicate replay of same txHash MUST be rejected (400)
+    const dupSlashRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: scamUrl,
+          txHash: validTxHash,
+          outcome: "POST_PAYMENT_FAILURE",
+        }),
+      },
+      { REPUTATION_KV: mockKv },
+    );
+    expect(dupSlashRes.status).toBe(400);
+
+    // Subsequent Counterparty Oracle probe now flags `POST_SETTLEMENT_DELIVERY_FRAUD` -> `DO_NOT_PAY`!
+    const afterSlashLedger = JSON.parse(memKvStore.get("reputation:ledger:v1")!);
+    const postSlashProbe = await probeX402Counterparty(
+      { targetUrl: scamUrl },
+      { snapshotOverride: afterSlashLedger },
+    );
+    expect(postSlashProbe.verdict).toBe("DO_NOT_PAY");
+    expect(postSlashProbe.findings.map((f) => f.code)).toContain("POST_SETTLEMENT_DELIVERY_FRAUD");
   });
 });

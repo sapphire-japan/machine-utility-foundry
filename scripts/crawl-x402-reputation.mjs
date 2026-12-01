@@ -29,8 +29,24 @@ const ADMIN_SECRET = (process.env.ADMIN_SECRET || "").trim();
 const SWEEP_ROUNDS = Math.min(Math.max(Number(process.env.SWEEP_ROUNDS || "2"), 1), 5);
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const POLYGON_JPYC_LOWER = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
+
+function parseAtomicUsd(rawAmt, assetAddr) {
+  if (rawAmt === undefined || rawAmt === null) return null;
+  const s = String(rawAmt).trim();
+  if (!/^\d{1,78}$/.test(s)) return null;
+  const atomic = BigInt(s);
+  const assetLower = typeof assetAddr === "string" ? assetAddr.trim().toLowerCase() : "";
+  if (assetLower === POLYGON_JPYC_LOWER) {
+    const jpy = Number(atomic / 10n ** 12n) / 1e6;
+    return Number((jpy / 155).toFixed(6));
+  }
+  const whole = atomic / 1_000_000n;
+  if (whole > 1_000_000_000_000n) return 1_000_000_000_000;
+  return Number(whole) + Number(atomic % 1_000_000n) / 1_000_000;
+}
 
 function isSafeKey(k) {
   return Boolean(k && k.length <= 512 && !FORBIDDEN_KEYS.has(k.toLowerCase()));
@@ -96,7 +112,8 @@ async function validatePublicUrl(rawUrl, foundryHost) {
     !host.includes(".") ||
     host === foundryHost ||
     host === "localhost" ||
-    /\.(local|internal|localhost|arpa|lan|home|nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me|icp0\.io|ic0\.app|caffeine\.xyz|caffeine\.ai)$/i.test(
+    /\/:[a-zA-Z_]|\{[a-zA-Z_]/.test(u.pathname) ||
+    /\.(local|internal|localhost|arpa|lan|home|nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me|icp0\.io|icp-api\.io|ic0\.app|caffeine\.xyz|caffeine\.ai)$/i.test(
       host,
     ) ||
     isPrivateIp(host)
@@ -344,10 +361,7 @@ async function probeCandidate(cand) {
     const liveAsset = typeof chosen?.asset === "string" ? chosen.asset : null;
     const livePayTo = sanitizePayTo(chosen?.payTo, liveNetwork) ?? cand.catalogPayTo;
     const rawAmt = chosen?.amount ?? chosen?.maxAmountRequired;
-    const liveUsd =
-      rawAmt !== undefined && /^\d{1,15}$/.test(String(rawAmt))
-        ? Number((Number(rawAmt) / 1e6).toFixed(6))
-        : null;
+    const liveUsd = parseAtomicUsd(rawAmt, liveAsset);
     const isOfficialBase =
       (liveNetwork === "eip155:8453" || liveNetwork === "base") &&
       String(liveAsset || "").toLowerCase() === OFFICIAL_BASE_USDC;
@@ -415,10 +429,7 @@ async function main() {
       const catNet = sanitizeNetwork(baseAcc?.network);
       const catPayTo = sanitizePayTo(baseAcc?.payTo, catNet);
       const rawAmt = baseAcc?.amount ?? baseAcc?.maxAmountRequired;
-      const catalogUsd =
-        rawAmt !== undefined && /^\d{1,15}$/.test(String(rawAmt))
-          ? Number((Number(rawAmt) / 1e6).toFixed(6))
-          : null;
+      const catalogUsd = parseAtomicUsd(rawAmt, baseAcc?.asset);
       const bm = item?.extensions?.bazaar?.info?.input?.method;
       const method = typeof bm === "string" && bm.toUpperCase() === "GET" ? "GET" : "POST";
 

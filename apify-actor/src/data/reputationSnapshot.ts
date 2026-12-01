@@ -23,6 +23,8 @@ export interface EndpointReputationRecord {
   settledCalls30d?: number | null;
   uniquePayers30d?: number | null;
   washTradeSuspected?: boolean;
+  verifiedPaidSuccessCount?: number;
+  postPaymentFailureCount?: number;
   consecutiveFailures: number;
   firstSeenUtc: string;
   lastSeenUtc: string;

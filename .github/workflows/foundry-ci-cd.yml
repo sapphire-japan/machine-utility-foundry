@@ -23,13 +23,12 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  deploy-and-publish:
+  deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,9 +48,31 @@ jobs:
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured in GitHub Secrets; skipping CI deploy (Cloudflare Edge runs native 2h Cron + REPUTATION_KV)."
           fi
 
-      - name: Publish to Official MCP Registry via Zero-Secret GitHub OIDC
+      - name: Live Production Pulse Verification
+        run: npm run pulse
+
+  publish-mcp-registry:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: deploy
+    runs-on: ubuntu-latest
+    # Strictly isolated runner with ZERO Cloudflare secrets; uses GitHub OIDC + official SHA256 checksums.txt verification
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish to Official MCP Registry via Checksum-Verified Publisher & GitHub OIDC
         run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.21/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-pub.tar.gz
+          MCP_VER="v1.8.21"
+          BASE_DL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_VER}"
+          curl -fsSL "${BASE_DL}/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-pub.tar.gz
+          curl -fsSL "${BASE_DL}/checksums.txt" -o /tmp/mcp-checksums.txt
+          EXPECTED_SHA=$(awk '/mcp-publisher_linux_amd64\.tar\.gz$/ {print $1}' /tmp/mcp-checksums.txt)
+          if [ -z "$EXPECTED_SHA" ]; then
+            echo "::error::Failed to locate mcp-publisher_linux_amd64.tar.gz checksum in checksums.txt"
+            exit 1
+          fi
+          echo "${EXPECTED_SHA}  /tmp/mcp-pub.tar.gz" | sha256sum -c -
           tar -xzf /tmp/mcp-pub.tar.gz -C /tmp
           chmod +x /tmp/mcp-publisher
           /tmp/mcp-publisher validate server.json
@@ -68,6 +89,3 @@ jobs:
               exit $PUB_CODE
             fi
           fi
-
-      - name: Live Production Pulse Verification
-        run: npm run pulse

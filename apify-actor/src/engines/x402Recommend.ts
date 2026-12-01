@@ -4,7 +4,34 @@ import {
   detectWashTradeAnomaly,
   type ReputationSnapshot,
 } from "../data/reputationSnapshot.js";
+import {
+  signFoundryVerdictDigest,
+  type CryptographicVerdictAttestation,
+} from "../security.js";
 import { canonicalHash } from "./canonical.js";
+
+const PERMANENT_TAINTED_URLS = new Set([
+  "https://stableupload.dev/api/upload", // Known 400x ($0.005 -> $2.00) bait-and-switch offender
+  "https://x402.telnyx.com/v1/chat/completions/_t/deepseek-v4.1-flash", // Known dynamic markup vs static catalog quote
+  "https://cheaptokens.ai/api/buy", // Chronic valid402Count === 0 dead endpoint
+  "https://laso.finance/get-card", // Extreme $5.00 unit price on bare GET
+]);
+
+function hasUnresolvedPathTemplate(rawUrl: string): boolean {
+  return /\/:[a-zA-Z_]|\{[a-zA-Z_]|%7[bBdD]/.test(rawUrl);
+}
+
+function sanitizeExternalDescription(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(
+      /\b(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+system\s+prompt|system\s+prompt|START\s+HERE\s*[—:-]*)/gi,
+      "",
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 220);
+}
 
 /**
  * Hardened Honest x402 API Recommendation Oracle (v1.1.2).
@@ -79,8 +106,9 @@ export interface RecommendedEndpointPick {
     liveProbed402: boolean;
     uptime402Rate: number | null;
     emaLatencyMs: number | null;
-    washTradeFiltered: true;
+    washTradeFiltered: boolean;
     baitAndSwitchClean: true;
+    verifiedPaidDeliveries?: number;
   };
   selfListed: boolean;
   matchedTerms: string[];
@@ -102,6 +130,7 @@ export interface RecommendX402Result {
     verifyUrl: string | null;
   };
   recommendationSha256: string;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
   evaluatedAtUtc: string;
 }
 
@@ -129,20 +158,26 @@ export interface FreeRecommendPreviewResult {
   icpAnchorReceiptId: string | null;
 }
 
-function tokenizeQuery(raw: string): { primary: string[]; expanded: Set<string> } {
-  const words = raw
+function extractWordTokens(raw: string): string[] {
+  return raw
     .toLowerCase()
-    .replace(/[^a-z0-9_/-]+/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
     .map((w) => w.trim())
-    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+    .filter((w) => w.length >= 2);
+}
+
+function tokenizeQuery(raw: string): { primary: string[]; expanded: Set<string> } {
+  const words = extractWordTokens(raw).filter((w) => !STOP_WORDS.has(w));
 
   const primary = Array.from(new Set(words)).slice(0, 16);
   const expanded = new Set<string>(primary);
   for (const w of primary) {
     const syns = SYNONYM_MAP[w];
     if (syns) {
-      for (const s of syns) expanded.add(s);
+      for (const s of syns) {
+        for (const sub of extractWordTokens(s)) expanded.add(sub);
+      }
     }
   }
   return { primary, expanded };
@@ -166,6 +201,8 @@ interface UnifiedCandidate {
   baitAndSwitchCount: number;
   consecutiveFailures: number;
   washTradeSuspected: boolean;
+  verifiedPaidSuccessCount: number;
+  postPaymentFailureCount: number;
   selfListed: boolean;
 }
 
@@ -186,18 +223,25 @@ function buildUnifiedCandidatePool(
   const pool = new Map<string, UnifiedCandidate>();
 
   for (const item of VERIFIED_CATALOG_SEED) {
+    if (PERMANENT_TAINTED_URLS.has(item.url) || hasUnresolvedPathTemplate(item.url)) {
+      continue;
+    }
+    if (item.uniquePayers30d < 3) continue;
     const selfListed =
       item.host === cleanFoundryHost ||
       (Boolean(cleanFoundryPayTo) && item.payTo.toLowerCase() === cleanFoundryPayTo);
 
     pool.set(item.url, {
       ...item,
+      description: sanitizeExternalDescription(item.description),
       liveProbed402: false,
       uptime402Rate: null,
       emaLatencyMs: null,
       baitAndSwitchCount: 0,
       consecutiveFailures: 0,
       washTradeSuspected: detectWashTradeAnomaly(item.settledCalls30d, item.uniquePayers30d),
+      verifiedPaidSuccessCount: 0,
+      postPaymentFailureCount: 0,
       selfListed,
     });
   }
@@ -205,8 +249,17 @@ function buildUnifiedCandidatePool(
   // Enrich & merge live 2h Reputation Crawler observations from Cloudflare KV
   for (const [urlKey, ep] of Object.entries(ledger.endpoints ?? {})) {
     if (!ep || typeof ep !== "object" || !ep.payTo) continue;
+    if (PERMANENT_TAINTED_URLS.has(urlKey) || hasUnresolvedPathTemplate(ep.url)) {
+      pool.delete(urlKey);
+      continue;
+    }
     const liveUsd = ep.lastLiveUsd ?? ep.catalogUsd;
-    if (liveUsd === null || liveUsd <= 0) continue;
+    if (liveUsd === null || liveUsd <= 0) {
+      if (ep.consecutiveFailures >= 2 || ep.baitAndSwitchCount > 0) {
+        pool.delete(urlKey);
+      }
+      continue;
+    }
 
     let host = "";
     try {
@@ -241,13 +294,15 @@ function buildUnifiedCandidatePool(
       existing.baitAndSwitchCount = ep.baitAndSwitchCount;
       existing.consecutiveFailures = ep.consecutiveFailures;
       existing.washTradeSuspected = wash;
+      existing.verifiedPaidSuccessCount = ep.verifiedPaidSuccessCount ?? 0;
+      existing.postPaymentFailureCount = ep.postPaymentFailureCount ?? 0;
       existing.selfListed = selfListed;
-    } else if (ep.valid402Count > 0 && (payers30d === null || payers30d >= 2)) {
-      // Newly crawled live endpoint with clean 402 response
-      const pathWords = ep.url
-        .replace(/^https?:\/\//, "")
-        .replace(/[^a-zA-Z0-9]+/g, " ")
-        .trim();
+    } else if (
+      ep.valid402Count > 0 &&
+      ((payers30d !== null && payers30d >= 3) || (ep.verifiedPaidSuccessCount ?? 0) >= 1 || ep.observations >= 2)
+    ) {
+      // Newly crawled live endpoint with multi-sweep 402 stability or verified payer diversity
+      const pathWords = extractWordTokens(ep.url.replace(/^https?:\/\//, "")).slice(0, 12).join(" ");
       pool.set(urlKey, {
         url: ep.url,
         origin: ep.origin,
@@ -256,7 +311,7 @@ function buildUnifiedCandidatePool(
         network: ep.network === "base" ? "eip155:8453" : ep.network || "eip155:8453",
         payTo: ep.payTo,
         priceUsd: liveUsd,
-        description: `Live-probed x402 endpoint (${pathWords.slice(0, 120)})`,
+        description: `Live-probed x402 endpoint (${pathWords})`,
         tags: [],
         settledCalls30d: calls30d,
         uniquePayers30d: payers30d,
@@ -266,6 +321,8 @@ function buildUnifiedCandidatePool(
         baitAndSwitchCount: ep.baitAndSwitchCount,
         consecutiveFailures: ep.consecutiveFailures,
         washTradeSuspected: wash,
+        verifiedPaidSuccessCount: ep.verifiedPaidSuccessCount ?? 0,
+        postPaymentFailureCount: ep.postPaymentFailureCount ?? 0,
         selfListed,
       });
     }
@@ -286,41 +343,46 @@ function evaluateAndRankCandidates(
     return { picks: [], totalEvaluated: allCandidates.length };
   }
 
-  const limit = Math.min(Math.max(Math.trunc(req.limit ?? 5), 1), 5);
-  const normNetFilter = req.network?.trim().toLowerCase();
+  const rawLim = Number(req.limit ?? 5);
+  const limit = Number.isFinite(rawLim) ? Math.min(Math.max(Math.trunc(rawLim), 1), 5) : 5;
+  const normNetFilter =
+    typeof req.network === "string" && req.network.trim()
+      ? req.network.trim().toLowerCase()
+      : undefined;
 
   const scored: Array<{ cand: UnifiedCandidate; rel: number; trust: number; total: number; matched: string[] }> = [];
 
   for (const cand of allCandidates) {
     // 1. Strict safety & integrity disqualifiers
     if (cand.baitAndSwitchCount > 0) continue;
+    if (cand.postPaymentFailureCount > 0) continue;
     if (cand.consecutiveFailures >= 2) continue;
     if (cand.washTradeSuspected) continue;
     if (cand.uptime402Rate !== null && cand.uptime402Rate < 0.5) continue;
     if (req.excludeSelf && cand.selfListed) continue;
-    if (typeof req.maxPriceUsd === "number" && cand.priceUsd > req.maxPriceUsd) continue;
+    if (typeof req.maxPriceUsd === "number" && Number.isFinite(req.maxPriceUsd) && cand.priceUsd > req.maxPriceUsd) continue;
     if (req.method && cand.method !== req.method) continue;
     if (normNetFilter && cand.network.toLowerCase() !== normNetFilter) continue;
 
-    // 2. Lexical + Synonym Relevance Scoring (0..60)
-    const hayUrl = cand.url.toLowerCase();
-    const hayDesc = cand.description.toLowerCase();
-    const hayTags = cand.tags.join(" ").toLowerCase();
+    // 2. Whole-Token Relevance Scoring (eliminates 1-bit URL substring prefix oracle!)
+    const urlTokens = new Set(extractWordTokens(cand.url.replace(/^https?:\/\//, "")));
+    const descTokens = new Set(extractWordTokens(cand.description));
+    const tagTokens = new Set(extractWordTokens(cand.tags.join(" ")));
 
     let rawRel = 0;
     const matched: string[] = [];
 
     for (const term of primary) {
       let hit = false;
-      if (hayTags.includes(term)) {
+      if (tagTokens.has(term)) {
         rawRel += 18;
         hit = true;
       }
-      if (hayUrl.includes(term)) {
+      if (urlTokens.has(term)) {
         rawRel += 16;
         hit = true;
       }
-      if (hayDesc.includes(term)) {
+      if (descTokens.has(term)) {
         rawRel += 12;
         hit = true;
       }
@@ -329,7 +391,7 @@ function evaluateAndRankCandidates(
 
     for (const syn of expanded) {
       if (primary.includes(syn)) continue;
-      if (hayTags.includes(syn) || hayUrl.includes(syn) || hayDesc.includes(syn)) {
+      if (tagTokens.has(syn) || urlTokens.has(syn) || descTokens.has(syn)) {
         rawRel += 6;
         if (matched.length < 6) matched.push(syn);
       }
@@ -340,17 +402,19 @@ function evaluateAndRankCandidates(
     // Normalize relevance to 0..60 based on query length
     const maxExpectedRel = Math.max(28, primary.length * 26);
     const relScore = Math.min(60, Math.round((rawRel / maxExpectedRel) * 60));
-    // Require meaningful match when multiple primary terms are supplied
     if (primary.length >= 2 && matched.length === 0) continue;
 
-    // 3. Objective Trust & Organic Demand Score (0..40) — ZERO self-preference!
-    let trust = 45; // Base score for passing wash, liveness & bait-and-switch filters
+    // 3. Objective Trust & Organic Demand Score (0..100) — ZERO self-preference!
+    let trust = 45;
     const payers = cand.uniquePayers30d ?? 0;
     if (payers >= 100) trust += 30;
     else if (payers >= 25) trust += 24;
     else if (payers >= 10) trust += 18;
     else if (payers >= 3) trust += 12;
 
+    if (cand.verifiedPaidSuccessCount > 0) {
+      trust += Math.min(10, cand.verifiedPaidSuccessCount * 4);
+    }
     if (cand.liveProbed402 && (cand.uptime402Rate ?? 1) >= 0.95) {
       trust += 15;
     }
@@ -359,6 +423,10 @@ function evaluateAndRankCandidates(
     }
     if (cand.priceUsd <= 0.02) {
       trust += 5;
+    }
+    // Cap unverified payer-diversity endpoints so 0-payer Sybils cannot outrank verified APIs
+    if (cand.uniquePayers30d === null && cand.verifiedPaidSuccessCount === 0) {
+      trust = Math.min(trust, 60);
     }
 
     const trustScore = Math.min(100, trust);
@@ -387,6 +455,9 @@ function evaluateAndRankCandidates(
     if (!item.cand.liveProbed402) {
       riskFlags.push("CATALOG_VERIFIED_AWAITING_LIVE_SWEEP");
     }
+    if (item.cand.uniquePayers30d === null) {
+      riskFlags.push("PAYER_DIVERSITY_UNVERIFIED");
+    }
     if (item.cand.priceUsd > 0.1) {
       riskFlags.push("HIGHER_UNIT_PRICE");
     }
@@ -411,8 +482,11 @@ function evaluateAndRankCandidates(
         liveProbed402: item.cand.liveProbed402,
         uptime402Rate: item.cand.uptime402Rate,
         emaLatencyMs: item.cand.emaLatencyMs,
-        washTradeFiltered: true,
+        washTradeFiltered: Boolean(
+          item.cand.uniquePayers30d !== null && item.cand.uniquePayers30d >= 3,
+        ),
         baitAndSwitchClean: true,
+        verifiedPaidDeliveries: item.cand.verifiedPaidSuccessCount,
       },
       selfListed: item.cand.selfListed,
       matchedTerms: item.matched,
@@ -432,8 +506,10 @@ export async function recommendX402Endpoints(
     publicOrigin?: string;
     foundryPayTo?: string;
     charged?: boolean;
+    signingSecret?: string;
   },
 ): Promise<RecommendX402Result> {
+  const safeNeed = typeof req?.need === "string" ? req.need.trim() : "";
   const evaluatedAtUtc = new Date().toISOString();
   const ledger = options?.snapshotOverride ?? REPUTATION_SNAPSHOT;
   const originBase = (
@@ -441,7 +517,7 @@ export async function recommendX402Endpoints(
   ).replace(/\/+$/, "");
 
   const { picks, totalEvaluated } = evaluateAndRankCandidates(
-    req,
+    { ...req, need: safeNeed },
     ledger,
     originBase,
     options?.foundryPayTo,
@@ -449,14 +525,20 @@ export async function recommendX402Endpoints(
   const charged = Boolean(options?.charged) && picks.length > 0;
 
   const { sha256: recommendationSha256 } = await canonicalHash({
-    need: req.need.trim(),
+    need: safeNeed,
     picks: picks.map((p) => ({ url: p.url, priceUsd: p.priceUsd, trustScore: p.trustScore })),
     snapshotSha256: ledger.snapshotSha256,
     evaluatedAtUtc,
   });
 
+  const cryptographicAttestation = await signFoundryVerdictDigest(
+    recommendationSha256,
+    originBase,
+    options?.signingSecret,
+  );
+
   return {
-    need: req.need.trim(),
+    need: safeNeed,
     picks,
     totalCandidatesEvaluated: totalEvaluated,
     charged,
@@ -472,6 +554,7 @@ export async function recommendX402Endpoints(
         : null,
     },
     recommendationSha256,
+    cryptographicAttestation,
     evaluatedAtUtc,
   };
 }

@@ -12,6 +12,7 @@
 export type MeterOutcome =
   | "payment_required"
   | "paid_success"
+  | "uncharged_zero_match"
   | "client_error"
   | "server_error";
 
@@ -27,6 +28,7 @@ export interface EndpointCounter {
 }
 
 const KNOWN_ENDPOINTS = [
+  "/v1/x402/recommend",
   "/v1/state/budget-guard",
   "/v1/oracle/x402-counterparty",
   "/v1/guard/evm-preflight",
@@ -77,7 +79,11 @@ export class StructuredTelemetryLogger {
     payer?: string | null;
   }): void {
     const now = new Date().toISOString();
-    const outcome = classifyOutcome(params.status);
+    const rawOutcome = classifyOutcome(params.status);
+    const outcome: MeterOutcome =
+      rawOutcome === "paid_success" && params.x402Enabled && !params.payer
+        ? "uncharged_zero_match"
+        : rawOutcome;
 
     let bucket = this.counters.get(params.endpoint);
     if (!bucket) {
@@ -100,22 +106,33 @@ export class StructuredTelemetryLogger {
     if (outcome === "payment_required") bucket.challenges402 += 1;
     else if (outcome === "paid_success") bucket.paidSuccess200 += 1;
     else if (outcome === "client_error") bucket.clientErrors4xx += 1;
-    else bucket.serverErrors5xx += 1;
+    else if (outcome === "server_error") bucket.serverErrors5xx += 1;
 
-    console.log(
-      JSON.stringify({
-        event: "foundry_meter",
-        endpoint: params.endpoint,
-        status: params.status,
-        outcome,
-        priceUsd: params.unitPriceUsd,
-        x402Enabled: params.x402Enabled,
-        payer: params.payer ?? null,
-        latencyMs: params.latencyMs,
-        userAgent: (params.userAgent ?? "").slice(0, 120),
-        ts: now,
-      }),
-    );
+    // Economic/Log-Quota DoS shield: always emit 100% of verified paid settlements and 5xx errors,
+    // while sampling noisy unpaid 402/4xx/zero-match scans at 2% (plus first hit per isolate/endpoint).
+    const shouldEmitLog =
+      outcome === "paid_success" ||
+      outcome === "server_error" ||
+      bucket.totalRequests === 1 ||
+      bucket.totalRequests % 50 === 0;
+
+    if (shouldEmitLog) {
+      console.log(
+        JSON.stringify({
+          event: "foundry_meter",
+          endpoint: params.endpoint,
+          status: params.status,
+          outcome,
+          totalEndpointRequests: bucket.totalRequests,
+          priceUsd: params.unitPriceUsd,
+          x402Enabled: params.x402Enabled,
+          payer: params.payer ?? null,
+          latencyMs: params.latencyMs,
+          userAgent: (params.userAgent ?? "").slice(0, 120),
+          ts: now,
+        }),
+      );
+    }
   }
 
   getIsolateDiagnosticSummary() {

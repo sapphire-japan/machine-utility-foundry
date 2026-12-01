@@ -1,9 +1,9 @@
 {
   "actorSpecification": 1,
   "name": "machine-utility-foundry-verifier",
-  "title": "x402 API Recommender, Counterparty Trust Oracle & Base EVM Preflight (v1.1.2)",
+  "title": "x402 API Recommender, Counterparty Trust Oracle & Base EVM Preflight (v1.2.0)",
   "description": "Zero-LLM deterministic discovery, safety & contract audit tools for AI agents: (1) Neutral wash-filtered x402 API recommender, (2) Live x402 counterparty liveness, bait-and-switch, wash-trade & Base USDC verification oracle, (3) Fail-closed Base Mainnet EVM preflight simulator, and (4) $ref/allOf OpenAPI 3.x breaking-change auditor.",
-  "version": "1.1",
+  "version": "1.2",
   "buildTag": "latest",
   "defaultMemoryMbytes": 128,
   "minMemoryMbytes": 128,

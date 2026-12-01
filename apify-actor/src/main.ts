@@ -47,8 +47,35 @@ await Actor.init();
 
 try {
   const input = await Actor.getInput<ActorInput>();
-  if (!input || !input.operation || typeof input.params !== "object" || input.params === null) {
-    await Actor.fail("Input must include 'operation' and 'params' (object).");
+  if (!input || !input.operation || typeof input.params !== "object" || input.params === null || Array.isArray(input.params)) {
+    await Actor.fail("Input must include 'operation' and 'params' (JSON object).");
+    process.exit(1);
+  }
+
+  // Pre-validate required fields BEFORE charging the user's Pay-Per-Event budget!
+  const p = input.params;
+  if (input.operation === "recommend_x402_api") {
+    if (typeof p.need !== "string" || p.need.trim().length < 2 || p.need.trim().length > 300) {
+      await Actor.fail("recommend_x402_api requires params.need (string, 2..300 chars) prior to billing.");
+      process.exit(1);
+    }
+  } else if (input.operation === "x402_counterparty_probe") {
+    if (typeof p.targetUrl !== "string" || !p.targetUrl.trim()) {
+      await Actor.fail("x402_counterparty_probe requires params.targetUrl (https:// string) prior to billing.");
+      process.exit(1);
+    }
+  } else if (input.operation === "evm_preflight_guard") {
+    if (typeof p.from !== "string" || typeof p.to !== "string") {
+      await Actor.fail("evm_preflight_guard requires params.from and params.to (0x addresses) prior to billing.");
+      process.exit(1);
+    }
+  } else if (input.operation === "diff_breaking_openapi") {
+    if (typeof p.previous !== "object" || !p.previous || typeof p.current !== "object" || !p.current) {
+      await Actor.fail("diff_breaking_openapi requires params.previous and params.current objects prior to billing.");
+      process.exit(1);
+    }
+  } else {
+    await Actor.fail(`Unsupported operation: ${String(input.operation)}`);
     process.exit(1);
   }
 
@@ -143,9 +170,10 @@ try {
     paidX402UpgradeEndpoints: {
       provider: X402_GATEWAY,
       manifest: `${X402_GATEWAY}/.well-known/x402`,
-      statefulSharedBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.015 Base USDC)`,
-      icpOnChainAttestation: `POST ${X402_GATEWAY}/v1/attest/artifact ($0.01 Base USDC)`,
-      icpComplianceBundle: `POST ${X402_GATEWAY}/v1/attest/bundle ($0.05 Base USDC)`,
+      jwks: `${X402_GATEWAY}/.well-known/jwks.json`,
+      statefulSharedBudgetGuard: `POST ${X402_GATEWAY}/v1/state/budget-guard ($0.005 Base USDC)`,
+      icpOnChainAttestation: `POST ${X402_GATEWAY}/v1/attest/artifact ($0.005 Base USDC)`,
+      icpComplianceBundle: `POST ${X402_GATEWAY}/v1/attest/bundle ($0.015 Base USDC)`,
     },
     executedAtUtc: new Date().toISOString(),
   });

@@ -30,10 +30,42 @@ import { sha256Hex } from "./engines/canonical.js";
  */
 
 const inflightPayments = new Set<string>();
+const inflightRecoveryRefs = new Set<string>();
 const redeemedRecoveryRefs = new Set<string>();
 const MAX_REDEEMED_CACHE = 2048;
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+export interface RecoveryReplayKv {
+  get(key: string, type?: "text"): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+}
+
+/**
+ * Fast (<0.05ms) pre-parse syntactic check for x402 payment headers.
+ * Rejects 1-byte / dummy headers (`X-PAYMENT: 1`, `{}`) BEFORE reading 2MB bodies
+ * or triggering outbound Facilitator `/verify` subrequests.
+ */
+export function isPlausibleX402PaymentHeader(raw?: string | null): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 16 || trimmed.length > 32768) return false;
+  try {
+    const normB64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = JSON.parse(atob(normB64)) as Record<string, unknown>;
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return false;
+    const ver = decoded.x402Version;
+    if (ver !== 1 && ver !== 2) return false;
+    const payload = decoded.payload as Record<string, unknown> | undefined;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const sig = payload.signature;
+    if (typeof sig !== "string" || sig.length < 8 || sig.length > 1024) return false;
+    const payer = extractPayerFromPayload(null, decoded);
+    return payer !== null;
+  } catch {
+    return false;
+  }
+}
 
 export function normalizeEvmPayerAddress(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -121,6 +153,7 @@ function recordRedeemedRef(ref: string): void {
 
 export interface PreSettlementGateOptions {
   getRecoverySecret?: (c: Context) => string | undefined;
+  getRecoveryKv?: (c: Context) => RecoveryReplayKv | undefined;
   requireVerifiedPayerPaths?: string[];
 }
 
@@ -159,9 +192,10 @@ export function createPreSettlementX402Middleware(
       return;
     }
 
-    // 1. Check stateless HMAC Settlement Recovery Token (for retrying a prior post-settle 502)
+    // 1. Check domain-separated HMAC Settlement Recovery Token with in-flight + KV cross-isolate replay lock
     const recoveryHeader = c.req.header("x-settlement-recovery-token")?.trim();
     const recoverySecret = options?.getRecoverySecret?.(c)?.trim();
+    const recoveryKv = options?.getRecoveryKv?.(c);
     const bodySha256 = (c.get("bodySha256") as string | undefined) ?? "";
 
     if (recoveryHeader && recoverySecret && bodySha256) {
@@ -171,33 +205,52 @@ export function createPreSettlementX402Middleware(
         path,
         bodySha256,
       );
-      if (!claims) {
+      if (!claims || !claims.txRef) {
         return c.json(
           { error: "Invalid, expired, or payload-mismatched X-Settlement-Recovery-Token" },
           401,
         );
       }
-      if (redeemedRecoveryRefs.has(claims.txRef)) {
+      if (strictPayerPaths.has(path) && !normalizeEvmPayerAddress(claims.payer)) {
+        return c.json({ error: "Recovery token missing valid payer identity" }, 401);
+      }
+      if (inflightRecoveryRefs.has(claims.txRef) || redeemedRecoveryRefs.has(claims.txRef)) {
         return c.json(
           { error: "Settlement recovery token has already been redeemed" },
           409,
         );
       }
-      if (strictPayerPaths.has(path) && !normalizeEvmPayerAddress(claims.payer)) {
-        return c.json({ error: "Recovery token missing valid payer identity" }, 401);
+      const kvReplayKey = `recovery:used:${claims.txRef}`;
+      if (recoveryKv) {
+        const alreadyUsed = await recoveryKv.get(kvReplayKey, "text").catch(() => null);
+        if (alreadyUsed) {
+          recordRedeemedRef(claims.txRef);
+          return c.json(
+            { error: "Settlement recovery token has already been redeemed" },
+            409,
+          );
+        }
       }
 
-      if (claims.payer) {
-        c.set("x402Payer", claims.payer);
-      }
-      c.set("x402Settled", true);
+      inflightRecoveryRefs.add(claims.txRef);
+      try {
+        if (claims.payer) {
+          c.set("x402Payer", claims.payer);
+        }
+        c.set("x402Settled", true);
 
-      await next();
+        await next();
 
-      if (c.res && c.res.status < 500) {
-        recordRedeemedRef(claims.txRef);
+        if (c.res && c.res.status < 500) {
+          recordRedeemedRef(claims.txRef);
+          if (recoveryKv) {
+            await recoveryKv.put(kvReplayKey, "1", { expirationTtl: 900 }).catch(() => {});
+          }
+        }
+        return;
+      } finally {
+        inflightRecoveryRefs.delete(claims.txRef);
       }
-      return;
     }
 
     try {

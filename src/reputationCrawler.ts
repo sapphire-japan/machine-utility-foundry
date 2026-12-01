@@ -1,6 +1,7 @@
 import {
   assertSafePublicHttpsUrlAsync,
   readBoundedText,
+  parseAtomicTokenToUsd,
   type SsrfCheckOptions,
 } from "./security.js";
 import { canonicalHash } from "./engines/canonical.js";
@@ -13,7 +14,7 @@ import {
   type ReputationSnapshot,
 } from "./data/reputationSnapshot.js";
 
-export { detectWashTradeAnomaly };
+export { detectWashTradeAnomaly, parseAtomicTokenToUsd };
 
 /**
  * Hardened Autonomous x402 Ecosystem Reputation Crawler & Edge KV Store (v1.1.0).
@@ -30,32 +31,19 @@ export { detectWashTradeAnomaly };
  */
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
-const POLYGON_JPYC_LOWER = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const KV_LEDGER_KEY = "reputation:ledger:v1";
+const TRANSFER_EVENT_TOPIC0 =
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const DEFAULT_BASE_RPC_URLS = [
+  "https://mainnet.base.org",
+  "https://base-rpc.publicnode.com",
+];
 
 const CDP_FEED_BASE = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources";
 const CDP_SEARCH_BASE = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/search";
 const PAYAI_FEED_BASE = "https://facilitator.payai.network/discovery/resources";
 const SEARCH_ROTATION_TERMS = ["api", "search", "crypto", "agent", "data", "trust", "token", "web"];
-
-export function parseAtomicTokenToUsd(rawAmt: unknown, assetAddr: unknown): number | null {
-  if (rawAmt === undefined || rawAmt === null) return null;
-  const s = String(rawAmt).trim();
-  if (!/^\d{1,26}$/.test(s)) return null;
-  const assetLower = typeof assetAddr === "string" ? assetAddr.toLowerCase() : "";
-  if (assetLower === POLYGON_JPYC_LOWER) {
-    // 18-decimal JPYC -> approx USD at 155 JPY/USD (prevents 10^12x 6-decimal miscalculation!)
-    const jpy = Number(s) / 1e18;
-    return Number.isFinite(jpy) ? Number((jpy / 155).toFixed(6)) : null;
-  }
-  if (s.length > 15) {
-    // Generic 18-decimal ERC-20 safety fallback
-    const units18 = Number(s) / 1e18;
-    return Number.isFinite(units18) ? Number(units18.toFixed(6)) : null;
-  }
-  return Number((Number(s) / 1e6).toFixed(6));
-}
 
 const MAX_URL_KEY_LENGTH = 512;
 const MAX_STORED_ENDPOINTS = 500;
@@ -80,7 +68,7 @@ export interface ExtendedReputationSnapshot extends ReputationSnapshot {
 
 export interface KvNamespaceLike {
   get(key: string, type?: "text"): Promise<string | null>;
-  put(key: string, value: string): Promise<void>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
 export interface ReputationSweepOptions {
@@ -97,6 +85,7 @@ export interface ReputationSweepOptions {
 
 let memoryCachedSnapshot: ExtendedReputationSnapshot | null = null;
 let memoryCachedAtMs = 0;
+let inflightKvSnapshotLoad: Promise<ExtendedReputationSnapshot> | null = null;
 const MEMORY_CACHE_TTL_MS = 60_000;
 
 export function isSafeDictionaryKey(key: string): boolean {
@@ -150,6 +139,10 @@ export async function normalizeSafeCandidateUrl(
   }
 
   parsed.hash = "";
+  // Reject unresolved Express/OpenAPI route templates (`/:address`, `/{id}`)
+  if (/\/:[a-zA-Z_]|\{[a-zA-Z_]/.test(parsed.pathname) || /%7[bBdD]/.test(parsed.pathname)) {
+    return null;
+  }
   const host = parsed.hostname.toLowerCase();
   const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
   const key = `https://${host}${cleanPath}${parsed.search}`;
@@ -578,6 +571,8 @@ export async function executeReputationSweep(
       settledCalls30d,
       uniquePayers30d,
       washTradeSuspected,
+      verifiedPaidSuccessCount: existing?.verifiedPaidSuccessCount ?? 0,
+      postPaymentFailureCount: existing?.postPaymentFailureCount ?? 0,
       consecutiveFailures: r.valid402 ? 0 : (existing?.consecutiveFailures ?? 0) + 1,
       firstSeenUtc: existing?.firstSeenUtc ?? nowUtc,
       lastSeenUtc: nowUtc,
@@ -708,19 +703,27 @@ export async function loadLiveReputationSnapshot(
     return memoryCachedSnapshot;
   }
   if (kv) {
-    try {
-      const raw = await kv.get(KV_LEDGER_KEY, "text");
-      if (raw) {
-        const parsed = JSON.parse(raw) as ExtendedReputationSnapshot;
-        if (parsed && parsed.schemaVersion === 1 && typeof parsed.endpoints === "object") {
-          memoryCachedSnapshot = parsed;
-          memoryCachedAtMs = now;
-          return parsed;
+    if (!inflightKvSnapshotLoad) {
+      inflightKvSnapshotLoad = (async () => {
+        try {
+          const raw = await kv.get(KV_LEDGER_KEY, "text");
+          if (raw) {
+            const parsed = JSON.parse(raw) as ExtendedReputationSnapshot;
+            if (parsed && parsed.schemaVersion === 1 && typeof parsed.endpoints === "object") {
+              memoryCachedSnapshot = parsed;
+              memoryCachedAtMs = Date.now();
+              return parsed;
+            }
+          }
+        } catch {
+          // Fall back to static seed snapshot
+        } finally {
+          inflightKvSnapshotLoad = null;
         }
-      }
-    } catch {
-      // Fall back to static seed snapshot
+        return REPUTATION_SNAPSHOT;
+      })();
     }
+    return inflightKvSnapshotLoad;
   }
   return REPUTATION_SNAPSHOT;
 }
@@ -734,4 +737,282 @@ export async function saveLiveReputationSnapshot(
   if (kv) {
     await kv.put(KV_LEDGER_KEY, JSON.stringify(snapshot));
   }
+}
+
+export interface DeliveryFeedbackRequest {
+  targetUrl: string;
+  txHash: string;
+  outcome: "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+  httpStatus?: number;
+  failureReason?: string;
+}
+
+export interface DeliveryFeedbackResult {
+  recorded: boolean;
+  verifiedOnChain: boolean;
+  targetUrl: string;
+  txHash: string;
+  payerAddress: string | null;
+  merchantPayTo: string | null;
+  settledUsdc: number | null;
+  outcome: "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+  endpointPostPaymentFailures: number;
+  endpointVerifiedDeliveries: number;
+  snapshotSha256: string;
+  reason?: string;
+}
+
+interface EvmTxReceipt {
+  status?: string;
+  logs?: Array<{
+    address?: string;
+    topics?: string[];
+    data?: string;
+  }>;
+}
+
+async function fetchBaseTxReceipt(
+  txHash: string,
+  rpcUrls = DEFAULT_BASE_RPC_URLS,
+): Promise<EvmTxReceipt | null> {
+  for (const rpcUrl of rpcUrls) {
+    try {
+      const res = await fetchWithTimeout(
+        rpcUrl,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_getTransactionReceipt",
+            params: [txHash],
+          }),
+        },
+        3500,
+      );
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        continue;
+      }
+      const json = (await res.json()) as { result?: EvmTxReceipt | null };
+      if (json && json.result && typeof json.result === "object") {
+        return json.result;
+      }
+    } catch {
+      // try next RPC
+    }
+  }
+  return null;
+}
+
+/**
+ * Cryptographically Gated Post-Settlement Delivery & Slashing Loop:
+ *  - Verifies on Base Mainnet (`eth_getTransactionReceipt`) that `txHash` succeeded (`0x1`)
+ *    and transferred real Base Mainnet USDC (`from !== to`, defeating $0 self-loop wash votes)
+ *    directly to the target x402 endpoint's `payTo` merchant wallet.
+ *  - Enforces 1-txHash = 1-report idempotency in `REPUTATION_KV` (30d TTL).
+ *  - Gives autonomous agents an unforgeable way to slash "402-Honeypot" scammers who return
+ *    valid HTTP 402 challenges, collect USDC, and then return 500/empty responses.
+ */
+export async function recordVerifiedDeliveryOutcome(
+  req: DeliveryFeedbackRequest,
+  opts: {
+    foundryOrigin: string;
+    kv?: KvNamespaceLike;
+    rpcUrls?: string[];
+    ssrfOptions?: SsrfCheckOptions;
+  },
+): Promise<DeliveryFeedbackResult> {
+  const txHash = (req.txHash ?? "").trim().toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
+    throw new Error("txHash must be a valid 66-character 0x-prefixed Base Mainnet transaction hash");
+  }
+  if (req.outcome !== "DELIVERED_VALID" && req.outcome !== "POST_PAYMENT_FAILURE") {
+    throw new Error("outcome must be 'DELIVERED_VALID' or 'POST_PAYMENT_FAILURE'");
+  }
+
+  const foundryHost = new URL(opts.foundryOrigin).hostname.toLowerCase();
+  const norm = await normalizeSafeCandidateUrl(req.targetUrl, foundryHost, opts.ssrfOptions);
+  if (!norm) {
+    throw new Error("targetUrl must be a safe public https:// endpoint URL (no templates or private hosts)");
+  }
+
+  const txReplayKey = `delivery:tx:${txHash}`;
+  if (opts.kv) {
+    const seen = await opts.kv.get(txReplayKey, "text").catch(() => null);
+    if (seen) {
+      throw new Error("Transaction hash has already been recorded for delivery reputation");
+    }
+  }
+
+  const ledger = await loadLiveReputationSnapshot(opts.kv);
+  const existing = Object.hasOwn(ledger.endpoints, norm.key) ? ledger.endpoints[norm.key] : undefined;
+
+  let expectedPayTo = sanitizePayToAddress(existing?.payTo, existing?.network ?? "eip155:8453");
+  if (!expectedPayTo) {
+    // Probe live 402 header once to bind the endpoint's authoritative merchant wallet
+    const probed = await probeCandidate(
+      {
+        key: norm.key,
+        origin: norm.origin,
+        host: norm.host,
+        method: "POST",
+        catalogUsd: null,
+        catalogPayTo: null,
+        catalogNetwork: "eip155:8453",
+        settledCalls30d: null,
+        uniquePayers30d: null,
+      },
+      true,
+    );
+    expectedPayTo = probed.livePayTo;
+  }
+
+  if (!expectedPayTo || !/^0x[0-9a-fA-F]{40}$/.test(expectedPayTo)) {
+    throw new Error("Could not resolve a valid merchant payTo EVM address for targetUrl");
+  }
+
+  const receipt = await fetchBaseTxReceipt(txHash, opts.rpcUrls);
+  if (!receipt || receipt.status !== "0x1" || !Array.isArray(receipt.logs)) {
+    return {
+      recorded: false,
+      verifiedOnChain: false,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: null,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: null,
+      outcome: req.outcome,
+      endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: ledger.snapshotSha256,
+      reason: "On-chain Base Mainnet transaction receipt not found or reverted",
+    };
+  }
+
+  const targetPayToLower = expectedPayTo.toLowerCase();
+  let matchedFrom: string | null = null;
+  let matchedAtomic = 0n;
+
+  for (const log of receipt.logs) {
+    if ((log.address ?? "").toLowerCase() !== OFFICIAL_BASE_USDC) continue;
+    const topics = Array.isArray(log.topics) ? log.topics : [];
+    if (topics.length < 3 || (topics[0] ?? "").toLowerCase() !== TRANSFER_EVENT_TOPIC0) continue;
+    const fromAddr = "0x" + topics[1]!.slice(-40).toLowerCase();
+    const toAddr = "0x" + topics[2]!.slice(-40).toLowerCase();
+    if (toAddr !== targetPayToLower) continue;
+    if (fromAddr === toAddr || fromAddr === ZERO_ADDRESS) {
+      return {
+        recorded: false,
+        verifiedOnChain: false,
+        targetUrl: norm.key,
+        txHash,
+        payerAddress: fromAddr,
+        merchantPayTo: expectedPayTo,
+        settledUsdc: 0,
+        outcome: req.outcome,
+        endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
+        endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
+        snapshotSha256: ledger.snapshotSha256,
+        reason: "Self-loop transfer (payer === payTo) rejected by anti-wash policy",
+      };
+    }
+    const val = log.data && /^0x[0-9a-fA-F]+$/.test(log.data) ? BigInt(log.data) : 0n;
+    if (val > 0n) {
+      matchedFrom = fromAddr;
+      matchedAtomic += val;
+    }
+  }
+
+  if (!matchedFrom || matchedAtomic <= 0n) {
+    return {
+      recorded: false,
+      verifiedOnChain: false,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: null,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: null,
+      outcome: req.outcome,
+      endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: ledger.snapshotSha256,
+      reason: "No Base Mainnet USDC Transfer to target endpoint payTo wallet found in transaction",
+    };
+  }
+
+  const settledUsdc = Number((Number(matchedAtomic) / 1_000_000).toFixed(6));
+  const nowUtc = new Date().toISOString();
+  const nextEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+  for (const [k, v] of Object.entries(ledger.endpoints ?? {})) {
+    if (isSafeDictionaryKey(k)) nextEndpoints[k] = { ...v };
+  }
+
+  const cur = nextEndpoints[norm.key] ?? {
+    url: norm.key,
+    origin: norm.origin,
+    method: "POST",
+    payTo: expectedPayTo,
+    network: "eip155:8453",
+    observations: 1,
+    valid402Count: 1,
+    officialBaseUsdcCount: 1,
+    emaLatencyMs: 250,
+    catalogUsd: settledUsdc,
+    lastLiveUsd: settledUsdc,
+    minLiveUsd: settledUsdc,
+    maxLiveUsd: settledUsdc,
+    baitAndSwitchCount: 0,
+    consecutiveFailures: 0,
+    firstSeenUtc: nowUtc,
+    lastSeenUtc: nowUtc,
+  };
+
+  cur.verifiedPaidSuccessCount =
+    (cur.verifiedPaidSuccessCount ?? 0) + (req.outcome === "DELIVERED_VALID" ? 1 : 0);
+  cur.postPaymentFailureCount =
+    (cur.postPaymentFailureCount ?? 0) + (req.outcome === "POST_PAYMENT_FAILURE" ? 1 : 0);
+  cur.lastSeenUtc = nowUtc;
+  nextEndpoints[norm.key] = cur;
+
+  const endpointCount = Object.keys(nextEndpoints).length;
+  const { sha256: snapshotSha256 } = await canonicalHash({
+    schemaVersion: 1,
+    updatedAtUtc: nowUtc,
+    totalSweeps: ledger.totalSweeps,
+    totalObservationsCum: ledger.totalObservationsCum + 1,
+    endpointCount,
+    walletCount: ledger.walletCount,
+    endpoints: nextEndpoints,
+    wallets: ledger.wallets,
+  });
+
+  const updated: ExtendedReputationSnapshot = {
+    ...ledger,
+    updatedAtUtc: nowUtc,
+    totalObservationsCum: ledger.totalObservationsCum + 1,
+    endpointCount,
+    snapshotSha256,
+    endpoints: nextEndpoints,
+  };
+
+  if (opts.kv) {
+    await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
+  }
+  await saveLiveReputationSnapshot(opts.kv, updated);
+
+  return {
+    recorded: true,
+    verifiedOnChain: true,
+    targetUrl: norm.key,
+    txHash,
+    payerAddress: matchedFrom,
+    merchantPayTo: expectedPayTo,
+    settledUsdc,
+    outcome: req.outcome,
+    endpointPostPaymentFailures: cur.postPaymentFailureCount ?? 0,
+    endpointVerifiedDeliveries: cur.verifiedPaidSuccessCount ?? 0,
+    snapshotSha256,
+  };
 }

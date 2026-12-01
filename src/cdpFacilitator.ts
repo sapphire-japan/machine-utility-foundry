@@ -84,10 +84,31 @@ function randomHexNonce(byteLength = 16): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function importCdpSigningKey(
+const cdpKeyCache = new Map<string, Promise<{ key: CryptoKey; alg: "EdDSA" | "ES256" }>>();
+
+function hasEd25519Oid(der: Uint8Array): boolean {
+  // OID 1.3.101.112 = 06 03 2b 65 70
+  for (let i = 0; i + 4 < Math.min(der.length, 32); i++) {
+    if (
+      der[i] === 0x06 &&
+      der[i + 1] === 0x03 &&
+      der[i + 2] === 0x2b &&
+      der[i + 3] === 0x65 &&
+      der[i + 4] === 0x70
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function importCdpSigningKeyUncached(
   rawSecret: string,
 ): Promise<{ key: CryptoKey; alg: "EdDSA" | "ES256" }> {
-  const normalized = rawSecret.replace(/\\n/g, "\n").trim();
+  const normalized = rawSecret
+    .replace(/\\n/g, "\n")
+    .replace(/-----BEGIN EC PARAMETERS-----[\s\S]*?-----END EC PARAMETERS-----/g, "")
+    .trim();
 
   if (normalized.includes("BEGIN EC PRIVATE KEY")) {
     const b64Body = normalized
@@ -110,6 +131,12 @@ async function importCdpSigningKey(
       .replace(/-----BEGIN PRIVATE KEY-----/g, "")
       .replace(/-----END PRIVATE KEY-----/g, "");
     const pkcs8Bytes = base64ToBytes(b64Body);
+    if (hasEd25519Oid(pkcs8Bytes)) {
+      const key = await crypto.subtle.importKey("pkcs8", pkcs8Bytes, { name: "Ed25519" }, false, [
+        "sign",
+      ]);
+      return { key, alg: "EdDSA" };
+    }
     const key = await crypto.subtle.importKey(
       "pkcs8",
       pkcs8Bytes,
@@ -124,7 +151,7 @@ async function importCdpSigningKey(
   const rawBytes = base64ToBytes(normalized);
   if (rawBytes.length !== 32 && rawBytes.length !== 64) {
     throw new Error(
-      `Unsupported CDP_API_KEY_SECRET length (${rawBytes.length} bytes); expected 32/64-byte Base64 Ed25519 key or EC PEM.`,
+      "Unsupported CDP_API_KEY_SECRET format; expected 32/64-byte Base64 Ed25519 key or EC/Ed25519 PEM.",
     );
   }
   const seed32 = rawBytes.subarray(0, 32);
@@ -134,6 +161,21 @@ async function importCdpSigningKey(
 
   const key = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
   return { key, alg: "EdDSA" };
+}
+
+async function importCdpSigningKey(
+  rawSecret: string,
+): Promise<{ key: CryptoKey; alg: "EdDSA" | "ES256" }> {
+  let cached = cdpKeyCache.get(rawSecret);
+  if (!cached) {
+    if (cdpKeyCache.size >= 8) cdpKeyCache.clear();
+    cached = importCdpSigningKeyUncached(rawSecret).catch((err) => {
+      cdpKeyCache.delete(rawSecret);
+      throw err;
+    });
+    cdpKeyCache.set(rawSecret, cached);
+  }
+  return cached;
 }
 
 export async function generateCdpJwt(params: {
@@ -249,8 +291,13 @@ export function buildFacilitatorConfig(opts: {
  */
 export function usdPriceToJpycAtomic18(priceStr: string, usdJpyRate = 155): string {
   const clean = priceStr.replace(/^\$/, "").trim();
+  if (!/^\d+(?:\.\d+)?$/.test(clean)) {
+    throw new Error(`Invalid USD price configuration: "${priceStr}"`);
+  }
   const usd = Number(clean);
-  if (!Number.isFinite(usd) || usd <= 0) return "1000000000000000000";
+  if (!Number.isFinite(usd) || usd <= 0 || usd > 1_000_000 || !Number.isFinite(usdJpyRate) || usdJpyRate <= 0) {
+    throw new Error(`Out-of-range USD/JPY price conversion: "${priceStr}"`);
+  }
   // Round up to integer yen (min 1 JPY) so micro-prices ($0.005 -> 1 JPY, $0.01 -> 2 JPY, $0.015 -> 3 JPY) are clean
   const yenInt = Math.max(1, Math.ceil(usd * usdJpyRate - 1e-9));
   return (BigInt(yenInt) * 1_000_000_000_000_000_000n).toString();

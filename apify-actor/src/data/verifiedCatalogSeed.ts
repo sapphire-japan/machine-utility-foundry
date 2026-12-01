@@ -156,20 +156,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "lastCalledAtUtc": "2026-11-30T00:01:18.64Z"
   },
   {
-    "url": "https://api.onesource.io/deepstate/v1/book/:book",
-    "origin": "https://api.onesource.io",
-    "host": "api.onesource.io",
-    "method": "GET",
-    "network": "eip155:8453",
-    "payTo": "0x52E29e0d2Aa49bfBfC548C0A9F2196F4aa51f3ea",
-    "priceUsd": 0.005,
-    "description": "Deepstate, the on-chain order-book exchange on Robinhood Chain. Order-book snapshot for a market, bids descending and asks ascending, with live resting size per level.",
-    "tags": [],
-    "settledCalls30d": 433,
-    "uniquePayers30d": 257,
-    "lastCalledAtUtc": "2026-11-13T04:05:14.523Z"
-  },
-  {
     "url": "https://api.loyalspark.online/x402-gateway/recipient-mcp-tools/prepare_loyalty_token_transfer",
     "origin": "https://api.loyalspark.online",
     "host": "api.loyalspark.online",
@@ -278,26 +264,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "lastCalledAtUtc": "2026-11-30T00:03:25.08Z"
   },
   {
-    "url": "https://x402.telnyx.com/v1/chat/completions/_t/deepseek-v4.1-flash",
-    "origin": "https://x402.telnyx.com",
-    "host": "x402.telnyx.com",
-    "method": "POST",
-    "network": "eip155:8453",
-    "payTo": "0x19a78B27a28eD93C3c914878bde7f2f843AfAEa8",
-    "priceUsd": 0.002,
-    "description": "Chat completions via Telnyx Inference (deepseek-ai/DeepSeek-V4.1-Flash-1017). OpenAI-compatible. Up to $0.013389 USDC per call, quoted to your request (input + max_tokens at list r",
-    "tags": [
-      "ai",
-      "llm",
-      "chat-completions",
-      "openai-compatible",
-      "telnyx"
-    ],
-    "settledCalls30d": 723,
-    "uniquePayers30d": 51,
-    "lastCalledAtUtc": "2026-11-30T00:04:49.835Z"
-  },
-  {
     "url": "https://api.loyalspark.online/x402-gateway/mcp-tools/use_voucher",
     "origin": "https://api.loyalspark.online",
     "host": "api.loyalspark.online",
@@ -329,26 +295,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "settledCalls30d": 691,
     "uniquePayers30d": 45,
     "lastCalledAtUtc": "2026-11-29T02:11:57.976Z"
-  },
-  {
-    "url": "https://cheaptokens.ai/api/buy",
-    "origin": "https://cheaptokens.ai",
-    "host": "cheaptokens.ai",
-    "method": "POST",
-    "network": "eip155:8453",
-    "payTo": "0x213c8d7434E2ae7AA1C392767c5120778D413215",
-    "priceUsd": 1,
-    "description": "OpenAI-compatible LLM inference and chat completions via discounted Venice API credits. Pay USDC to receive a live Venice.ai API key for /api/v1 models, chat, images, audio, video,",
-    "tags": [
-      "inference",
-      "llm",
-      "openai",
-      "chat-completions",
-      "ai"
-    ],
-    "settledCalls30d": 758,
-    "uniquePayers30d": 41,
-    "lastCalledAtUtc": "2026-11-29T22:33:17.752Z"
   },
   {
     "url": "https://api.nansen.ai/api/v1/profiler/address/current-balance",
@@ -497,22 +443,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "settledCalls30d": 227,
     "uniquePayers30d": 47,
     "lastCalledAtUtc": "2026-11-28T22:33:57.498Z"
-  },
-  {
-    "url": "https://stableupload.dev/api/upload",
-    "origin": "https://stableupload.dev",
-    "host": "stableupload.dev",
-    "method": "POST",
-    "network": "eip155:8453",
-    "payTo": "0x06dFF3c8380b5D1799874adA903fc3422882FD6f",
-    "priceUsd": 0.005,
-    "description": "Buy an upload slot. Agent uploads file via returned URL.",
-    "tags": [
-      "upload"
-    ],
-    "settledCalls30d": 799,
-    "uniquePayers30d": 31,
-    "lastCalledAtUtc": "2026-11-29T03:53:56.405Z"
   },
   {
     "url": "https://api.loyalspark.online/x402-gateway/recipient-mcp-tools/get_recipient_profile",
@@ -1070,7 +1000,7 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "network": "eip155:8453",
     "payTo": "0x7B53524d5c5D29EfB8C1d128C56F62FE38Cd9476",
     "priceUsd": 0.001,
-    "description": "START HERE — the cheapest answer we sell ($0.001) and the call most agents make first. Is crypto risk-on right now? Whether the BTC 200-day master gate is open or closed, the LONG/",
+    "description": "Crypto risk-on regime indicator: whether the BTC 200-day master gate is open or closed.",
     "tags": [],
     "settledCalls30d": 100,
     "uniquePayers30d": 25,
@@ -2353,24 +2283,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "lastCalledAtUtc": "2026-11-29T23:14:18.199Z"
   },
   {
-    "url": "https://laso.finance/get-card",
-    "origin": "https://laso.finance",
-    "host": "laso.finance",
-    "method": "GET",
-    "network": "eip155:8453",
-    "payTo": "0x3291e96b3bff7ed56e3ca8364273c5b4654b2b37",
-    "priceUsd": 5,
-    "description": "Get a prepaid card for use inside the United States",
-    "tags": [
-      "prepaid-card",
-      "usa",
-      "spending"
-    ],
-    "settledCalls30d": 27,
-    "uniquePayers30d": 23,
-    "lastCalledAtUtc": "2026-11-29T17:03:07.807Z"
-  },
-  {
     "url": "https://x402.apidirect.io/v1/twitter/posts",
     "origin": "https://x402.apidirect.io",
     "host": "x402.apidirect.io",
@@ -2801,25 +2713,6 @@ export const VERIFIED_CATALOG_SEED: readonly VerifiedCatalogEntry[] = [
     "settledCalls30d": 53,
     "uniquePayers30d": 14,
     "lastCalledAtUtc": "2026-11-29T04:16:23.997Z"
-  },
-  {
-    "url": "https://pro-api.coingecko.com/api/v3/x402/onchain/simple/networks/:network/token_price/:addresses",
-    "origin": "https://pro-api.coingecko.com",
-    "host": "pro-api.coingecko.com",
-    "method": "GET",
-    "network": "eip155:8453",
-    "payTo": "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784",
-    "priceUsd": 0.005,
-    "description": "Query onchain DEX token price & market data based on the provided token contract addresses on a network.",
-    "tags": [
-      "crypto",
-      "prices",
-      "market-data",
-      "defi"
-    ],
-    "settledCalls30d": 142,
-    "uniquePayers30d": 9,
-    "lastCalledAtUtc": "2026-11-27T06:29:12.236Z"
   },
   {
     "url": "https://aptu.dev/v1/btc-regime",

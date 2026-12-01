@@ -34,8 +34,14 @@ export function stripDollar(price: string): string {
 }
 
 export function usdPriceToAtomic(price: string): string {
-  const numeric = Number(stripDollar(price));
-  if (!Number.isFinite(numeric) || numeric < 0) return "0";
+  const clean = stripDollar(price);
+  if (!/^\d+(?:\.\d+)?$/.test(clean)) {
+    throw new Error(`Invalid USD price configuration: "${price}"`);
+  }
+  const numeric = Number(clean);
+  if (!Number.isFinite(numeric) || numeric < 0 || numeric > 1_000_000) {
+    throw new Error(`Out-of-range USD price configuration: "${price}"`);
+  }
   return String(Math.round(numeric * 1_000_000));
 }
 
@@ -520,7 +526,35 @@ export const SHARED_OUTPUT_SCHEMAS = {
         },
       },
       recommendationSha256: { type: "string" },
+      cryptographicAttestation: { type: "object" },
       evaluatedAtUtc: { type: "string", format: "date-time" },
+    },
+  },
+  deliveryFeedback: {
+    type: "object",
+    required: [
+      "recorded",
+      "verifiedOnChain",
+      "targetUrl",
+      "txHash",
+      "outcome",
+      "endpointPostPaymentFailures",
+      "endpointVerifiedDeliveries",
+      "snapshotSha256",
+    ],
+    properties: {
+      recorded: { type: "boolean" },
+      verifiedOnChain: { type: "boolean" },
+      targetUrl: { type: "string" },
+      txHash: { type: "string" },
+      payerAddress: { type: ["string", "null"] },
+      merchantPayTo: { type: ["string", "null"] },
+      settledUsdc: { type: ["number", "null"] },
+      outcome: { type: "string", enum: ["DELIVERED_VALID", "POST_PAYMENT_FAILURE"] },
+      endpointPostPaymentFailures: { type: "integer" },
+      endpointVerifiedDeliveries: { type: "integer" },
+      snapshotSha256: { type: "string" },
+      reason: { type: "string" },
     },
   },
 } as const;
@@ -588,16 +622,19 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     x402Version: 2,
     name: "machine-utility-foundry",
     description:
-      "6 pre-settled x402 services + 2 free verification endpoints for autonomous AI agents: ICP payer-isolated shared budget guard, ICP-anchored x402 counterparty reputation oracle, Base Mainnet EVM preflight safety gate, tamper-proof IC Mainnet attestations, and $ref-resolving OpenAPI breaking-change auditing.",
+      "7 pre-settled x402 services + 4 free verification & post-payment slashing endpoints for autonomous AI agents: neutral wash-filtered x402 recommender, ICP payer-isolated shared budget guard, Ed25519-signed & ICP-anchored x402 counterparty reputation oracle with on-chain delivery slashing, Base Mainnet EVM preflight safety gate, IC Mainnet attestations, and OpenAPI breaking-change auditing.",
     network: cfg.network,
     facilitator: cfg.facilitatorUrl,
     payTo: cfg.payTo,
+    jwks: `${cfg.origin}/.well-known/jwks.json`,
     openapi: `${cfg.origin}/openapi.json`,
     mcp: `${cfg.origin}/mcp`,
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
       `GET ${cfg.origin}/v1/x402/recommend-preview?need={task}`,
       `GET ${cfg.origin}/v1/verify/{receiptId}`,
+      `POST ${cfg.origin}/v1/oracle/delivery-feedback`,
+      `GET ${cfg.origin}/.well-known/jwks.json`,
     ],
     resources: services.map((s) => `${s.method} ${s.path}`),
     services,
@@ -642,10 +679,10 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.1.2 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.1.2",
+      title: "Machine Utility Foundry v1.2.0 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.2.0",
       description:
-        "7 hardened, pre-settled x402 services + 3 free discovery/verification endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
+        "7 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
         name: "Machine Utility Foundry",
         url: cfg.origin,
@@ -761,6 +798,34 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
               content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.verifyReceipt } },
             },
             "404": { description: "Receipt not found" },
+          },
+        },
+      },
+      "/v1/oracle/delivery-feedback": {
+        post: {
+          operationId: "reportVerifiedX402DeliveryOutcome",
+          summary: "[FREE, On-Chain Tx Verified] Report post-payment x402 delivery success or 402-honeypot failure with Base Mainnet txHash proof",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["targetUrl", "txHash", "outcome"],
+                  properties: {
+                    targetUrl: { type: "string", format: "uri", maxLength: 512 },
+                    txHash: { type: "string", pattern: "^0x[a-fA-F0-9]{64}$" },
+                    outcome: { type: "string", enum: ["DELIVERED_VALID", "POST_PAYMENT_FAILURE"] },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "On-chain verified delivery reputation update & updated ledger digest",
+              content: { "application/json": { schema: SHARED_OUTPUT_SCHEMAS.deliveryFeedback } },
+            },
           },
         },
       },
@@ -975,10 +1040,10 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     name: "io.github.sapphire-japan/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.1.2 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.1.2",
+    title: "Machine Utility Foundry v1.2.0 (x402 + ICP Trust & Stateful Oracles)",
+    version: "1.2.0",
     description:
-      "3 free discovery/verification tools + 7 pre-settled x402 services: wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
+      "4 free discovery/verification/feedback tools + 7 pre-settled x402 services: wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
     websiteUrl: cfg.origin,
     iconUrl: `${cfg.origin}/favicon.ico`,
     authentication: { required: false },
@@ -991,6 +1056,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
     ],
     extensions: {
       x402Manifest: `${cfg.origin}/.well-known/x402`,
+      jwks: `${cfg.origin}/.well-known/jwks.json`,
       openapi: `${cfg.origin}/openapi.json`,
       reputationStats: `${cfg.origin}/v1/oracle/reputation-stats`,
       recommendPreview: `${cfg.origin}/v1/x402/recommend-preview?need=web+search`,
@@ -1000,14 +1066,15 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.1.2)",
+    "# Machine Utility Foundry (v1.2.0)",
     "",
-    "> 3 free discovery/verification endpoints + 7 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
+    "> 4 free discovery/verification/feedback endpoints + 7 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
     `- Payment Protocol: x402 v2 (exact USDC on ${cfg.network}, asset ${BASE_USDC_ASSET}, payTo ${cfg.payTo})`,
     `- OpenAPI 3.1 Spec (full input/output schemas): ${cfg.origin}/openapi.json`,
+    `- Public Ed25519 Verdict JWKS: ${cfg.origin}/.well-known/jwks.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
-    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (3 free tools + 7 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
+    `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (4 free tools + 7 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
     "",
     "## Free Endpoints (No Payment Required — Test Immediately)",
     `- GET ${cfg.origin}/v1/oracle/reputation-stats - Live x402 ecosystem reputation ledger stats, wash-trade counts, sample healthy endpoints, & IC Mainnet anchor receipt`,

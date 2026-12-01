@@ -1,5 +1,5 @@
 import { canonicalHash, sha256Hex } from "./canonical.js";
-import { hmacSha256Hex } from "../security.js";
+import { hmacSha256Hex, sanitizeUpstreamErrorMessage } from "../security.js";
 
 /**
  * Hardened Gen-3 Stateful Multi-Agent Shared Budget & Nonce Replay Guard (v1.0.1).
@@ -128,7 +128,7 @@ export async function enforceStatefulBudgetGuard(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`ICP Budget Guard failed (${res.status}): ${errText.slice(0, 200)}`);
+    throw new Error(`ICP Budget Guard failed (${res.status}): ${sanitizeUpstreamErrorMessage(errText)}`);
   }
 
   const data = (await res.json()) as {

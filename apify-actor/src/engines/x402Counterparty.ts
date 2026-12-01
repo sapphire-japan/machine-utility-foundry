@@ -2,6 +2,9 @@ import {
   assertSafePublicHttpsUrlAsync,
   readBoundedText,
   PayloadLimitError,
+  parseAtomicTokenToUsd,
+  signFoundryVerdictDigest,
+  type CryptographicVerdictAttestation,
   type SsrfCheckOptions,
 } from "../security.js";
 import { canonicalHash } from "./canonical.js";
@@ -21,6 +24,7 @@ import {
  */
 
 const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const OFFICIAL_POLYGON_JPYC = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 export interface CounterpartyProbeRequest {
@@ -52,6 +56,8 @@ export interface HistoricalReputationSummary {
   settledCalls30d: number | null;
   uniquePayers30d: number | null;
   washTradeSuspected: boolean;
+  verifiedPaidSuccessCount: number;
+  postPaymentFailureCount: number;
   merchantWalletEndpoints: number;
   merchantHealthyRate: number | null;
   ledgerProof: {
@@ -84,12 +90,14 @@ export interface CounterpartyProbeResult {
   historicalReputation: HistoricalReputationSummary;
   findings: CounterpartyFinding[];
   probeSha256: string;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
   probedAtUtc: string;
 }
 
 export interface CounterpartyOracleOptions extends SsrfCheckOptions {
   publicOrigin?: string;
   snapshotOverride?: ReputationSnapshot;
+  signingSecret?: string;
 }
 
 export function normalizeEndpointLookupKey(rawUrl: string): string {
@@ -161,6 +169,8 @@ function buildEmptyHistorical(
     settledCalls30d: null,
     uniquePayers30d: null,
     washTradeSuspected: false,
+    verifiedPaidSuccessCount: 0,
+    postPaymentFailureCount: 0,
     merchantWalletEndpoints: 0,
     merchantHealthyRate: null,
     ledgerProof: {
@@ -196,6 +206,14 @@ export async function probeX402Counterparty(
       verdict: "DO_NOT_PAY",
       findings,
     });
+    const originBase = (
+      options?.publicOrigin || "https://machine-utility-foundry.meritoriousmatrix00.workers.dev"
+    ).replace(/\/+$/, "");
+    const cryptographicAttestation = await signFoundryVerdictDigest(
+      sha256,
+      originBase,
+      options?.signingSecret,
+    );
     return {
       verdict: "DO_NOT_PAY",
       trustScore: 0,
@@ -216,6 +234,7 @@ export async function probeX402Counterparty(
       historicalReputation: historical,
       findings,
       probeSha256: sha256,
+      cryptographicAttestation,
       probedAtUtc,
     };
   }
@@ -385,6 +404,16 @@ export async function probeX402Counterparty(
               message: `Asset "${String(asset)}" is NOT official Base USDC (${OFFICIAL_BASE_USDC})`,
             });
           }
+        } else if (
+          network === "eip155:137" &&
+          asset?.toLowerCase() === OFFICIAL_POLYGON_JPYC
+        ) {
+          score += 15;
+          findings.push({
+            code: "OFFICIAL_POLYGON_JPYC",
+            severity: "INFO",
+            message: "Endpoint settles in official 18-decimal Polygon Mainnet JPYC",
+          });
         } else if (network) {
           score += 5;
           findings.push({
@@ -395,14 +424,18 @@ export async function probeX402Counterparty(
         }
 
         if (amountAtomic && /^\d+$/.test(amountAtomic)) {
-          estimatedUsd = Number((Number(amountAtomic) / 1_000_000).toFixed(6));
-          if (typeof req.maxAcceptableUsd === "number" && estimatedUsd > req.maxAcceptableUsd) {
+          estimatedUsd = parseAtomicTokenToUsd(amountAtomic, asset);
+          if (
+            estimatedUsd !== null &&
+            typeof req.maxAcceptableUsd === "number" &&
+            estimatedUsd > req.maxAcceptableUsd
+          ) {
             findings.push({
               code: "PRICE_EXCEEDS_MAX",
               severity: "CRITICAL",
               message: `Quoted price ($${estimatedUsd}) exceeds maxAcceptableUsd ($${req.maxAcceptableUsd})`,
             });
-          } else {
+          } else if (estimatedUsd !== null) {
             score += 5;
           }
         }
@@ -472,6 +505,18 @@ export async function probeX402Counterparty(
     historical.settledCalls30d = epHistory.settledCalls30d ?? null;
     historical.uniquePayers30d = epHistory.uniquePayers30d ?? null;
     historical.washTradeSuspected = Boolean(epHistory.washTradeSuspected);
+    historical.verifiedPaidSuccessCount = epHistory.verifiedPaidSuccessCount ?? 0;
+    historical.postPaymentFailureCount = epHistory.postPaymentFailureCount ?? 0;
+
+    if (historical.postPaymentFailureCount > 0) {
+      findings.push({
+        code: "POST_SETTLEMENT_DELIVERY_FRAUD",
+        severity: "CRITICAL",
+        message: `Endpoint has ${historical.postPaymentFailureCount} on-chain verified post-payment delivery failure(s) (402 honeypot risk)`,
+      });
+    } else if (historical.verifiedPaidSuccessCount > 0) {
+      score += 5;
+    }
 
     if (historical.washTradeSuspected) {
       score -= 20;
@@ -595,6 +640,15 @@ export async function probeX402Counterparty(
     probedAtUtc,
   });
 
+  const originBase = (
+    options?.publicOrigin || "https://machine-utility-foundry.meritoriousmatrix00.workers.dev"
+  ).replace(/\/+$/, "");
+  const cryptographicAttestation = await signFoundryVerdictDigest(
+    probeSha256,
+    originBase,
+    options?.signingSecret,
+  );
+
   return {
     verdict,
     trustScore: finalScore,
@@ -615,6 +669,7 @@ export async function probeX402Counterparty(
     historicalReputation: historical,
     findings,
     probeSha256,
+    cryptographicAttestation,
     probedAtUtc,
   };
 }

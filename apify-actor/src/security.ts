@@ -158,14 +158,15 @@ export async function readBoundedJson<T = unknown>(
  * user-supplied JSON Schema regex patterns and blocks remote $ref SSRF.
  */
 export function hasRedosRisk(pattern: string): boolean {
-  if (pattern.length > 256) return true;
-  // Reject backreferences (\1..\9) which are non-regular and exponential
-  if (/\\[1-9]/.test(pattern)) return true;
+  if (pattern.length > 128) return true;
+  // Reject backreferences (\1..\9) and lookbehind assertions
+  if (/\\[1-9]/.test(pattern) || /\(\?<[=!]/.test(pattern)) return true;
 
-  // Track group stack: whether each open '(' group contains an inner quantifier
-  const groupHasQuantifier: boolean[] = [];
+  // Track group stack: inner quantifiers AND alternations (blocks `(a|a)+`, `(a?){25}`, `(a+)+`)
+  const groupStack: Array<{ quantified: boolean; hasAlt: boolean }> = [];
   let escaped = false;
   let inCharClass = false;
+  let unboundedQuantifiers = 0;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
@@ -186,24 +187,45 @@ export function hasRedosRisk(pattern: string): boolean {
       continue;
     }
     if (ch === "(") {
-      groupHasQuantifier.push(false);
+      groupStack.push({ quantified: false, hasAlt: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasAlt = true;
+      }
       continue;
     }
     if (ch === ")") {
-      const innerQuantified = groupHasQuantifier.pop() ?? false;
+      const top = groupStack.pop() ?? { quantified: false, hasAlt: false };
       const next = pattern[i + 1];
-      const groupIsQuantified = next === "+" || next === "*" || next === "{";
-      if (innerQuantified && groupIsQuantified) {
-        return true; // Nested quantifier e.g. (a+)+, (.*a){2,}, ([a-z]+)*
+      const groupIsRepeated = next === "+" || next === "*" || next === "{";
+      const groupIsOptional = next === "?";
+      if (groupIsRepeated && (top.quantified || top.hasAlt)) {
+        return true;
       }
-      if (groupIsQuantified && groupHasQuantifier.length > 0) {
-        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      if ((groupIsRepeated || groupIsOptional || top.quantified) && groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.quantified = true;
+      }
+      if (top.hasAlt && groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasAlt = true;
       }
       continue;
     }
-    if (ch === "+" || ch === "*" || ch === "{") {
-      if (groupHasQuantifier.length > 0) {
-        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+    if (ch === "+" || ch === "*" || ch === "{" || ch === "?") {
+      if (ch === "+" || ch === "*") {
+        unboundedQuantifiers += 1;
+      } else if (ch === "{") {
+        const closeBrace = pattern.indexOf("}", i);
+        if (closeBrace > i && pattern.slice(i, closeBrace).includes(",")) {
+          unboundedQuantifiers += 1;
+        }
+      }
+      if (unboundedQuantifiers > 4) {
+        return true; // Blocks polynomial multi-wildcard ReDoS e.g. `.*\s*.*\s*.*!`
+      }
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.quantified = true;
       }
     }
   }
@@ -398,6 +420,8 @@ export function isPrivateOrReservedIp(rawHostOrIp: string): boolean {
     if (ip.startsWith("ff")) return true; // ff00::/8 multicast
     if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return true; // documentation
     if (ip.startsWith("64:ff9b:")) return true; // NAT64 translation prefix
+    if (ip.startsWith("2002:")) return true; // 6to4 tunneling prefix
+    if (ip.startsWith("100::") || ip.startsWith("0100:")) return true; // RFC 6666 discard prefix
 
     // IPv4-mapped IPv6: ::ffff:a.b.c.d or ::ffff:7f00:1
     const mappedPrefix = "::ffff:";
@@ -440,10 +464,218 @@ const BLOCKED_DOMAIN_PATTERNS: RegExp[] = [
   /\.lvh\.me$/i,
   // Block all Internet Computer & Caffeine gateway domains (prevents probing canisters)
   /(?:^|\.)icp0\.io$/i,
+  /(?:^|\.)icp-api\.io$/i,
   /(?:^|\.)ic0\.app$/i,
   /(?:^|\.)caffeine\.xyz$/i,
   /(?:^|\.)caffeine\.ai$/i,
 ];
+
+/**
+ * Scrubs raw ICP canister principal IDs and gateway hostnames from upstream error strings
+ * so rotated secret canister URLs can never leak via 502 error messages.
+ */
+export function sanitizeUpstreamErrorMessage(raw: string, maxLen = 160): string {
+  return raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted-url]")
+    .replace(/\b[a-z0-9]{5}(?:-[a-z0-9]{5}){3,4}-cai\b/gi, "[redacted-canister]")
+    .replace(/\b[a-z0-9-]+(?:\.raw)?\.(?:icp0\.io|icp-api\.io|ic0\.app|caffeine\.xyz|caffeine\.ai)\b/gi, "[redacted-host]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+const KNOWN_6_DECIMAL_USD_ASSETS = new Set([
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", // Base Mainnet USDC
+  "0x036cbd53842c5426634e7929541ec2318f3dcf7e", // Base Sepolia USDC
+  "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // Ethereum Mainnet USDC
+  "0xdac17f958d2ee523a2206206994597c13d831ec7", // Ethereum Mainnet USDT
+  "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", // Polygon Mainnet USDC
+  "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", // Polygon USDC.e
+  "0xaf88d065e77c8cc2239327c5edb3a432268e5831", // Arbitrum One USDC
+  "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", // Arbitrum USDT0
+  "0x0b2c639c533813f4aa9d7837caf62653d097ff85", // Optimism USDC
+  "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e", // Avalanche USDC
+  "epjfwdd5aufqssqem2qn1xzybapc8g4weggkzwytdt1v", // Solana Mainnet USDC
+  "es9vmfrzacermjfrf4h2fyd4kconky11mcce8benwnyb", // Solana Mainnet USDT
+]);
+
+const KNOWN_18_DECIMAL_USD_ASSETS = new Set([
+  "0x6b175474e89094c44da98b954eedeac495271d0f", // Ethereum DAI
+  "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", // Polygon DAI
+  "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1", // Arbitrum/OP DAI
+  "0x55d398326f99059ff775485246999027b3197955", // BSC USDT (18d)
+  "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", // BSC USDC (18d)
+  "0xd74f5255d557944cf7dd0e45ff521520002d5748", // Arbitrum Sperax USDs (18d)
+  "0xfafddbb3fc7688494971a79cc65dca3ef82079e7", // MegaETH MegaUSD (18d)
+  "0xdd468a1ddc392dcdbef6db6e34e89aa338f9f186", // Mezo mUSD (18d)
+]);
+
+const POLYGON_JPYC_LOWER = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
+
+function scaleAtomicBigIntToFloat(atomic: bigint, decimals: number): number | null {
+  const divisor = 10n ** BigInt(decimals);
+  const whole = atomic / divisor;
+  if (whole > 1_000_000_000_000n) return 1_000_000_000_000;
+  const microFrac = ((atomic % divisor) * 1_000_000n) / divisor;
+  return Number(whole) + Number(microFrac) / 1_000_000;
+}
+
+/**
+ * Single Source of Truth (SSOT) whitelist-based atomic token -> USD converter.
+ * Never guesses 18 decimals from string length (defeats 16-digit $1B Base USDC spoofing
+ * AND fixes 10^12x miscalculation on Polygon JPYC / 18d stablecoins).
+ */
+export function parseAtomicTokenToUsd(
+  rawAmt: unknown,
+  assetAddr: unknown,
+  usdJpyRate = 155,
+): number | null {
+  if (rawAmt === undefined || rawAmt === null) return null;
+  const s = String(rawAmt).trim();
+  if (!/^\d{1,78}$/.test(s)) return null;
+  const atomic = BigInt(s);
+  const assetLower = typeof assetAddr === "string" ? assetAddr.trim().toLowerCase() : "";
+
+  if (assetLower === POLYGON_JPYC_LOWER) {
+    const jpy = scaleAtomicBigIntToFloat(atomic, 18);
+    if (jpy === null || usdJpyRate <= 0) return null;
+    return Number((jpy / usdJpyRate).toFixed(6));
+  }
+
+  if (KNOWN_18_DECIMAL_USD_ASSETS.has(assetLower)) {
+    return scaleAtomicBigIntToFloat(atomic, 18);
+  }
+
+  // Known 6-decimal USD stablecoins AND unverified ERC-20s default strictly to 6 decimals
+  // so malicious 16+ digit Base USDC demands are ALWAYS caught at full USD magnitude.
+  void KNOWN_6_DECIMAL_USD_ASSETS;
+  return scaleAtomicBigIntToFloat(atomic, 6);
+}
+
+const ED25519_PKCS8_SIGNER_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
+interface CachedVerdictSigner {
+  privateKey: CryptoKey;
+  publicJwk: {
+    kty: "OKP";
+    crv: "Ed25519";
+    use: "sig";
+    alg: "EdDSA";
+    kid: string;
+    x: string;
+  };
+}
+
+const signerCache = new Map<string, Promise<CachedVerdictSigner>>();
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function resolveVerdictSigner(secretMaterial?: string): Promise<CachedVerdictSigner> {
+  const effectiveSeedKey = secretMaterial?.trim() || "foundry-default-public-verdict-seed-v1";
+  let pending = signerCache.get(effectiveSeedKey);
+  if (!pending) {
+    pending = (async () => {
+      const enc = new TextEncoder();
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(effectiveSeedKey),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const seed32 = new Uint8Array(
+        await crypto.subtle.sign("HMAC", hmacKey, enc.encode("foundry-ed25519-verdict-signer-v1")),
+      );
+      const pkcs8 = new Uint8Array(ED25519_PKCS8_SIGNER_PREFIX.length + 32);
+      pkcs8.set(ED25519_PKCS8_SIGNER_PREFIX, 0);
+      pkcs8.set(seed32, ED25519_PKCS8_SIGNER_PREFIX.length);
+
+      const extractablePriv = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8,
+        { name: "Ed25519" },
+        true,
+        ["sign"],
+      );
+      const exported = (await crypto.subtle.exportKey("jwk", extractablePriv)) as { x?: string };
+      const x = exported.x || "";
+      const kidDigest = new Uint8Array(
+        await crypto.subtle.digest("SHA-256", enc.encode(`foundry-kid:${x}`)),
+      );
+      const kid =
+        "muf-ed25519-" +
+        Array.from(kidDigest.subarray(0, 6))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+
+      const nonExtractablePriv = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8,
+        { name: "Ed25519" },
+        false,
+        ["sign"],
+      );
+
+      return {
+        privateKey: nonExtractablePriv,
+        publicJwk: {
+          kty: "OKP" as const,
+          crv: "Ed25519" as const,
+          use: "sig" as const,
+          alg: "EdDSA" as const,
+          kid,
+          x,
+        },
+      };
+    })();
+    signerCache.set(effectiveSeedKey, pending);
+  }
+  return pending;
+}
+
+export interface CryptographicVerdictAttestation {
+  alg: "EdDSA";
+  kid: string;
+  digestSha256: string;
+  signatureBase64Url: string;
+  jwksUrl: string;
+}
+
+/**
+ * Signs a canonical SHA-256 verdict digest with Foundry's Ed25519 key so downstream
+ * autonomous agents & smart-account hooks can verify oracle verdicts offline via `/.well-known/jwks.json`.
+ */
+export async function signFoundryVerdictDigest(
+  digestSha256: string,
+  publicOrigin: string,
+  secretMaterial?: string,
+): Promise<CryptographicVerdictAttestation> {
+  const signer = await resolveVerdictSigner(secretMaterial);
+  const msg = new TextEncoder().encode(`muf-verdict-v1:${digestSha256}`);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signer.privateKey, msg));
+  const cleanOrigin = publicOrigin.replace(/\/+$/, "");
+  return {
+    alg: "EdDSA",
+    kid: signer.publicJwk.kid,
+    digestSha256,
+    signatureBase64Url: bytesToBase64Url(sig),
+    jwksUrl: `${cleanOrigin}/.well-known/jwks.json`,
+  };
+}
+
+export async function getFoundryPublicJwks(secretMaterial?: string) {
+  const signer = await resolveVerdictSigner(secretMaterial);
+  return { keys: [signer.publicJwk] };
+}
 
 export interface SsrfCheckOptions {
   selfOriginHost?: string;
