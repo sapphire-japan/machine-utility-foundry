@@ -16,7 +16,7 @@ import {
   type FetchLike,
 } from "../packages/x402-safe-fetch/src/index.js";
 // @ts-expect-error -- ESM CLI script exported helper
-import { inspectCanaryDeliveryPayload } from "../scripts/canary-prober.mjs";
+import { inspectCanaryDeliveryPayload, loadRankedCandidates } from "../scripts/canary-prober.mjs";
 
 const TEST_FOUNDRY_ORIGIN = "https://foundry.example.test";
 const TEST_SIGNING_SECRET = "unit-test-ed25519-verdict-seed-v1";
@@ -499,5 +499,20 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(out.attempts[1]?.status).toBe(503);
     expect(out.attempts[2]?.ok).toBe(true);
     expect(await out.response.json()).toEqual({ ok: true, provider: "backup-3" });
+  });
+
+  it("loads and ranks micro-priced Base USDC canary candidates from real seed files", () => {
+    const ranked = loadRankedCandidates(
+      {
+        targets: [],
+        maxPerCallUsd: 0.005,
+        retestSlashed: false,
+      },
+      "machine-utility-foundry.meritoriousmatrix00.workers.dev",
+    );
+    expect(Array.isArray(ranked)).toBe(true);
+    expect(ranked.length).toBeGreaterThan(5);
+    expect(ranked[0].quotedUsd).toBeLessThanOrEqual(0.005);
+    expect(ranked[0].infoGainScore).toBeGreaterThanOrEqual(ranked[ranked.length - 1].infoGainScore);
   });
 });

@@ -124,8 +124,10 @@ function extractEmbeddedJson(tsPath, marker) {
   const src = readFileSync(tsPath, "utf8");
   const idx = src.indexOf(marker);
   if (idx === -1) return null;
-  const startBrace = src.indexOf("{", idx + marker.length);
-  const startBracket = src.indexOf("[", idx + marker.length);
+  const eqIdx = src.indexOf("=", idx + marker.length);
+  if (eqIdx === -1) return null;
+  const startBrace = src.indexOf("{", eqIdx + 1);
+  const startBracket = src.indexOf("[", eqIdx + 1);
   const start =
     startBrace === -1
       ? startBracket
@@ -137,7 +139,7 @@ function extractEmbeddedJson(tsPath, marker) {
   return JSON.parse(trimmed);
 }
 
-function loadRankedCandidates(opts, foundryHost) {
+export function loadRankedCandidates(opts, foundryHost) {
   if (opts.targets.length > 0) {
     return opts.targets.map((url) => ({
       url,
