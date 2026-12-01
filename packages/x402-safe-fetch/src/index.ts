@@ -60,3 +60,23 @@ export {
   type SafeFailoverAttempt,
   type SafeFailoverResult,
 } from "./safeFetch.js";
+
+export {
+  buildSignedX402HeaderFromDecodedChallenge,
+  createBaseUsdcPaymentAdapter,
+  deriveEvmAddressFromPrivateKey,
+  generateRandomEvmWallet,
+  readBaseUsdcBalanceMicro,
+  signEip191PersonalMessage,
+  signEip3009TransferWithAuthorization,
+  toChecksumEvmAddress,
+  type Eip3009SignParams,
+  type SignedEip3009Authorization,
+} from "./evmSigner.js";
+
+export {
+  FoundryLocalMcpBridge,
+  assertSafeExternalHttpsUrl,
+  type JsonRpcMessage,
+  type LocalMcpBridgeOptions,
+} from "./mcpStdioBridge.js";

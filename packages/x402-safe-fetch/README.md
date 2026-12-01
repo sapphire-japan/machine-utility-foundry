@@ -1,11 +1,50 @@
 # `foundry-x402`
 
-Zero-dependency pre-settlement safety gate & post-payment on-chain slashing sensor for **x402** autonomous agents (Node 20+, Cloudflare Workers, Bun, Deno).
+Pre-settlement **x402** safety gate, parallel failover client, and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with offline Ed25519 verdict verification & automatic on-chain slashing.
 
-## Install
+## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.0+`)
+
+Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Run one command to generate an isolated micro-wallet (`$1–$3` USDC, **0 ETH gas needed**):
+
+```bash
+npx -y foundry-x402 new-wallet
+```
+
+Paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "foundry-x402": {
+      "command": "npx",
+      "args": ["-y", "foundry-x402", "mcp"],
+      "env": {
+        "EVM_PRIVATE_KEY": "0xYOUR_ISOLATED_MICRO_WALLET_KEY",
+        "MAX_PAYMENT_USD": "0.05",
+        "SESSION_BUDGET_USD": "1.00"
+      }
+    }
+  }
+}
+```
+
+Unlocks **all 12 Machine Utility Foundry MCP tools** plus two local tools:
+- `foundry_wallet_status`: Live Base USDC balance & remaining session budget
+- `safe_x402_request`: Universal safe x402 client to call & pay **any external `https://` x402 API** with Foundry honeypot screening & auto-slashing
+
+## 2. SDK Install (3-Line Standalone Setup — No `viem` Required)
 
 ```bash
 npm install foundry-x402
+```
+
+```ts
+import { createBaseUsdcPaymentAdapter, createSafeX402Fetch } from "foundry-x402";
+
+const safeFetch = createSafeX402Fetch({
+  paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!),
+  maxAcceptableUsd: 0.05,
+});
 ```
 
 ## What It Protects Against

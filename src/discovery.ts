@@ -692,8 +692,9 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     mcp: `${cfg.origin}/mcp`,
     clientSdk: {
       npm: "foundry-x402",
+      mcpStdioBridge: "npx -y foundry-x402 mcp",
       description:
-        "Zero-dependency fetch wrapper with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing telemetry.",
+        "Fetch wrapper + Claude Desktop / Cursor local auto-paying MCP wallet bridge with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing telemetry.",
     },
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
@@ -1183,8 +1184,9 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
     `- POST ${cfg.origin}/v1/oracle/delivery-feedback - Free Base Mainnet tx-receipt verified post-payment delivery & 402-honeypot slashing oracle`,
     "",
-    "## Drop-In Client Safety SDK (OSS)",
-    "- Package: `foundry-x402` (zero-dependency Web Crypto Ed25519 JWKS verifier + pre-settlement DO_NOT_PAY gate + automatic `/v1/oracle/delivery-feedback` slashing reporter)",
+    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (OSS)",
+    "- Package: `foundry-x402` (`npm install foundry-x402` or local MCP bridge `npx -y foundry-x402 mcp`)",
+    "- Wallet Generator: `npx -y foundry-x402 new-wallet` (prints ready-to-paste Claude Desktop / Cursor `mcpServers` JSON with per-call & session spend caps)",
     "",
     "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
     `- GET|POST ${cfg.origin}/v1/x402/recommend (${cfg.prices.x402Recommend}) - Neutral wash-filtered x402 API recommender (ZERO charge if 0 verified endpoints match)`,

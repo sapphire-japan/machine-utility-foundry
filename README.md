@@ -2,18 +2,29 @@
 
 Pre-settled, fail-closed, LLM-free safety gates, Ed25519-signed & ICP-anchored trust oracles, on-chain post-payment slashing, and stateful multi-agent guardrails built exclusively for autonomous AI agents, monetized via **x402 v2** (Base Mainnet USDC `eip155:8453`) and backed by **Internet Computer (ICP)** orthogonal persistence + **Cloudflare Edge KV / Cron**.
 
-## Client Safety SDK (`foundry-x402` on npm)
+## Client Safety SDK & Claude/Cursor Auto-Paying MCP Bridge (`foundry-x402` on npm)
 
-Wrap any x402-capable `fetch` in 1 line to automatically block `DO_NOT_PAY` honeypots, verify Ed25519 oracle verdicts offline via `/.well-known/jwks.json`, detect split-horizon bait-and-switch attacks, and submit post-payment `txHash` slashing proofs:
+### For Claude Desktop / Cursor / Windsurf Users (Zero-Friction Auto-Pay)
+Generate an isolated `$2` Base USDC micro-wallet (0 ETH gas required) and connect all 12 Foundry tools + universal `safe_x402_request` (safely pay & call **any** external x402 API):
+
+```bash
+npx -y foundry-x402 new-wallet
+```
+
+### For TypeScript / Node / Cloudflare Workers Agents
+Wrap any x402-capable `fetch` (or pass a `0x...` key directly via `createBaseUsdcPaymentAdapter`) to automatically block `DO_NOT_PAY` honeypots, verify Ed25519 oracle verdicts offline via `/.well-known/jwks.json`, detect split-horizon bait-and-switch attacks, and submit signed post-payment `txHash` slashing proofs:
 
 ```bash
 npm install foundry-x402
 ```
 
 ```ts
-import { wrapFetchWithSafeX402 } from "foundry-x402";
+import { createBaseUsdcPaymentAdapter, createSafeX402Fetch } from "foundry-x402";
 
-const safeFetch = wrapFetchWithSafeX402(paidFetch, { maxAcceptableUsd: 0.05 });
+const safeFetch = createSafeX402Fetch({
+  paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!),
+  maxAcceptableUsd: 0.05,
+});
 ```
 
 See [`packages/x402-safe-fetch/README.md`](./packages/x402-safe-fetch/README.md) for zero-extra-roundtrip `@x402/core` adapter and client-side failover usage.

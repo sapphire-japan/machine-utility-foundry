@@ -1,16 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
+import { recoverMessageAddress, verifyTypedData } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import app from "../src/index";
 import { getFoundryPublicJwks, signFoundryVerdictDigest } from "../src/security";
 import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
 import { recommendX402Endpoints } from "../src/engines/x402Recommend";
 import { planSafeFailoverRoute } from "../src/engines/x402RoutePlan";
 import {
+  FoundryLocalMcpBridge,
   JwksVerdictVerifier,
   OFFICIAL_BASE_USDC,
   X402BlockedError,
   createSafeX402Fetch,
+  deriveEvmAddressFromPrivateKey,
   fetchWithSafeFailover,
   recoverRecentBaseUsdcTransferTxHash,
+  signEip191PersonalMessage,
+  signEip3009TransferWithAuthorization,
   usdToMicroUsdc,
   wrapFetchWithSafeX402,
   type CounterpartyProbeResult,
@@ -804,5 +810,218 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       }),
     );
     expect(err400Check.skipReport).toBe(true);
+  });
+
+  it("verifies lightweight evmSigner EIP-3009 & EIP-191 signatures byte-for-byte against viem", async () => {
+    const pk = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const viemAcc = privateKeyToAccount(pk);
+
+    expect(deriveEvmAddressFromPrivateKey(pk)).toBe(viemAcc.address);
+
+    // 1. EIP-191 personal_sign matches viem recoverMessageAddress
+    const msg = "muf-delivery-feedback-v1\ntargetUrl:https://api.example.com/v1\ntxHash:0x" + "ab".repeat(32) + "\noutcome:DELIVERED_VALID";
+    const sig191 = signEip191PersonalMessage(msg, pk);
+    const recAddr = await recoverMessageAddress({ message: msg, signature: sig191 });
+    expect(recAddr).toBe(viemAcc.address);
+
+    // 2. EIP-3009 TransferWithAuthorization EIP-712 matches viem verifyTypedData
+    const signed3009 = signEip3009TransferWithAuthorization({
+      privateKeyHex: pk,
+      network: "eip155:8453",
+      asset: OFFICIAL_BASE_USDC,
+      payTo: HONEST_MERCHANT,
+      amountAtomic: "5000",
+      tokenName: "USD Coin",
+      tokenVersion: "2",
+    });
+
+    const valid712 = await verifyTypedData({
+      address: viemAcc.address,
+      domain: {
+        name: "USD Coin",
+        version: "2",
+        chainId: 8453,
+        verifyingContract: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      },
+      types: {
+        TransferWithAuthorization: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "validAfter", type: "uint256" },
+          { name: "validBefore", type: "uint256" },
+          { name: "nonce", type: "bytes32" },
+        ],
+      },
+      primaryType: "TransferWithAuthorization",
+      message: {
+        from: signed3009.authorization.from,
+        to: signed3009.authorization.to,
+        value: BigInt(signed3009.authorization.value),
+        validAfter: BigInt(signed3009.authorization.validAfter),
+        validBefore: BigInt(signed3009.authorization.validBefore),
+        nonce: signed3009.authorization.nonce,
+      },
+      signature: signed3009.signature,
+    });
+    expect(valid712).toBe(true);
+  });
+
+  it("bridges Claude/Cursor MCP calls via FoundryLocalMcpBridge with auto-settlement, SSRF guard, and session budget cap", async () => {
+    const pk = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const buyerAddress = deriveEvmAddressFromPrivateKey(pk);
+    const env = {
+      X402_ENABLED: "true",
+      EVM_PAY_TO: HONEST_MERCHANT,
+      ADMIN_METRICS_SECRET: TEST_SIGNING_SECRET,
+      PRICE_DIFF_OPENAPI: "$0.01",
+    };
+
+    // Mock facilitator for Worker's internal x402 settlement
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.endsWith("/supported")) {
+        return Response.json({
+          kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+          extensions: ["bazaar"],
+          signers: {},
+        });
+      }
+      if (u.endsWith("/verify")) {
+        return Response.json({ isValid: true, payer: buyerAddress });
+      }
+      if (u.endsWith("/settle")) {
+        return Response.json({
+          success: true,
+          transaction: SAMPLE_TX_HASH,
+          network: "eip155:8453",
+          payer: buyerAddress,
+        });
+      }
+      throw new Error(`Unexpected global fetch: ${u}`);
+    });
+
+    try {
+      const jwks = await getFoundryPublicJwks(`muf-ed25519-domain-v2:${TEST_SIGNING_SECRET}`);
+      const extUrl = "https://external-api.example/v1/weather";
+      const extVerdict = await buildSignedCounterpartyVerdict({
+        targetUrl: extUrl,
+        verdict: "SAFE_TO_PAY",
+        amountAtomic: "2000", // $0.002
+      });
+      // Re-sign extVerdict with domain-separated secret so JWKS matches
+      extVerdict.cryptographicAttestation = await signFoundryVerdictDigest(
+        extVerdict.probeSha256,
+        TEST_FOUNDRY_ORIGIN,
+        `muf-ed25519-domain-v2:${TEST_SIGNING_SECRET}`,
+      );
+
+      const bridgeFetch: FetchLike = async (input, init) => {
+        const u = input.toString();
+        if (u === `${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) {
+          return Response.json(jwks);
+        }
+        if (u === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+          return Response.json(extVerdict);
+        }
+        if (u.startsWith(TEST_FOUNDRY_ORIGIN)) {
+          return app.fetch(new Request(u, init) as never, env);
+        }
+        if (u === extUrl) {
+          const h = new Headers(init?.headers);
+          if (!h.has("PAYMENT-SIGNATURE")) {
+            return new Response(null, {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+            });
+          }
+          return Response.json({ tempC: 22 }, {
+            status: 200,
+            headers: { "PAYMENT-RESPONSE": makePaymentResponseHeader() },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x1e8480" }); // $2.00 Base USDC balance
+      };
+
+      const bridge = new FoundryLocalMcpBridge({
+        privateKeyHex: pk,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        maxPerCallUsd: 0.02,
+        sessionBudgetUsd: 0.015, // Tight $0.015 session budget to test circuit breaker!
+        rawFetch: bridgeFetch,
+        rpcUrls: ["https://rpc.base.test"],
+      });
+
+      // 1. tools/list returns 2 local tools + 12 Foundry tools = 14 tools
+      const listResp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      })) as { result: { tools: Array<{ name: string }> } };
+      expect(listResp.result.tools.length).toBe(14);
+      expect(listResp.result.tools[0]?.name).toBe("foundry_wallet_status");
+      expect(listResp.result.tools[1]?.name).toBe("safe_x402_request");
+
+      // 2. Paid Foundry MCP tool (`diff_breaking_openapi`, $0.01) auto-signs & settles seamlessly!
+      const paidToolResp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "diff_breaking_openapi",
+          arguments: {
+            previous: { openapi: "3.1.0", paths: {} },
+            current: { openapi: "3.1.0", paths: {} },
+          },
+        },
+      })) as { result: { isError: boolean; structuredContent: { breakingCount: number } } };
+      expect(paidToolResp.result.isError).toBe(false);
+      expect(paidToolResp.result.structuredContent.breakingCount).toBe(0);
+      expect(bridge.sessionSpentMicroUsdc).toBe(10_000n); // $0.01 spent
+
+      // 3. Universal `safe_x402_request` blocks SSRF private host immediately ($0 spent)
+      const ssrfResp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "safe_x402_request",
+          arguments: { url: "https://127.0.0.1/secret" },
+        },
+      })) as { result: { isError: boolean } };
+      expect(ssrfResp.result.isError).toBe(true);
+
+      // 4. Universal `safe_x402_request` calls external API ($0.002 <= remaining $0.005 budget)
+      const extResp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "safe_x402_request",
+          arguments: { url: extUrl, skipOracleForMicroUsdBelow: 0.01 },
+        },
+      })) as { result: { isError: boolean; structuredContent: { data: { tempC: number } } } };
+      expect(extResp.result.isError).toBe(false);
+      expect(extResp.result.structuredContent.data.tempC).toBe(22);
+      expect(bridge.sessionSpentMicroUsdc).toBe(12_000n); // $0.012 total
+
+      // 5. Calling another $0.01 tool is halted by the $0.015 session budget circuit breaker!
+      const overBudgetResp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "diff_breaking_openapi",
+          arguments: {
+            previous: { openapi: "3.1.0", paths: {} },
+            current: { openapi: "3.1.0", paths: {} },
+          },
+        },
+      })) as { result: { isError: boolean; structuredContent: { error: string } } };
+      expect(overBudgetResp.result.isError).toBe(true);
+      expect(overBudgetResp.result.structuredContent.error).toContain("remaining session budget");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

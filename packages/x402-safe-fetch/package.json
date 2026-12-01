@@ -1,11 +1,14 @@
 {
   "name": "foundry-x402",
-  "version": "0.3.0",
-  "description": "Zero-dependency x402 pre-settlement safety gate & parallel-quarantined failover client with offline Ed25519 verdict verification, split-horizon bait-and-switch protection, and on-chain post-payment slashing telemetry",
+  "version": "0.4.0",
+  "description": "Pre-settlement x402 safety gate, parallel failover client, and local MCP auto-payment wallet bridge (Claude Desktop / Cursor) with offline Ed25519 verdict verification & on-chain slashing",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "foundry-x402": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -16,6 +19,10 @@
     "dist",
     "README.md"
   ],
+  "dependencies": {
+    "@noble/curves": "^1.8.0",
+    "@noble/hashes": "^1.7.0"
+  },
   "homepage": "https://github.com/sapphire-japan/machine-utility-foundry/tree/main/packages/x402-safe-fetch#readme",
   "repository": {
     "type": "git",

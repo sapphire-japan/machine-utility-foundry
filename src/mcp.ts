@@ -760,8 +760,14 @@ export function handleMcpRequest(
         paymentRequiredHeaderBase64,
         manifestUrl: `${origin}/.well-known/x402`,
         freePreviewTool: "get_x402_reputation_stats",
+        localAutoPayMcpBridge: {
+          npmPackage: "foundry-x402",
+          setupCommand: "npx -y foundry-x402 new-wallet",
+          mcpCommand: "npx",
+          mcpArgs: ["-y", "foundry-x402", "mcp"],
+        },
         message:
-          "Unpaid execution of paid tools via /mcp is disabled. Retry `tools/call` with signed payload in `params._meta[\"x402/payment\"]` (official @x402/mcp standard) or `PAYMENT-SIGNATURE` HTTP header, or invoke `endpoint` directly.",
+          "Unpaid execution of paid tools via /mcp is disabled. For Claude Desktop / Cursor / Windsurf auto-payment, run `npx -y foundry-x402 new-wallet` and configure `npx -y foundry-x402 mcp` locally, or retry `tools/call` with signed payload in `params._meta[\"x402/payment\"]` / `PAYMENT-SIGNATURE` header.",
       };
 
       return {
