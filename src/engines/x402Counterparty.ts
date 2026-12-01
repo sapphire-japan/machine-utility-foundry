@@ -509,11 +509,29 @@ export async function probeX402Counterparty(
     historical.postPaymentFailureCount = epHistory.postPaymentFailureCount ?? 0;
 
     if (historical.postPaymentFailureCount > 0) {
-      findings.push({
-        code: "POST_SETTLEMENT_DELIVERY_FRAUD",
-        severity: "CRITICAL",
-        message: `Endpoint has ${historical.postPaymentFailureCount} on-chain verified post-payment delivery failure(s) (402 honeypot risk)`,
-      });
+      const established =
+        historical.verifiedPaidSuccessCount >= 1 ||
+        (historical.uniquePayers30d !== null && historical.uniquePayers30d >= 10);
+      const paidTotal = historical.verifiedPaidSuccessCount + historical.postPaymentFailureCount;
+      const failRate = historical.postPaymentFailureCount / paidTotal;
+      const isHardFraud =
+        (!established && historical.postPaymentFailureCount >= 1) ||
+        (established && historical.postPaymentFailureCount >= 3 && failRate >= 0.5);
+
+      if (isHardFraud) {
+        findings.push({
+          code: "POST_SETTLEMENT_DELIVERY_FRAUD",
+          severity: "CRITICAL",
+          message: `Endpoint has ${historical.postPaymentFailureCount} on-chain payer-verified post-payment delivery failure(s) (${Math.round(failRate * 100)}% failure rate — 402 honeypot risk)`,
+        });
+      } else {
+        score -= 20;
+        findings.push({
+          code: "POST_SETTLEMENT_DELIVERY_DEGRADATION",
+          severity: "WARN",
+          message: `Endpoint has ${historical.postPaymentFailureCount} isolated post-payment failure(s) against established usage; monitor delivery schema`,
+        });
+      }
     } else if (historical.verifiedPaidSuccessCount > 0) {
       score += 5;
     }

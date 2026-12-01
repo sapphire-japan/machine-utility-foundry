@@ -579,8 +579,11 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function resolveVerdictSigner(secretMaterial?: string): Promise<CachedVerdictSigner> {
-  const effectiveSeedKey = secretMaterial?.trim() || "foundry-default-public-verdict-seed-v1";
+async function resolveVerdictSigner(secretMaterial: string): Promise<CachedVerdictSigner> {
+  const effectiveSeedKey = secretMaterial.trim();
+  if (!effectiveSeedKey) {
+    throw new Error("Verdict signing secret is not configured");
+  }
   let pending = signerCache.get(effectiveSeedKey);
   if (!pending) {
     pending = (async () => {
@@ -653,13 +656,18 @@ export interface CryptographicVerdictAttestation {
 /**
  * Signs a canonical SHA-256 verdict digest with Foundry's Ed25519 key so downstream
  * autonomous agents & smart-account hooks can verify oracle verdicts offline via `/.well-known/jwks.json`.
+ * Fails safe (returns `undefined`) if no signing secret is configured—never signs with a public fallback key.
  */
 export async function signFoundryVerdictDigest(
   digestSha256: string,
   publicOrigin: string,
   secretMaterial?: string,
-): Promise<CryptographicVerdictAttestation> {
-  const signer = await resolveVerdictSigner(secretMaterial);
+): Promise<CryptographicVerdictAttestation | undefined> {
+  const trimmed = secretMaterial?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const signer = await resolveVerdictSigner(trimmed);
   const msg = new TextEncoder().encode(`muf-verdict-v1:${digestSha256}`);
   const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signer.privateKey, msg));
   const cleanOrigin = publicOrigin.replace(/\/+$/, "");
@@ -673,7 +681,11 @@ export async function signFoundryVerdictDigest(
 }
 
 export async function getFoundryPublicJwks(secretMaterial?: string) {
-  const signer = await resolveVerdictSigner(secretMaterial);
+  const trimmed = secretMaterial?.trim();
+  if (!trimmed) {
+    throw new Error("Verdict signing secret is not configured");
+  }
+  const signer = await resolveVerdictSigner(trimmed);
   return { keys: [signer.publicJwk] };
 }
 

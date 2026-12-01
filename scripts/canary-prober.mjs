@@ -17,6 +17,7 @@
  *      omits `PAYMENT-RESPONSE` headers after settling EIP-3009 on-chain.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -139,7 +140,7 @@ function extractEmbeddedJson(tsPath, marker) {
   return JSON.parse(trimmed);
 }
 
-export function loadRankedCandidates(opts, foundryHost) {
+export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new Set(), epochBucket = 0) {
   if (opts.targets.length > 0) {
     return opts.targets.map((url) => ({
       url,
@@ -212,12 +213,22 @@ export function loadRankedCandidates(opts, foundryHost) {
     }
     if (!opts.retestSlashed && c.postPaymentFailureCount > 0) continue;
 
+    const urlDigest16 = createHash("sha256").update(c.url).digest("hex").slice(0, 16);
+    const alreadyProbedInLiveKv = liveProbedDigests.has(urlDigest16);
+
     // Information-Gain Priority Scoring: maximize asymmetric discovery per micro-cent
     let infoGainScore = 0;
     const reasons = [];
-    if (c.verifiedPaidSuccessCount === 0 && c.valid402Count > 0) {
+    if (c.verifiedPaidSuccessCount === 0 && !alreadyProbedInLiveKv && c.valid402Count > 0) {
       infoGainScore += 100;
       reasons.push("unverified-paid-delivery");
+    } else if (alreadyProbedInLiveKv) {
+      reasons.push("recheck-probed");
+    }
+    // Prefer GET endpoints for parameterless mystery-shopping (avoids false 400 on generic `{}` POST)
+    if (c.method === "GET") {
+      infoGainScore += 35;
+      reasons.push("get-ready");
     }
     if (c.washTradeSuspected) {
       infoGainScore += 45;
@@ -234,9 +245,13 @@ export function loadRankedCandidates(opts, foundryHost) {
       reasons.push(`organic-${c.uniquePayers30d}p`);
     }
 
+    // Epoch-keyed deterministic rotation jitter (0..24 pts) so consecutive 12h runs sweep across the full pool
+    const rotHash = createHash("sha256").update(`${epochBucket}:${c.url}`).digest();
+    const rotBonus = rotHash[0] % 25;
+
     ranked.push({
       ...c,
-      infoGainScore,
+      infoGainScore: infoGainScore + rotBonus,
       reason: reasons.join("+") || "periodic-canary",
     });
   }
@@ -319,6 +334,21 @@ function promptMaskedPrivateKey(promptText) {
  * (empty bodies, broken JSON, HTML parking pages, or `{ error: "..." }` wrappers).
  */
 export async function inspectCanaryDeliveryPayload(res) {
+  if (res.status === 402) {
+    return { valid: false, reason: "Endpoint returned HTTP 402 again after payment settlement" };
+  }
+  if (res.status >= 500) {
+    return { valid: false, reason: `Endpoint returned upstream server error HTTP ${res.status} after payment` };
+  }
+  if (res.status >= 400 && res.status < 500) {
+    // Generic `{}` canary probe hit an endpoint requiring domain-specific input fields: neither valid nor honeypot
+    return {
+      valid: false,
+      skipReport: true,
+      reason: `Skipped feedback on HTTP ${res.status} caller-input validation response`,
+    };
+  }
+
   const ct = (res.headers.get("content-type") || "").toLowerCase();
   const rawText = await res.text();
   const trimmed = rawText.trim();
@@ -385,21 +415,32 @@ async function main() {
   const maxPerCallMicro = usdToMicroUsdc(opts.maxPerCallUsd);
   const maxRunMicro = usdToMicroUsdc(opts.maxTotalRunUsd);
 
-  // Discover Foundry's own payTo so we never self-loop
+  // Discover Foundry's own payTo AND live KV `probedUrlDigests` so we never self-loop or repeat already-verified URLs
   let foundryPayToLower = "";
+  const liveProbedDigests = new Set();
   try {
-    const manifestRes = await fetch(`${FOUNDRY_ORIGIN}/.well-known/x402.json`, {
-      signal: AbortSignal.timeout(4000),
-    });
+    const [manifestRes, statsRes] = await Promise.all([
+      fetch(`${FOUNDRY_ORIGIN}/.well-known/x402.json`, { signal: AbortSignal.timeout(4000) }),
+      fetch(`${FOUNDRY_ORIGIN}/v1/oracle/reputation-stats`, { signal: AbortSignal.timeout(4000) }),
+    ]);
     if (manifestRes.ok) {
       const manifest = await manifestRes.json();
       foundryPayToLower = String(manifest.payTo || "").toLowerCase();
     }
+    if (statsRes.ok) {
+      const stats = await statsRes.json();
+      if (Array.isArray(stats?.probedUrlDigests)) {
+        for (const d of stats.probedUrlDigests) {
+          if (typeof d === "string") liveProbedDigests.add(d);
+        }
+      }
+    }
   } catch {
-    // continue with host-level guard
+    // continue with host-level guard & static seed fallback
   }
 
-  const rawCandidates = loadRankedCandidates(opts, foundryHost);
+  const epochBucket = Math.floor(Date.now() / (12 * 3600_000));
+  const rawCandidates = loadRankedCandidates(opts, foundryHost, liveProbedDigests, epochBucket);
   console.log(
     `\n[Canary Prober] Mode: ${opts.live ? "LIVE MICRO-SETTLEMENT" : "DRY-RUN PLAN"} | Pool: ${rawCandidates.length} candidates | Caps: <=$${opts.maxPerCallUsd}/call, <=$${opts.maxTotalRunUsd}/run\n`,
   );
@@ -516,7 +557,9 @@ async function main() {
   const feedbackPromises = [];
   const safeCanaryFetch = createSafeX402Fetch({
     foundryOrigin: FOUNDRY_ORIGIN,
-    paymentAdapter: createX402HttpClientAdapter(httpClient),
+    paymentAdapter: createX402HttpClientAdapter(httpClient, {
+      signMessage: (message) => account.signMessage({ message }),
+    }),
     policy: "canary-observe-only",
     maxAcceptableUsd: opts.maxPerCallUsd,
     // Skip $0.005 oracle call unless --with-oracle is set so $0.001 canary probes stay ultra-lean

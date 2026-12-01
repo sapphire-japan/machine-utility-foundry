@@ -158,6 +158,7 @@ export interface DeliveryFeedbackRequest {
   targetUrl: string;
   txHash: string;
   outcome: DeliveryOutcome;
+  payerSignature: string;
   httpStatus?: number;
   failureReason?: string;
 }
@@ -216,11 +217,15 @@ export interface X402PaymentAdapter {
     challengeResponse: Response,
     parsedChallenge: ParsedX402Challenge,
   ): Promise<Record<string, string>>;
+  /** Optional EIP-191 personal_sign hook used to cryptographically sign `/v1/oracle/delivery-feedback` reports */
+  signMessage?: (message: string) => Promise<string>;
 }
 
 export interface DeliveryValidationResult {
   valid: boolean;
   reason?: string;
+  /** When true (e.g. caller-side 400 missing query/body field), skips reporting either success or failure */
+  skipReport?: boolean;
 }
 
 export interface TelemetryOptions {
@@ -228,6 +233,11 @@ export interface TelemetryOptions {
   enabled?: boolean;
   /** Also report positive `DELIVERED_VALID` outcomes to strengthen organic reputation (default: true) */
   reportSuccess?: boolean;
+  /**
+   * EIP-191 `personal_sign` callback from the paying wallet (e.g. `(msg) => account.signMessage({ message: msg })`).
+   * Required by Foundry v1.2+ so third parties cannot spoof delivery feedback using scraped BaseScan txHashes.
+   */
+  signFeedbackMessage?: (message: string) => Promise<string>;
   /** Timeout per feedback call in milliseconds (default: 2500) */
   timeoutMs?: number;
   /** Delay before 1 retry when Base RPC has not indexed the tx receipt yet (HTTP 422, default: 2500ms; 0 disables retry) */
@@ -243,10 +253,24 @@ export interface SafeX402FetchOptions {
   rawFetch?: FetchLike;
   /** Foundry origin URL (defaults to production Machine Utility Foundry) */
   foundryOrigin?: string;
+  /** Additional trusted Foundry origins accepted during JWKS verification (for seamless custom-domain migration) */
+  trustedFoundryOrigins?: string[];
   /** Enforcement policy (default: `"block-do-not-pay"`) */
   policy?: SafeX402Policy;
   /** Local hard cap in USD per request (e.g. `0.05` = $0.05 max; default: `1.00`) */
   maxAcceptableUsd?: number;
+  /**
+   * Maximum multiplier over Foundry's `{}` baseline probe quote allowed on non-empty POST/PUT payloads
+   * before triggering `SPLIT_HORIZON_BAIT_AND_SWITCH` (default: `5`, still capped by `maxAcceptableUsd`).
+   * Set `1` for strict exact-amount matching even on dynamic POST payloads.
+   */
+  maxDynamicPriceMultiplier?: number;
+  /**
+   * When `"x402-only-empty-probe"`, non-GET unpaid 402 discovery probes send `{}` instead of the caller's
+   * body and throw if the target is not an HTTP 402 endpoint—preventing state mutation on non-x402 POST APIs.
+   * Default `"standard"` preserves transparent pass-through for regular non-402 URLs.
+   */
+  probeMode?: "standard" | "x402-only-empty-probe";
   /**
    * Minimum target price in USD required before triggering a paid `$0.005` Oracle lookup on cache miss.
    * Default `0` (always query Oracle on cache miss). Set e.g. `0.02` for `"telemetry-first"` mode on micro-calls.

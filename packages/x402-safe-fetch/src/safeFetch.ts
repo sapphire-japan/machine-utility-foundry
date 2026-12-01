@@ -13,6 +13,7 @@ import type {
 } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError } from "./types.js";
 import {
+  buildDeliveryFeedbackSigningMessage,
   extractSettlementReceipt,
   isTrustedNonBaseAsset,
   isValidEvmPayTo,
@@ -71,6 +72,7 @@ class BoundedVerdictCache {
 function challengeMatchesVerdictTerms(
   challenge: ParsedX402Challenge,
   verdict: CounterpartyProbeResult,
+  opts?: { allowDynamicPayloadMultiplier?: bigint },
 ): boolean {
   const terms = verdict.paymentTerms;
   if (!terms) return false;
@@ -84,7 +86,13 @@ function challengeMatchesVerdictTerms(
 
   if (!challenge.amountAtomic || !terms.amountAtomic) return false;
   try {
-    return BigInt(challenge.amountAtomic) === BigInt(terms.amountAtomic);
+    const liveAmt = BigInt(challenge.amountAtomic);
+    const probedAmt = BigInt(terms.amountAtomic);
+    const mult = opts?.allowDynamicPayloadMultiplier;
+    if (mult && mult > 1n) {
+      return liveAmt <= probedAmt * mult;
+    }
+    return liveAmt === probedAmt;
   } catch {
     return false;
   }
@@ -157,7 +165,7 @@ async function evaluateDeliveryHealth(
   challenge: ParsedX402Challenge,
   targetUrl: string,
   customValidator?: SafeX402FetchOptions["validateDelivery"],
-): Promise<{ outcome: DeliveryOutcome; failureReason?: string }> {
+): Promise<{ outcome: DeliveryOutcome | "SKIP_REPORT"; failureReason?: string }> {
   if (res.status === 402) {
     return {
       outcome: "POST_PAYMENT_FAILURE",
@@ -178,6 +186,9 @@ async function evaluateDeliveryHealth(
           ? { outcome: "DELIVERED_VALID" }
           : { outcome: "POST_PAYMENT_FAILURE", failureReason: "Custom delivery schema validation failed" };
       }
+      if (verdict.skipReport) {
+        return { outcome: "SKIP_REPORT" };
+      }
       return verdict.valid
         ? { outcome: "DELIVERED_VALID" }
         : {
@@ -195,11 +206,8 @@ async function evaluateDeliveryHealth(
     }
   }
   if (res.status >= 400) {
-    // 4xx (other than 402) might be caller input error, but still failed delivery after charge
-    return {
-      outcome: "POST_PAYMENT_FAILURE",
-      failureReason: `Endpoint charged payment and returned HTTP ${res.status}`,
-    };
+    // 4xx (other than 402) is typically a caller-side input/validation error; do not falsely slash merchant
+    return { outcome: "SKIP_REPORT" };
   }
   return { outcome: "DELIVERED_VALID" };
 }
@@ -262,10 +270,15 @@ export function wrapFetchWithSafeX402(
   const maxAcceptableMicroUsdc = usdToMicroUsdc(options?.maxAcceptableUsd ?? 1.0);
   const paidProbeThresholdMicroUsdc = usdToMicroUsdc(options?.paidProbeThresholdUsd ?? 0);
   const allowNonBaseUsdcAssets = options?.allowNonBaseUsdcAssets ?? false;
+  const maxDynamicMultiplier = BigInt(
+    Math.max(1, Math.round(options?.maxDynamicPriceMultiplier ?? 5)),
+  );
+  const probeMode = options?.probeMode ?? "standard";
   const verifier =
     options?.verifier ??
     new JwksVerdictVerifier({
       foundryOrigin,
+      trustedFoundryOrigins: options?.trustedFoundryOrigins,
       rawFetch,
     });
   const verdictCache = new BoundedVerdictCache(
@@ -276,6 +289,8 @@ export function wrapFetchWithSafeX402(
   const telemetryCfg = {
     enabled: options?.telemetry?.enabled ?? true,
     reportSuccess: options?.telemetry?.reportSuccess ?? true,
+    signFeedbackMessage:
+      options?.telemetry?.signFeedbackMessage ?? options?.paymentAdapter?.signMessage,
     timeoutMs: options?.telemetry?.timeoutMs ?? 2500,
     receiptLagRetryDelayMs: options?.telemetry?.receiptLagRetryDelayMs ?? 2500,
     waitUntil: options?.telemetry?.waitUntil,
@@ -350,9 +365,23 @@ export function wrapFetchWithSafeX402(
     }
 
     // [1] Pre-settlement unpaid probe to inspect HTTP 402 challenge BEFORE signing any payment
-    const unpaidInit = prepared.buildInit();
+    const baseInit = prepared.buildInit();
+    const methodUpper = (baseInit.method ?? "GET").toUpperCase();
+    const unpaidInit: RequestInit =
+      probeMode === "x402-only-empty-probe" && methodUpper !== "GET" && methodUpper !== "HEAD"
+        ? { ...baseInit, body: "{}" }
+        : baseInit;
+
     const challengeRes = await rawFetch(prepared.url, unpaidInit);
     if (challengeRes.status !== 402) {
+      if (probeMode === "x402-only-empty-probe") {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "MALFORMED_402_CHALLENGE",
+          message: `Blocked ${prepared.url}: expected HTTP 402 challenge in x402-only-empty-probe mode, received HTTP ${challengeRes.status}`,
+          targetUrl: prepared.url,
+        });
+      }
       return challengeRes;
     }
 
@@ -440,11 +469,21 @@ export function wrapFetchWithSafeX402(
         });
       }
 
-      // Split-Horizon Bait-and-Switch check: when Oracle got HTTP 402, its probed terms MUST match ours
+      // Split-Horizon Bait-and-Switch check: payTo & asset MUST match identically;
+      // on non-empty POST/PUT bodies, allow dynamic payload pricing up to `maxDynamicPriceMultiplier` (still <= maxAcceptableUsd)
+      const hasDynamicPayload =
+        methodUpper !== "GET" &&
+        methodUpper !== "HEAD" &&
+        baseInit.body !== undefined &&
+        baseInit.body !== null &&
+        baseInit.body !== "" &&
+        baseInit.body !== "{}";
       if (
         freshVerdict.verdict !== "DO_NOT_PAY" &&
         freshVerdict.httpStatus === 402 &&
-        !challengeMatchesVerdictTerms(challenge, freshVerdict)
+        !challengeMatchesVerdictTerms(challenge, freshVerdict, {
+          allowDynamicPayloadMultiplier: hasDynamicPayload ? maxDynamicMultiplier : 1n,
+        })
       ) {
         await challengeRes.body?.cancel().catch(() => {});
         throw new X402BlockedError({
@@ -511,7 +550,14 @@ export function wrapFetchWithSafeX402(
           prepared.url,
           options?.validateDelivery,
         );
+        if (evalOutcome.outcome === "SKIP_REPORT") {
+          return;
+        }
         if (evalOutcome.outcome === "DELIVERED_VALID" && !telemetryCfg.reportSuccess) {
+          return;
+        }
+        if (!telemetryCfg.signFeedbackMessage) {
+          // Foundry v1.2+ requires EIP-191 payerSignature to prevent $0 BaseScan txHash griefing
           return;
         }
 
@@ -535,10 +581,28 @@ export function wrapFetchWithSafeX402(
           verdictCache.invalidate(cacheKey);
         }
 
+        const normTxHash = txHash.toLowerCase();
+        let payerSignature = "";
+        try {
+          const signingMsg = buildDeliveryFeedbackSigningMessage({
+            targetUrl: prepared.url,
+            txHash: normTxHash,
+            outcome: evalOutcome.outcome,
+          });
+          payerSignature = await telemetryCfg.signFeedbackMessage(signingMsg);
+        } catch (err) {
+          telemetryCfg.onFeedbackResult?.(null, err);
+          return;
+        }
+        if (!/^0x[0-9a-fA-F]{130}$/.test(payerSignature)) {
+          return;
+        }
+
         const payload: DeliveryFeedbackRequest = {
           targetUrl: prepared.url,
-          txHash: txHash.toLowerCase(),
+          txHash: normTxHash,
           outcome: evalOutcome.outcome,
+          payerSignature,
           httpStatus: paidRes.status,
           ...(evalOutcome.failureReason ? { failureReason: evalOutcome.failureReason } : {}),
         };
@@ -703,10 +767,16 @@ export async function fetchWithSafeFailover(params: {
   let lastError: unknown = null;
 
   for (const target of targets) {
+    const chosenMethod = (params.requestInit?.method ?? target.defaultMethod ?? "GET").toUpperCase();
+    const isBodylessMethod = chosenMethod === "GET" || chosenMethod === "HEAD";
     const effectiveInit: RequestInit | undefined =
-      params.requestInit?.method || !target.defaultMethod
-        ? params.requestInit
-        : { ...params.requestInit, method: target.defaultMethod };
+      params.requestInit || target.defaultMethod
+        ? {
+            ...params.requestInit,
+            method: chosenMethod,
+            ...(isBodylessMethod ? { body: undefined } : {}),
+          }
+        : undefined;
 
     try {
       const res = await params.safeFetch(target.url, effectiveInit);

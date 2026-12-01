@@ -63,6 +63,7 @@ export function base64UrlToBytes(b64url: string): Uint8Array {
 
 export interface JwksVerifierOptions {
   foundryOrigin?: string;
+  trustedFoundryOrigins?: string[];
   rawFetch?: FetchLike;
   jwksCacheTtlMs?: number;
   /** Optional static JWKS override for deterministic offline environments/tests */
@@ -80,6 +81,7 @@ interface CachedKeySet {
  */
 export class JwksVerdictVerifier {
   private readonly foundryOrigin: string;
+  private readonly allowedJwksUrls: Set<string>;
   private readonly rawFetch: FetchLike;
   private readonly jwksCacheTtlMs: number;
   private readonly staticJwks?: FoundryJwksResponse;
@@ -88,6 +90,12 @@ export class JwksVerdictVerifier {
 
   constructor(options?: JwksVerifierOptions) {
     this.foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
+    this.allowedJwksUrls = new Set([
+      `${this.foundryOrigin}/.well-known/jwks.json`,
+      ...(options?.trustedFoundryOrigins ?? []).map(
+        (o) => `${o.replace(/\/+$/, "")}/.well-known/jwks.json`,
+      ),
+    ]);
     this.rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
     this.jwksCacheTtlMs = options?.jwksCacheTtlMs ?? 3_600_000; // 1 hour
     this.staticJwks = options?.staticJwks;
@@ -179,9 +187,8 @@ export class JwksVerdictVerifier {
     ) {
       return false;
     }
-    // Pin jwksUrl origin to configured Foundry origin so an attacker cannot point to their own JWKS
-    const expectedJwksUrl = `${this.foundryOrigin}/.well-known/jwks.json`;
-    if (attestation.jwksUrl !== expectedJwksUrl) {
+    // Pin jwksUrl to configured Foundry origin (or explicit trusted migration origins)
+    if (!this.allowedJwksUrls.has(attestation.jwksUrl)) {
       return false;
     }
 

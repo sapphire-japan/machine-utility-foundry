@@ -419,6 +419,9 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
         async createPaymentHeaders() {
           return { "PAYMENT-SIGNATURE": "signed-eip3009-token" };
         },
+        async signMessage() {
+          return "0x" + "11".repeat(65);
+        },
       },
       validateDelivery: (res) => inspectCanaryDeliveryPayload(res),
       telemetry: {
@@ -696,5 +699,110 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(execOut.selectedUrl).toBe(fallbackUrl ?? primaryUrl);
     const body = (await execOut.response.json()) as { forecast: string };
     expect(body.forecast).toBe("sunny");
+  });
+
+  it("closes all v1.2.1 audit findings: unpaid HTTP POST 0-match 200 OK, masked preview hostHint, 503 JWKS without secret, dynamic POST pricing, & canary rotation", async () => {
+    const env = {
+      X402_ENABLED: "true",
+      EVM_PAY_TO: HONEST_MERCHANT,
+      ADMIN_METRICS_SECRET: TEST_SIGNING_SECRET,
+      PRICE_X402_ROUTE_PLAN: "$0.015",
+    };
+
+    // 1. Unpaid HTTP POST `/v1/x402/route-plan` & `/v1/x402/recommend` return 200 OK uncharged on 0 matches!
+    for (const path of ["/v1/x402/route-plan", "/v1/x402/recommend"]) {
+      const zeroHttpPost = await app.fetch(
+        new Request(`${TEST_FOUNDRY_ORIGIN}${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ need: "zzznonexistentquantumteleport999" }),
+        }) as never,
+        env,
+      );
+      expect(zeroHttpPost.status).toBe(200);
+      const zeroJson = (await zeroHttpPost.json()) as { charged: boolean };
+      expect(zeroJson.charged).toBe(false);
+    }
+
+    // 2. Free `/v1/x402/recommend-preview` redacts raw provider hostname (`***`)
+    const prevRes = await app.fetch(
+      new Request(`${TEST_FOUNDRY_ORIGIN}/v1/x402/recommend-preview?need=weather+forecast`) as never,
+      env,
+    );
+    expect(prevRes.status).toBe(200);
+    const prevJson = (await prevRes.json()) as { topPreview: { hostHint: string } | null };
+    expect(prevJson.topPreview?.hostHint).toContain("***");
+    expect(prevJson.topPreview?.hostHint).not.toContain("tbs-digital");
+
+    // 3. `/.well-known/jwks.json` fails closed (503) when no signing secret is configured
+    const unconfiguredJwks = await app.fetch(
+      new Request(`${TEST_FOUNDRY_ORIGIN}/.well-known/jwks.json`) as never,
+      {},
+    );
+    expect(unconfiguredJwks.status).toBe(503);
+
+    // 4. Dynamic-priced POST API (3x `{}` baseline quote, within 5x default & maxAcceptableUsd) succeeds without false SPLIT_HORIZON_BAIT_AND_SWITCH
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      trustedFoundryOrigins: ["https://custom.foundry.domain"],
+      staticJwks: jwks,
+    });
+    const dynUrl = "https://llm-compute.example/v1/generate";
+    const baseVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: dynUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000", // $0.002 on `{}` probe
+    });
+
+    const dynSafeFetch = wrapFetchWithSafeX402(
+      async (input) => {
+        if (input.toString() === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+          return Response.json(baseVerdict);
+        }
+        return Response.json({ text: "ok" });
+      },
+      {
+        rawFetch: async () =>
+          new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "6000" }) }, // 3x for larger prompt
+          }),
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        verifier,
+        maxAcceptableUsd: 0.02,
+        telemetry: { enabled: false },
+      },
+    );
+    const dynRes = await dynSafeFetch(dynUrl, {
+      method: "POST",
+      body: JSON.stringify({ prompt: "long input payload" }),
+    });
+    expect(dynRes.status).toBe(200);
+
+    // 5. Canary candidate loader rotates order across epochs and skips HTTP 400 caller-input errors
+    const epoch0 = loadRankedCandidates(
+      { targets: [], maxPerCallUsd: 0.005, retestSlashed: false },
+      "foundry.example.test",
+      new Set(),
+      100,
+    );
+    const epoch1 = loadRankedCandidates(
+      { targets: [], maxPerCallUsd: 0.005, retestSlashed: false },
+      "foundry.example.test",
+      new Set(),
+      101,
+    );
+    expect(epoch0.map((x: { url: string }) => x.url)).not.toEqual(
+      epoch1.map((x: { url: string }) => x.url),
+    );
+
+    const err400Check = await inspectCanaryDeliveryPayload(
+      new Response(JSON.stringify({ error: "city query required" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(err400Check.skipReport).toBe(true);
   });
 });

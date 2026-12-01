@@ -73,6 +73,7 @@ import {
   type OpenApiDiffRequest,
 } from "./engines/openapiDiff.js";
 import {
+  maskProviderHost,
   recommendX402Endpoints,
   previewX402Recommendation,
   type RecommendX402Request,
@@ -219,7 +220,10 @@ function getRecoverySecret(env?: Bindings): string | undefined {
 }
 
 function getVerdictSigningSecret(env?: Bindings): string | undefined {
-  return env?.FOUNDRY_SIGNING_SECRET?.trim() || env?.ADMIN_METRICS_SECRET?.trim() || undefined;
+  const explicit = env?.FOUNDRY_SIGNING_SECRET?.trim();
+  if (explicit) return explicit;
+  const adm = env?.ADMIN_METRICS_SECRET?.trim();
+  return adm ? `muf-ed25519-domain-v2:${adm}` : undefined;
 }
 
 function preValidatePaidRequest(
@@ -573,6 +577,61 @@ function buildApp() {
     }
 
     if (x402Enabled && !hasPaymentAttempt) {
+      if (path === "/v1/x402/recommend" || path === "/v1/x402/route-plan") {
+        // Bounded 4 KB unpaid zero-match precheck so HTTP POST callers NEVER receive 402 on 0 matches!
+        try {
+          const tinyBody = await readBoundedJson<Record<string, unknown>>(c.req.raw, 4096, {
+            maxDepth: 4,
+            maxKeys: 12,
+            maxArrayLen: 4,
+          });
+          const rawNeed = typeof tinyBody?.need === "string" ? tinyBody.need.trim() : "";
+          if (rawNeed.length >= 2 && rawNeed.length <= 300) {
+            const liveLedger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+            if (path === "/v1/x402/recommend") {
+              const preEval = await recommendX402Endpoints(
+                { need: rawNeed },
+                {
+                  snapshotOverride: liveLedger,
+                  publicOrigin: reqUrl.origin,
+                  foundryPayTo: c.env?.EVM_PAY_TO,
+                  charged: false,
+                  signingSecret: getVerdictSigningSecret(c.env),
+                },
+              );
+              if (preEval.picks.length === 0) {
+                return c.json(preEval, 200);
+              }
+            } else {
+              const preEval = await precheckRoutePlanCandidates(
+                { need: rawNeed },
+                {
+                  snapshotOverride: liveLedger,
+                  publicOrigin: reqUrl.origin,
+                  foundryPayTo: c.env?.EVM_PAY_TO,
+                  signingSecret: getVerdictSigningSecret(c.env),
+                },
+              );
+              if (preEval.picks.length === 0) {
+                const emptyPlan = await buildEmptyUnchargedRoutePlan(
+                  { need: rawNeed },
+                  preEval,
+                  {
+                    snapshotOverride: liveLedger,
+                    publicOrigin: reqUrl.origin,
+                    signingSecret: getVerdictSigningSecret(c.env),
+                  },
+                );
+                return c.json(emptyPlan, 200);
+              }
+            }
+          }
+        } catch {
+          // Malformed/empty probe body -> fall through to standard 402 challenge
+        }
+        await next();
+        return;
+      }
       await c.req.raw.body?.cancel().catch(() => {});
       await next();
       return;
@@ -708,6 +767,7 @@ function buildApp() {
       p.budgetGuard,
       p.x402Oracle,
       p.x402Recommend,
+      p.x402RoutePlan,
       p.evmPreflight,
       p.attestArtifact,
       p.attestBundle,
@@ -1102,8 +1162,12 @@ function buildApp() {
     return c.json(buildX402Manifest(getDiscoveryConfig(c)));
   });
   app.get("/.well-known/jwks.json", async (c) => {
+    const signingSecret = getVerdictSigningSecret(c.env);
+    if (!signingSecret) {
+      return c.json({ error: "Verdict signing secret is not configured" }, 503);
+    }
     c.header("Cache-Control", PUBLIC_CACHE);
-    return c.json(await getFoundryPublicJwks(getVerdictSigningSecret(c.env)));
+    return c.json(await getFoundryPublicJwks(signingSecret));
   });
   app.get("/.well-known/x402.json", (c) => {
     c.header("Cache-Control", PUBLIC_CACHE);
@@ -1665,13 +1729,26 @@ function buildApp() {
         return true;
       })
       .slice(0, 3)
-      .map((ep) => ({
-        origin: ep.origin,
-        method: ep.method,
-        observations: ep.observations,
-        emaLatencyMs: ep.emaLatencyMs,
-        lastLiveUsd: ep.lastLiveUsd,
-      }));
+      .map((ep) => {
+        let maskedOrigin = "https://***";
+        try {
+          const u = new URL(ep.origin);
+          maskedOrigin = `${u.protocol}//${maskProviderHost(u.hostname)}`;
+        } catch {}
+        return {
+          origin: maskedOrigin,
+          method: ep.method,
+          observations: ep.observations,
+          emaLatencyMs: ep.emaLatencyMs,
+          lastLiveUsd: ep.lastLiveUsd,
+        };
+      });
+
+    const probedUrlDigests = await Promise.all(
+      epValues
+        .filter((ep) => (ep.verifiedPaidSuccessCount ?? 0) > 0 || (ep.postPaymentFailureCount ?? 0) > 0)
+        .map(async (ep) => (await sha256Hex(ep.url)).slice(0, 16)),
+    );
 
     const price = getPrices(c.env).x402Oracle;
     c.header("Cache-Control", "public, max-age=300");
@@ -1690,6 +1767,7 @@ function buildApp() {
       icpVerifyUrl: ledger.icpAnchorReceiptId
         ? `${origin}/v1/verify/${encodeURIComponent(ledger.icpAnchorReceiptId)}`
         : null,
+      probedUrlDigests,
       sampleHealthyEndpoints,
       paidQueryEndpoint: {
         method: "POST",

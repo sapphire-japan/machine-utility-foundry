@@ -79,7 +79,7 @@ export interface RoutePlanResult {
     verifyUrl: string | null;
   };
   routePlanSha256: string;
-  cryptographicAttestation: CryptographicVerdictAttestation;
+  cryptographicAttestation?: CryptographicVerdictAttestation;
   plannedAtUtc: string;
 }
 

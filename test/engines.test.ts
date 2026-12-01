@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { privateKeyToAccount } from "viem/accounts";
 import { diffOpenApiContracts } from "../src/engines/openapiDiff.js";
+import { buildDeliveryFeedbackSigningMessage } from "../src/reputationCrawler.js";
 import { probeX402Counterparty } from "../src/engines/x402Counterparty.js";
 import { runEvmPreflightGuard } from "../src/engines/evmPreflight.js";
 import {
@@ -1696,6 +1698,12 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     const merchantWallet = "0x9999999999999999999999999999999999999999";
     const scamUrl = "https://honeypot402.example.com/v1/paid";
     const validTxHash = "0x" + "ab".repeat(32);
+    const payerAccount = privateKeyToAccount(
+      "0x1111111111111111111111111111111111111111111111111111111111111111",
+    );
+    const attackerAccount = privateKeyToAccount(
+      "0x2222222222222222222222222222222222222222222222222222222222222222",
+    );
 
     vi.restoreAllMocks();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -1721,7 +1729,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
                 address: BASE_USDC,
                 topics: [
                   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-                  "0x000000000000000000000000" + PAYER_ALICE.slice(2).toLowerCase(),
+                  "0x000000000000000000000000" + payerAccount.address.slice(2).toLowerCase(),
                   "0x000000000000000000000000" + merchantWallet.slice(2).toLowerCase(),
                 ],
                 data: "0x0000000000000000000000000000000000000000000000000000000000001388", // 5000 ($0.005)
@@ -1733,6 +1741,32 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       );
     });
 
+    const feedbackMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: scamUrl,
+      txHash: validTxHash,
+      outcome: "POST_PAYMENT_FAILURE",
+    });
+
+    // 7a. Third-party BaseScan scraper (wrong wallet signature) MUST be rejected (422) without burning txHash!
+    const spoofedSig = await attackerAccount.signMessage({ message: feedbackMsg });
+    const spoofRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: scamUrl,
+          txHash: validTxHash,
+          outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: spoofedSig,
+        }),
+      },
+      { REPUTATION_KV: mockKv },
+    );
+    expect(spoofRes.status).toBe(422);
+
+    // 7b. Genuine payer signature succeeds and slashes unproven honeypot
+    const validPayerSig = await payerAccount.signMessage({ message: feedbackMsg });
     const slashRes = await app.request(
       "https://foundry.test/v1/oracle/delivery-feedback",
       {
@@ -1742,6 +1776,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
           targetUrl: scamUrl,
           txHash: validTxHash,
           outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: validPayerSig,
         }),
       },
       { REPUTATION_KV: mockKv },
@@ -1766,6 +1801,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
           targetUrl: scamUrl,
           txHash: validTxHash,
           outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: validPayerSig,
         }),
       },
       { REPUTATION_KV: mockKv },

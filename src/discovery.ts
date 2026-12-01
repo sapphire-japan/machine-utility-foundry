@@ -74,6 +74,10 @@ export const SHARED_OUTPUT_SCHEMAS = {
       snapshotSha256: { type: "string" },
       icpAnchorReceiptId: { type: ["string", "null"] },
       icpVerifyUrl: { type: ["string", "null"] },
+      probedUrlDigests: {
+        type: "array",
+        items: { type: "string" },
+      },
       sampleHealthyEndpoints: {
         type: "array",
         items: {
@@ -873,11 +877,12 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["targetUrl", "txHash", "outcome"],
+                  required: ["targetUrl", "txHash", "outcome", "payerSignature"],
                   properties: {
                     targetUrl: { type: "string", format: "uri", maxLength: 512 },
                     txHash: { type: "string", pattern: "^0x[a-fA-F0-9]{64}$" },
                     outcome: { type: "string", enum: ["DELIVERED_VALID", "POST_PAYMENT_FAILURE"] },
+                    payerSignature: { type: "string", pattern: "^0x[a-fA-F0-9]{130}$" },
                   },
                 },
               },

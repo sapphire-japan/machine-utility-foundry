@@ -353,9 +353,18 @@ function evaluateAndRankCandidates(
   const scored: Array<{ cand: UnifiedCandidate; rel: number; trust: number; total: number; matched: string[] }> = [];
 
   for (const cand of allCandidates) {
-    // 1. Strict safety & integrity disqualifiers
+    // 1. Strict safety & integrity disqualifiers (evidence-weighted so 1 transient blip cannot assassinate established APIs)
     if (cand.baitAndSwitchCount > 0) continue;
-    if (cand.postPaymentFailureCount > 0) continue;
+    if (cand.postPaymentFailureCount > 0) {
+      const established =
+        cand.verifiedPaidSuccessCount >= 1 ||
+        (cand.uniquePayers30d !== null && cand.uniquePayers30d >= 10);
+      const paidTotal = cand.verifiedPaidSuccessCount + cand.postPaymentFailureCount;
+      const failRate = cand.postPaymentFailureCount / paidTotal;
+      if (!established || (cand.postPaymentFailureCount >= 3 && failRate >= 0.5)) {
+        continue;
+      }
+    }
     if (cand.consecutiveFailures >= 2) continue;
     if (cand.washTradeSuspected) continue;
     if (cand.uptime402Rate !== null && cand.uptime402Rate < 0.5) continue;
@@ -559,6 +568,17 @@ export async function recommendX402Endpoints(
   };
 }
 
+export function maskProviderHost(hostname: string): string {
+  const parts = hostname.toLowerCase().split(".").filter(Boolean);
+  if (parts.length === 0) return "***";
+  const tld = parts.length >= 2 ? parts[parts.length - 1]! : "host";
+  const sld = parts.length >= 2 ? parts[parts.length - 2]! : parts[0]!;
+  const head = sld.slice(0, 1);
+  const tail = sld.length >= 3 ? sld.slice(-1) : "";
+  const prefix = parts.length > 2 ? "*.": "";
+  return `${prefix}${head}***${tail}.${tld}`;
+}
+
 export function previewX402Recommendation(
   need: string,
   options?: {
@@ -594,7 +614,7 @@ export function previewX402Recommendation(
         : null,
     topPreview: top
       ? {
-          hostHint: new URL(top.url).hostname,
+          hostHint: maskProviderHost(new URL(top.url).hostname),
           method: top.method,
           network: top.network,
           priceUsd: top.priceUsd,

@@ -41,6 +41,7 @@ export {
 } from "./crypto.js";
 
 export {
+  buildDeliveryFeedbackSigningMessage,
   createX402HttpClientAdapter,
   extractSettlementReceipt,
   isTrustedNonBaseAsset,

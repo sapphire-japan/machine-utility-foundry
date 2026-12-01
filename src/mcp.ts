@@ -173,8 +173,14 @@ export const MCP_TOOL_ROUTES: McpToolRoute[] = [
           enum: ["DELIVERED_VALID", "POST_PAYMENT_FAILURE"],
           description: "Whether the endpoint delivered valid data after settlement or failed/rugged post-payment.",
         },
+        payerSignature: {
+          type: "string",
+          pattern: "^0x[a-fA-F0-9]{130}$",
+          description:
+            "65-byte EIP-191 personal_sign hex signature from the paying wallet over `muf-delivery-feedback-v1\\ntargetUrl:<normalizedUrl>\\ntxHash:<lowercaseTxHash>\\noutcome:<outcome>`.",
+        },
       },
-      required: ["targetUrl", "txHash", "outcome"],
+      required: ["targetUrl", "txHash", "outcome", "payerSignature"],
       additionalProperties: false,
     },
     outputSchema: SHARED_OUTPUT_SCHEMAS.deliveryFeedback as unknown as Record<string, unknown>,

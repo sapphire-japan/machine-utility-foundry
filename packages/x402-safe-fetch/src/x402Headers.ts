@@ -33,6 +33,19 @@ export function normalizeEndpointKey(rawUrl: string): string {
   }
 }
 
+export function buildDeliveryFeedbackSigningMessage(params: {
+  targetUrl: string;
+  txHash: string;
+  outcome: "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+}): string {
+  return [
+    "muf-delivery-feedback-v1",
+    `targetUrl:${normalizeEndpointKey(params.targetUrl)}`,
+    `txHash:${params.txHash.trim().toLowerCase()}`,
+    `outcome:${params.outcome}`,
+  ].join("\n");
+}
+
 function decodeBase64Json(raw: string): Record<string, unknown> | null {
   if (!raw || raw.length > MAX_HEADER_CHARS) return null;
   try {
@@ -225,7 +238,10 @@ export interface X402HttpClientLike {
   encodePaymentSignatureHeader(paymentPayload: unknown): Record<string, string>;
 }
 
-export function createX402HttpClientAdapter(httpClient: X402HttpClientLike): X402PaymentAdapter {
+export function createX402HttpClientAdapter(
+  httpClient: X402HttpClientLike,
+  options?: { signMessage?: (message: string) => Promise<string> },
+): X402PaymentAdapter {
   return {
     async createPaymentHeaders(challengeResponse, parsedChallenge) {
       const paymentRequired = httpClient.getPaymentRequiredResponse(
@@ -235,6 +251,7 @@ export function createX402HttpClientAdapter(httpClient: X402HttpClientLike): X40
       const payload = await httpClient.createPaymentPayload(paymentRequired);
       return httpClient.encodePaymentSignatureHeader(payload);
     },
+    ...(options?.signMessage ? { signMessage: options.signMessage } : {}),
   };
 }
 

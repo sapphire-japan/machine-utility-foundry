@@ -1,3 +1,4 @@
+import { recoverMessageAddress } from "viem";
 import {
   assertSafePublicHttpsUrlAsync,
   readBoundedText,
@@ -697,31 +698,36 @@ export async function executeReputationSweep(
 
 export async function loadLiveReputationSnapshot(
   kv?: KvNamespaceLike,
+  options?: { bypassCache?: boolean },
 ): Promise<ExtendedReputationSnapshot> {
   const now = Date.now();
-  if (memoryCachedSnapshot && now - memoryCachedAtMs < MEMORY_CACHE_TTL_MS) {
+  if (!options?.bypassCache && memoryCachedSnapshot && now - memoryCachedAtMs < MEMORY_CACHE_TTL_MS) {
     return memoryCachedSnapshot;
   }
   if (kv) {
-    if (!inflightKvSnapshotLoad) {
-      inflightKvSnapshotLoad = (async () => {
-        try {
-          const raw = await kv.get(KV_LEDGER_KEY, "text");
-          if (raw) {
-            const parsed = JSON.parse(raw) as ExtendedReputationSnapshot;
-            if (parsed && parsed.schemaVersion === 1 && typeof parsed.endpoints === "object") {
-              memoryCachedSnapshot = parsed;
-              memoryCachedAtMs = Date.now();
-              return parsed;
-            }
+    const loader = async () => {
+      try {
+        const raw = await kv.get(KV_LEDGER_KEY, "text");
+        if (raw) {
+          const parsed = JSON.parse(raw) as ExtendedReputationSnapshot;
+          if (parsed && parsed.schemaVersion === 1 && typeof parsed.endpoints === "object") {
+            memoryCachedSnapshot = parsed;
+            memoryCachedAtMs = Date.now();
+            return parsed;
           }
-        } catch {
-          // Fall back to static seed snapshot
-        } finally {
-          inflightKvSnapshotLoad = null;
         }
-        return REPUTATION_SNAPSHOT;
-      })();
+      } catch {
+        // Fall back to static seed snapshot
+      }
+      return REPUTATION_SNAPSHOT;
+    };
+    if (options?.bypassCache) {
+      return loader();
+    }
+    if (!inflightKvSnapshotLoad) {
+      inflightKvSnapshotLoad = loader().finally(() => {
+        inflightKvSnapshotLoad = null;
+      });
     }
     return inflightKvSnapshotLoad;
   }
@@ -732,17 +738,109 @@ export async function saveLiveReputationSnapshot(
   kv: KvNamespaceLike | undefined,
   snapshot: ExtendedReputationSnapshot,
 ): Promise<void> {
-  memoryCachedSnapshot = snapshot;
-  memoryCachedAtMs = Date.now();
+  let mergedSnapshot = snapshot;
   if (kv) {
-    await kv.put(KV_LEDGER_KEY, JSON.stringify(snapshot));
+    try {
+      const latestRaw = await kv.get(KV_LEDGER_KEY, "text");
+      if (latestRaw) {
+        const latest = JSON.parse(latestRaw) as ExtendedReputationSnapshot;
+        if (latest && latest.schemaVersion === 1 && latest.endpoints && typeof latest.endpoints === "object") {
+          const mergedEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+          for (const [k, v] of Object.entries(snapshot.endpoints ?? {})) {
+            if (isSafeDictionaryKey(k)) mergedEndpoints[k] = { ...v };
+          }
+          let changed = false;
+          for (const [k, prevEp] of Object.entries(latest.endpoints)) {
+            if (!isSafeDictionaryKey(k) || !prevEp) continue;
+            const curEp = mergedEndpoints[k];
+            const prevSucc = prevEp.verifiedPaidSuccessCount ?? 0;
+            const prevFail = prevEp.postPaymentFailureCount ?? 0;
+            if (!curEp && (prevSucc > 0 || prevFail > 0)) {
+              mergedEndpoints[k] = { ...prevEp };
+              changed = true;
+            } else if (curEp) {
+              const nextSucc = Math.max(curEp.verifiedPaidSuccessCount ?? 0, prevSucc);
+              const nextFail = Math.max(curEp.postPaymentFailureCount ?? 0, prevFail);
+              if (
+                nextSucc !== (curEp.verifiedPaidSuccessCount ?? 0) ||
+                nextFail !== (curEp.postPaymentFailureCount ?? 0)
+              ) {
+                curEp.verifiedPaidSuccessCount = nextSucc;
+                curEp.postPaymentFailureCount = nextFail;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            const endpointCount = Object.keys(mergedEndpoints).length;
+            const { sha256: snapshotSha256 } = await canonicalHash({
+              schemaVersion: 1,
+              updatedAtUtc: snapshot.updatedAtUtc,
+              totalSweeps: snapshot.totalSweeps,
+              totalObservationsCum: Math.max(snapshot.totalObservationsCum, latest.totalObservationsCum ?? 0),
+              endpointCount,
+              walletCount: snapshot.walletCount,
+              endpoints: mergedEndpoints,
+              wallets: snapshot.wallets,
+            });
+            mergedSnapshot = {
+              ...snapshot,
+              totalObservationsCum: Math.max(snapshot.totalObservationsCum, latest.totalObservationsCum ?? 0),
+              endpointCount,
+              snapshotSha256,
+              endpoints: mergedEndpoints,
+            };
+          }
+        }
+      }
+    } catch {
+      // Proceed with incoming snapshot if KV read fails
+    }
+    await kv.put(KV_LEDGER_KEY, JSON.stringify(mergedSnapshot));
   }
+  memoryCachedSnapshot = mergedSnapshot;
+  memoryCachedAtMs = Date.now();
+}
+
+let ledgerWriteMutex: Promise<void> = Promise.resolve();
+function withLedgerWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = ledgerWriteMutex.then(fn, fn);
+  ledgerWriteMutex = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export function normalizeFeedbackTargetKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.protocol}//${u.hostname.toLowerCase()}${cleanPath}${u.search}`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+export function buildDeliveryFeedbackSigningMessage(params: {
+  targetUrl: string;
+  txHash: string;
+  outcome: "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+}): string {
+  return [
+    "muf-delivery-feedback-v1",
+    `targetUrl:${normalizeFeedbackTargetKey(params.targetUrl)}`,
+    `txHash:${params.txHash.trim().toLowerCase()}`,
+    `outcome:${params.outcome}`,
+  ].join("\n");
 }
 
 export interface DeliveryFeedbackRequest {
   targetUrl: string;
   txHash: string;
   outcome: "DELIVERED_VALID" | "POST_PAYMENT_FAILURE";
+  payerSignature: string;
   httpStatus?: number;
   failureReason?: string;
 }
@@ -831,6 +929,12 @@ export async function recordVerifiedDeliveryOutcome(
   if (req.outcome !== "DELIVERED_VALID" && req.outcome !== "POST_PAYMENT_FAILURE") {
     throw new Error("outcome must be 'DELIVERED_VALID' or 'POST_PAYMENT_FAILURE'");
   }
+  const payerSignature = (req.payerSignature ?? "").trim();
+  if (!/^0x[0-9a-fA-F]{130}$/.test(payerSignature)) {
+    throw new Error(
+      "payerSignature must be a valid 65-byte (0x + 130 hex) EIP-191 signature from the paying wallet",
+    );
+  }
 
   const foundryHost = new URL(opts.foundryOrigin).hostname.toLowerCase();
   const norm = await normalizeSafeCandidateUrl(req.targetUrl, foundryHost, opts.ssrfOptions);
@@ -846,12 +950,13 @@ export async function recordVerifiedDeliveryOutcome(
     }
   }
 
-  const ledger = await loadLiveReputationSnapshot(opts.kv);
-  const existing = Object.hasOwn(ledger.endpoints, norm.key) ? ledger.endpoints[norm.key] : undefined;
+  const preLedger = await loadLiveReputationSnapshot(opts.kv);
+  const preExisting = Object.hasOwn(preLedger.endpoints, norm.key) ? preLedger.endpoints[norm.key] : undefined;
 
-  let expectedPayTo = sanitizePayToAddress(existing?.payTo, existing?.network ?? "eip155:8453");
+  let expectedPayTo = sanitizePayToAddress(preExisting?.payTo, preExisting?.network ?? "eip155:8453");
+  let probedLiveUsd: number | null = null;
   if (!expectedPayTo) {
-    // Probe live 402 header once to bind the endpoint's authoritative merchant wallet
+    // Probe live 402 header once to bind the endpoint's authoritative merchant wallet & quoted price
     const probed = await probeCandidate(
       {
         key: norm.key,
@@ -867,6 +972,7 @@ export async function recordVerifiedDeliveryOutcome(
       true,
     );
     expectedPayTo = probed.livePayTo;
+    probedLiveUsd = probed.liveUsd;
   }
 
   if (!expectedPayTo || !/^0x[0-9a-fA-F]{40}$/.test(expectedPayTo)) {
@@ -884,9 +990,9 @@ export async function recordVerifiedDeliveryOutcome(
       merchantPayTo: expectedPayTo,
       settledUsdc: null,
       outcome: req.outcome,
-      endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
-      endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
-      snapshotSha256: ledger.snapshotSha256,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
       reason: "On-chain Base Mainnet transaction receipt not found or reverted",
     };
   }
@@ -912,9 +1018,9 @@ export async function recordVerifiedDeliveryOutcome(
         merchantPayTo: expectedPayTo,
         settledUsdc: 0,
         outcome: req.outcome,
-        endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
-        endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
-        snapshotSha256: ledger.snapshotSha256,
+        endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+        endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+        snapshotSha256: preLedger.snapshotSha256,
         reason: "Self-loop transfer (payer === payTo) rejected by anti-wash policy",
       };
     }
@@ -935,84 +1041,167 @@ export async function recordVerifiedDeliveryOutcome(
       merchantPayTo: expectedPayTo,
       settledUsdc: null,
       outcome: req.outcome,
-      endpointPostPaymentFailures: existing?.postPaymentFailureCount ?? 0,
-      endpointVerifiedDeliveries: existing?.verifiedPaidSuccessCount ?? 0,
-      snapshotSha256: ledger.snapshotSha256,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
       reason: "No Base Mainnet USDC Transfer to target endpoint payTo wallet found in transaction",
     };
   }
 
-  const settledUsdc = Number((Number(matchedAtomic) / 1_000_000).toFixed(6));
-  const nowUtc = new Date().toISOString();
-  const nextEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
-  for (const [k, v] of Object.entries(ledger.endpoints ?? {})) {
-    if (isSafeDictionaryKey(k)) nextEndpoints[k] = { ...v };
+  // Anti-dust floor: reject 1-unit ($0.000001) griefing transfers & require >=80% of known endpoint price
+  const expectedPriceUsd = preExisting?.lastLiveUsd ?? preExisting?.catalogUsd ?? probedLiveUsd;
+  const minQuotedAtomic =
+    typeof expectedPriceUsd === "number" && Number.isFinite(expectedPriceUsd) && expectedPriceUsd > 0
+      ? (BigInt(Math.round(expectedPriceUsd * 1_000_000)) * 80n) / 100n
+      : 0n;
+  const requiredMinAtomic = minQuotedAtomic > 100n ? minQuotedAtomic : 100n; // minimum $0.0001 USDC
+  if (matchedAtomic < requiredMinAtomic) {
+    return {
+      recorded: false,
+      verifiedOnChain: true,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: matchedFrom,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: Number((Number(matchedAtomic) / 1_000_000).toFixed(6)),
+      outcome: req.outcome,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
+      reason: `Settled transfer (${matchedAtomic.toString()} atomic USDC) is below minimum endpoint price floor (${requiredMinAtomic.toString()} atomic USDC)`,
+    };
   }
 
-  const cur = nextEndpoints[norm.key] ?? {
-    url: norm.key,
-    origin: norm.origin,
-    method: "POST",
-    payTo: expectedPayTo,
-    network: "eip155:8453",
-    observations: 1,
-    valid402Count: 1,
-    officialBaseUsdcCount: 1,
-    emaLatencyMs: 250,
-    catalogUsd: settledUsdc,
-    lastLiveUsd: settledUsdc,
-    minLiveUsd: settledUsdc,
-    maxLiveUsd: settledUsdc,
-    baitAndSwitchCount: 0,
-    consecutiveFailures: 0,
-    firstSeenUtc: nowUtc,
-    lastSeenUtc: nowUtc,
-  };
-
-  cur.verifiedPaidSuccessCount =
-    (cur.verifiedPaidSuccessCount ?? 0) + (req.outcome === "DELIVERED_VALID" ? 1 : 0);
-  cur.postPaymentFailureCount =
-    (cur.postPaymentFailureCount ?? 0) + (req.outcome === "POST_PAYMENT_FAILURE" ? 1 : 0);
-  cur.lastSeenUtc = nowUtc;
-  nextEndpoints[norm.key] = cur;
-
-  const endpointCount = Object.keys(nextEndpoints).length;
-  const { sha256: snapshotSha256 } = await canonicalHash({
-    schemaVersion: 1,
-    updatedAtUtc: nowUtc,
-    totalSweeps: ledger.totalSweeps,
-    totalObservationsCum: ledger.totalObservationsCum + 1,
-    endpointCount,
-    walletCount: ledger.walletCount,
-    endpoints: nextEndpoints,
-    wallets: ledger.wallets,
-  });
-
-  const updated: ExtendedReputationSnapshot = {
-    ...ledger,
-    updatedAtUtc: nowUtc,
-    totalObservationsCum: ledger.totalObservationsCum + 1,
-    endpointCount,
-    snapshotSha256,
-    endpoints: nextEndpoints,
-  };
-
-  if (opts.kv) {
-    await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
-  }
-  await saveLiveReputationSnapshot(opts.kv, updated);
-
-  return {
-    recorded: true,
-    verifiedOnChain: true,
+  // Cryptographic Payer Ownership Verification: defeat $0 BaseScan txHash scraping & competitor assassination!
+  const canonicalMessage = buildDeliveryFeedbackSigningMessage({
     targetUrl: norm.key,
     txHash,
-    payerAddress: matchedFrom,
-    merchantPayTo: expectedPayTo,
-    settledUsdc,
     outcome: req.outcome,
-    endpointPostPaymentFailures: cur.postPaymentFailureCount ?? 0,
-    endpointVerifiedDeliveries: cur.verifiedPaidSuccessCount ?? 0,
-    snapshotSha256,
-  };
+  });
+  let recoveredSigner = "";
+  try {
+    recoveredSigner = (
+      await recoverMessageAddress({
+        message: canonicalMessage,
+        signature: payerSignature as `0x${string}`,
+      })
+    ).toLowerCase();
+  } catch {
+    return {
+      recorded: false,
+      verifiedOnChain: true,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: matchedFrom,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: Number((Number(matchedAtomic) / 1_000_000).toFixed(6)),
+      outcome: req.outcome,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
+      reason: "Invalid ECDSA payerSignature",
+    };
+  }
+
+  if (recoveredSigner !== matchedFrom.toLowerCase()) {
+    return {
+      recorded: false,
+      verifiedOnChain: true,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: matchedFrom,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: Number((Number(matchedAtomic) / 1_000_000).toFixed(6)),
+      outcome: req.outcome,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
+      reason: "payerSignature signer does not match on-chain USDC payer address",
+    };
+  }
+
+  const settledUsdc = Number((Number(matchedAtomic) / 1_000_000).toFixed(6));
+
+  return withLedgerWriteLock(async () => {
+    if (opts.kv) {
+      const seenRace = await opts.kv.get(txReplayKey, "text").catch(() => null);
+      if (seenRace) {
+        throw new Error("Transaction hash has already been recorded for delivery reputation");
+      }
+    }
+
+    const ledger = await loadLiveReputationSnapshot(opts.kv, { bypassCache: true });
+    const nowUtc = new Date().toISOString();
+    const nextEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+    for (const [k, v] of Object.entries(ledger.endpoints ?? {})) {
+      if (isSafeDictionaryKey(k)) nextEndpoints[k] = { ...v };
+    }
+
+    const cur = nextEndpoints[norm.key] ?? {
+      url: norm.key,
+      origin: norm.origin,
+      method: "POST",
+      payTo: expectedPayTo,
+      network: "eip155:8453",
+      observations: 1,
+      valid402Count: 1,
+      officialBaseUsdcCount: 1,
+      emaLatencyMs: 250,
+      catalogUsd: settledUsdc,
+      lastLiveUsd: settledUsdc,
+      minLiveUsd: settledUsdc,
+      maxLiveUsd: settledUsdc,
+      baitAndSwitchCount: 0,
+      consecutiveFailures: 0,
+      firstSeenUtc: nowUtc,
+      lastSeenUtc: nowUtc,
+    };
+
+    cur.verifiedPaidSuccessCount =
+      (cur.verifiedPaidSuccessCount ?? 0) + (req.outcome === "DELIVERED_VALID" ? 1 : 0);
+    cur.postPaymentFailureCount =
+      (cur.postPaymentFailureCount ?? 0) + (req.outcome === "POST_PAYMENT_FAILURE" ? 1 : 0);
+    cur.lastSeenUtc = nowUtc;
+    nextEndpoints[norm.key] = cur;
+
+    const endpointCount = Object.keys(nextEndpoints).length;
+    const { sha256: snapshotSha256 } = await canonicalHash({
+      schemaVersion: 1,
+      updatedAtUtc: nowUtc,
+      totalSweeps: ledger.totalSweeps,
+      totalObservationsCum: ledger.totalObservationsCum + 1,
+      endpointCount,
+      walletCount: ledger.walletCount,
+      endpoints: nextEndpoints,
+      wallets: ledger.wallets,
+    });
+
+    const updated: ExtendedReputationSnapshot = {
+      ...ledger,
+      updatedAtUtc: nowUtc,
+      totalObservationsCum: ledger.totalObservationsCum + 1,
+      endpointCount,
+      snapshotSha256,
+      endpoints: nextEndpoints,
+    };
+
+    await saveLiveReputationSnapshot(opts.kv, updated);
+    if (opts.kv) {
+      await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
+    }
+
+    return {
+      recorded: true,
+      verifiedOnChain: true,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: matchedFrom,
+      merchantPayTo: expectedPayTo,
+      settledUsdc,
+      outcome: req.outcome,
+      endpointPostPaymentFailures: cur.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: cur.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: memoryCachedSnapshot?.snapshotSha256 ?? snapshotSha256,
+    };
+  });
 }
