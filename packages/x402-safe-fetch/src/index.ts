@@ -62,7 +62,10 @@ export {
 } from "./safeFetch.js";
 
 export {
+  MAX_AUTHORIZATION_TIMEOUT_SECONDS,
+  MIN_AUTHORIZATION_TIMEOUT_SECONDS,
   buildSignedX402HeaderFromDecodedChallenge,
+  clampAuthorizationTimeoutSeconds,
   createBaseUsdcPaymentAdapter,
   deriveEvmAddressFromPrivateKey,
   generateRandomEvmWallet,

@@ -17,6 +17,10 @@ export function usdToMicroUsdc(usd: number): bigint {
   if (!Number.isFinite(usd) || usd < 0) {
     throw new Error(`Invalid USD threshold: ${String(usd)}`);
   }
+  if (usd > 1e12) {
+    // toFixed() switches to exponential notation at >= 1e21; refuse absurd caps explicitly.
+    throw new Error(`USD threshold too large: ${String(usd)}`);
+  }
   const fixed = usd.toFixed(6);
   const [whole = "0", frac = "000000"] = fixed.split(".");
   return BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, "0").slice(0, 6));

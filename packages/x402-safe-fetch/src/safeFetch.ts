@@ -270,6 +270,16 @@ export function wrapFetchWithSafeX402(
   const maxAcceptableMicroUsdc = usdToMicroUsdc(options?.maxAcceptableUsd ?? 1.0);
   const paidProbeThresholdMicroUsdc = usdToMicroUsdc(options?.paidProbeThresholdUsd ?? 0);
   const allowNonBaseUsdcAssets = options?.allowNonBaseUsdcAssets ?? false;
+  const maxAcceptableNonBaseAtomic: bigint | null = (() => {
+    const raw = options?.maxAcceptableNonBaseAtomic;
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim();
+    if (!/^[0-9]{1,78}$/.test(s)) {
+      throw new Error(`Invalid maxAcceptableNonBaseAtomic: ${s}`);
+    }
+    return BigInt(s);
+  })();
+  const maxOracleFeeMicroUsdc = usdToMicroUsdc(options?.maxOracleFeeUsd ?? 0.02);
   const maxDynamicMultiplier = BigInt(
     Math.max(1, Math.round(options?.maxDynamicPriceMultiplier ?? 5)),
   );
@@ -314,12 +324,25 @@ export function wrapFetchWithSafeX402(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: bodyText,
+        redirect: "manual",
       });
       if (challengeRes.status === 402) {
         const parsedOracleChallenge = await parseX402Challenge(challengeRes);
         if (!parsedOracleChallenge) {
           await challengeRes.body?.cancel().catch(() => {});
           throw new Error("Foundry Oracle returned unparseable HTTP 402 challenge");
+        }
+        // Never sign the Oracle's own fee blindly: official Base USDC, valid payTo, bounded amount.
+        if (
+          !parsedOracleChallenge.isOfficialBaseUsdc ||
+          parsedOracleChallenge.amountMicroUsdc === null ||
+          !isValidEvmPayTo(parsedOracleChallenge.payTo) ||
+          parsedOracleChallenge.amountMicroUsdc > maxOracleFeeMicroUsdc
+        ) {
+          await challengeRes.body?.cancel().catch(() => {});
+          throw new Error(
+            `Refused to pay Foundry Oracle fee: challenge must be official Base USDC to a valid payTo and <= ${maxOracleFeeMicroUsdc.toString()} micro-USDC (got asset=${String(parsedOracleChallenge.asset)}, amount=${parsedOracleChallenge.amountAtomic})`,
+          );
         }
         const payHeaders = await options.paymentAdapter.createPaymentHeaders(
           challengeRes,
@@ -333,6 +356,7 @@ export function wrapFetchWithSafeX402(
             ...payHeaders,
           },
           body: bodyText,
+          redirect: "manual",
         });
       } else {
         oracleRes = challengeRes;
@@ -359,22 +383,22 @@ export function wrapFetchWithSafeX402(
     const prepared = await prepareReplayableRequest(input, init);
     const parsedTarget = new URL(prepared.url);
 
-    // Never recursively probe Foundry's own origin
-    if (parsedTarget.hostname.toLowerCase() === foundryHost) {
-      return paidFetch(prepared.url, prepared.buildInit());
-    }
+    // Never recursively probe Foundry's own origin via the Oracle — but still apply every local hard
+    // safety check (asset, payTo, price cap) before any payment is signed for a Foundry endpoint.
+    const isFoundryTarget = parsedTarget.hostname.toLowerCase() === foundryHost;
 
     // [1] Pre-settlement unpaid probe to inspect HTTP 402 challenge BEFORE signing any payment
     const baseInit = prepared.buildInit();
     const methodUpper = (baseInit.method ?? "GET").toUpperCase();
+    const useEmptyProbe = probeMode === "x402-only-empty-probe" && !isFoundryTarget;
     const unpaidInit: RequestInit =
-      probeMode === "x402-only-empty-probe" && methodUpper !== "GET" && methodUpper !== "HEAD"
+      useEmptyProbe && methodUpper !== "GET" && methodUpper !== "HEAD"
         ? { ...baseInit, body: "{}" }
         : baseInit;
 
     const challengeRes = await rawFetch(prepared.url, unpaidInit);
     if (challengeRes.status !== 402) {
-      if (probeMode === "x402-only-empty-probe") {
+      if (useEmptyProbe) {
         await challengeRes.body?.cancel().catch(() => {});
         throw new X402BlockedError({
           reasonCode: "MALFORMED_402_CHALLENGE",
@@ -433,6 +457,46 @@ export function wrapFetchWithSafeX402(
       });
     }
 
+    // Non-USD assets cannot be bounded by `maxAcceptableUsd`: require an explicit atomic cap (fail closed).
+    if (challenge.amountMicroUsdc === null) {
+      let nonBaseAmt: bigint | null = null;
+      try {
+        nonBaseAmt = challenge.amountAtomic ? BigInt(challenge.amountAtomic) : null;
+      } catch {
+        nonBaseAmt = null;
+      }
+      if (
+        maxAcceptableNonBaseAtomic === null ||
+        nonBaseAmt === null ||
+        nonBaseAmt > maxAcceptableNonBaseAtomic
+      ) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "MAX_PRICE_EXCEEDED",
+          message:
+            maxAcceptableNonBaseAtomic === null
+              ? `Blocked payment to ${prepared.url}: non-Base-USDC asset requires explicit maxAcceptableNonBaseAtomic cap`
+              : `Blocked payment to ${prepared.url}: requested ${String(challenge.amountAtomic)} atomic units exceeds maxAcceptableNonBaseAtomic (${maxAcceptableNonBaseAtomic.toString()})`,
+          targetUrl: prepared.url,
+          challenge,
+        });
+      }
+    }
+
+    // Foundry's own endpoints: skip the Oracle (no self-probe) and go straight to settlement.
+    if (isFoundryTarget) {
+      if (options?.paymentAdapter) {
+        const foundryPayHeaders = await options.paymentAdapter.createPaymentHeaders(
+          challengeRes,
+          challenge,
+        );
+        await challengeRes.body?.cancel().catch(() => {});
+        return rawFetch(prepared.url, prepared.buildInit(foundryPayHeaders));
+      }
+      await challengeRes.body?.cancel().catch(() => {});
+      return paidFetch(prepared.url, prepared.buildInit());
+    }
+
     // [3] Foundry Signed Verdict lookup (LRU cache + live Bait-and-Switch diff + Ed25519 verification)
     const cacheKey = normalizeEndpointKey(prepared.url);
     let verdictResult = verdictCache.get(cacheKey);
@@ -469,6 +533,18 @@ export function wrapFetchWithSafeX402(
         });
       }
 
+      // The signed verdict must be about THIS endpoint (prevents replay of a valid verdict for another URL).
+      if (normalizeEndpointKey(String(freshVerdict.targetUrl ?? "")) !== cacheKey) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new X402BlockedError({
+          reasonCode: "ORACLE_SIGNATURE_INVALID",
+          message: `Blocked payment to ${prepared.url}: Foundry verdict targetUrl (${String(freshVerdict.targetUrl)}) does not match the requested endpoint`,
+          targetUrl: prepared.url,
+          challenge,
+          oracleResult: freshVerdict,
+        });
+      }
+
       // Split-Horizon Bait-and-Switch check: payTo & asset MUST match identically;
       // on non-empty POST/PUT bodies, allow dynamic payload pricing up to `maxDynamicPriceMultiplier` (still <= maxAcceptableUsd)
       const hasDynamicPayload =
@@ -480,15 +556,17 @@ export function wrapFetchWithSafeX402(
         baseInit.body !== "{}";
       if (
         freshVerdict.verdict !== "DO_NOT_PAY" &&
-        freshVerdict.httpStatus === 402 &&
-        !challengeMatchesVerdictTerms(challenge, freshVerdict, {
-          allowDynamicPayloadMultiplier: hasDynamicPayload ? maxDynamicMultiplier : 1n,
-        })
+        // If Foundry's probe did NOT see a 402 while we do, the merchant is serving different
+        // responses to the Oracle and to us: treat as split-horizon instead of skipping the comparison.
+        (freshVerdict.httpStatus !== 402 ||
+          !challengeMatchesVerdictTerms(challenge, freshVerdict, {
+            allowDynamicPayloadMultiplier: hasDynamicPayload ? maxDynamicMultiplier : 1n,
+          }))
       ) {
         await challengeRes.body?.cancel().catch(() => {});
         throw new X402BlockedError({
           reasonCode: "SPLIT_HORIZON_BAIT_AND_SWITCH",
-          message: `Blocked payment to ${prepared.url}: live 402 terms (payTo=${challenge.payTo}, amount=${challenge.amountAtomic}) do not match Foundry's probed terms (payTo=${freshVerdict.paymentTerms.payTo}, amount=${freshVerdict.paymentTerms.amountAtomic})`,
+          message: `Blocked payment to ${prepared.url}: live 402 terms (payTo=${challenge.payTo}, amount=${challenge.amountAtomic}) do not match Foundry's probed terms (httpStatus=${String(freshVerdict.httpStatus)}, payTo=${String(freshVerdict.paymentTerms?.payTo)}, amount=${String(freshVerdict.paymentTerms?.amountAtomic)})`,
           targetUrl: prepared.url,
           challenge,
           oracleResult: freshVerdict,

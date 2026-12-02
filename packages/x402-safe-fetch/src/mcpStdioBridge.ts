@@ -207,6 +207,10 @@ export async function assertSafeExternalHttpsUrlAsync(
   }
   const resolver = dnsLookup ?? defaultLocalDnsLookup;
   const addresses = await resolver(host);
+  if (addresses.length === 0) {
+    // Fail closed: an unresolvable host (or a runtime without DNS access) cannot be proven public.
+    throw new Error(`Blocked host "${host}": DNS resolution failed or returned no addresses`);
+  }
   for (const addr of addresses) {
     if (isPrivateOrReservedIp(addr)) {
       throw new Error(
@@ -421,18 +425,17 @@ export class FoundryLocalMcpBridge {
       );
     }
 
+    const maxPerCallUsdNum = Number(this.maxPerCallMicro) / 1e6;
+    // Clamp in floating point BEFORE converting so absurd inputs (1e300, Infinity) can never throw.
     const requestedMaxUsd =
       typeof args.maxUsd === "number" && Number.isFinite(args.maxUsd) && args.maxUsd > 0
-        ? args.maxUsd
-        : Number(this.maxPerCallMicro) / 1e6;
+        ? Math.min(args.maxUsd, maxPerCallUsdNum)
+        : maxPerCallUsdNum;
     const requestedMaxMicro = usdToMicroUsdc(requestedMaxUsd);
     const effectiveCallCapMicro =
       requestedMaxMicro < this.maxPerCallMicro ? requestedMaxMicro : this.maxPerCallMicro;
 
-    const remainingSessionMicro =
-      this.sessionBudgetMicro > this.sessionSpentMicro
-        ? this.sessionBudgetMicro - this.sessionSpentMicro
-        : 0n;
+    const remainingSessionMicro = this.remainingSessionMicro();
     if (remainingSessionMicro <= 0n) {
       return toolResultPayload(
         {
@@ -453,21 +456,34 @@ export class FoundryLocalMcpBridge {
         challengeRes: Response,
         parsed: Parameters<typeof baseAdapter.createPaymentHeaders>[1],
       ) => {
-        const cost = parsed.amountMicroUsdc ?? 0n;
-        if (this.sessionSpentMicro + settledThisCallMicro + cost > this.sessionBudgetMicro) {
+        // Only ever sign official Base USDC with an exact, known micro-USDC cost.
+        if (
+          !parsed.isOfficialBaseUsdc ||
+          parsed.amountMicroUsdc === null ||
+          !isValidEvmPayTo(parsed.payTo)
+        ) {
+          throw new Error("Refused to sign: payment challenge is not official Base USDC with a valid payTo");
+        }
+        const cost = parsed.amountMicroUsdc;
+        if (settledThisCallMicro + cost > this.maxPerCallMicro) {
           throw new Error(
-            `Payment of $${(Number(cost) / 1e6).toFixed(4)} would exceed session budget cap ($${(Number(this.sessionBudgetMicro) / 1e6).toFixed(4)}).`,
+            `Payment of $${(Number(cost) / 1e6).toFixed(4)} would exceed per-call cap ($${maxPerCallUsdNum.toFixed(4)}) for this tool call.`,
           );
         }
-        const hdrs = await baseAdapter.createPaymentHeaders(challengeRes, parsed);
+        // Synchronous check-and-debit BEFORE signing (no await in between) => race-free under
+        // concurrent tools/call, and conservative: a signed authorization counts as spent even if the
+        // request later fails, because the counterparty may still settle it on-chain.
+        this.debitOrThrow(cost);
         settledThisCallMicro += cost;
-        return hdrs;
+        return baseAdapter.createPaymentHeaders(challengeRes, parsed);
       },
     };
 
     const skipBelowUsd =
-      typeof args.skipOracleForMicroUsdBelow === "number" && args.skipOracleForMicroUsdBelow >= 0
-        ? args.skipOracleForMicroUsdBelow
+      typeof args.skipOracleForMicroUsdBelow === "number" &&
+      Number.isFinite(args.skipOracleForMicroUsdBelow) &&
+      args.skipOracleForMicroUsdBelow >= 0
+        ? Math.min(args.skipOracleForMicroUsdBelow, maxPerCallUsdNum)
         : 0;
 
     const safeFetch = createSafeX402Fetch({
@@ -475,6 +491,7 @@ export class FoundryLocalMcpBridge {
       foundryOrigin: this.foundryOrigin,
       paymentAdapter: meteredAdapter,
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
+      maxOracleFeeUsd: maxPerCallUsdNum,
       paidProbeThresholdUsd: skipBelowUsd,
     });
 
@@ -507,8 +524,10 @@ export class FoundryLocalMcpBridge {
         method,
         headers,
         body: bodyInit,
+        // Never follow redirects: the SSRF/DNS guard only validated the original URL, and a redirect
+        // would forward the signed payment header to an unvalidated host.
+        redirect: "manual",
       });
-      this.sessionSpentMicro += settledThisCallMicro;
 
       const text = (await res.text()).slice(0, 131_072);
       let parsedBody: unknown = text;
@@ -522,6 +541,9 @@ export class FoundryLocalMcpBridge {
         {
           url: safeUrl.toString(),
           httpStatus: res.status,
+          ...(res.status >= 300 && res.status < 400
+            ? { redirectNotFollowed: res.headers.get("location") ?? true }
+            : {}),
           settledUsdEstimate: Number(settledThisCallMicro) / 1e6,
           sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
           data: parsedBody,
@@ -534,10 +556,29 @@ export class FoundryLocalMcpBridge {
           url: safeUrl.toString(),
           blockedOrFailed: true,
           error: err instanceof Error ? err.message : String(err),
+          signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
+          sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
         },
         true,
       );
     }
+  }
+
+  private remainingSessionMicro(): bigint {
+    return this.sessionBudgetMicro > this.sessionSpentMicro
+      ? this.sessionBudgetMicro - this.sessionSpentMicro
+      : 0n;
+  }
+
+  /** Atomic (synchronous) budget debit. Must be called immediately before signing, with no await in between. */
+  private debitOrThrow(costMicro: bigint): void {
+    if (costMicro < 0n) throw new Error("Negative payment amount");
+    if (this.sessionSpentMicro + costMicro > this.sessionBudgetMicro) {
+      throw new Error(
+        `Payment of $${(Number(costMicro) / 1e6).toFixed(4)} would exceed remaining session budget ($${(Number(this.remainingSessionMicro()) / 1e6).toFixed(4)}).`,
+      );
+    }
+    this.sessionSpentMicro += costMicro;
   }
 
   private async parseRemoteRpcResponse<T extends Record<string, unknown>>(
@@ -665,6 +706,10 @@ export class FoundryLocalMcpBridge {
       parsedChallenge,
       this.privateKeyHex,
     );
+    // Debit synchronously right after the budget check (no await in between => race-free), and BEFORE
+    // sending: once the signed authorization leaves this process it may be settled on-chain even if the
+    // response is an error, non-JSON, or times out.
+    this.sessionSpentMicro += costMicro;
 
     const paidRes = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
       method: "POST",
@@ -678,6 +723,7 @@ export class FoundryLocalMcpBridge {
         method: "tools/call",
         params: { name, arguments: args },
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(25_000),
     });
 
@@ -692,9 +738,6 @@ export class FoundryLocalMcpBridge {
 
     if (paidJson.error) {
       return rpcErr(id, paidJson.error.code, paidJson.error.message);
-    }
-    if (paidJson.result && !paidJson.result.isError) {
-      this.sessionSpentMicro += costMicro;
     }
     return rpcOk(id, paidJson.result);
   }
@@ -720,7 +763,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.1",
+            version: "0.4.2",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`
@@ -752,7 +795,17 @@ export class FoundryLocalMcpBridge {
           return rpcOk(msg.id, await this.handleWalletStatusTool());
         }
         if (name === "safe_x402_request") {
-          return rpcOk(msg.id, await this.handleSafeX402RequestTool(args));
+          try {
+            return rpcOk(msg.id, await this.handleSafeX402RequestTool(args));
+          } catch (err) {
+            return rpcOk(
+              msg.id,
+              toolResultPayload(
+                { error: err instanceof Error ? err.message : "safe_x402_request failed" },
+                true,
+              ),
+            );
+          }
         }
         try {
           return await this.handleRemoteFoundryToolCall(msg.id, name, args);

@@ -282,6 +282,17 @@ export interface SafeX402FetchOptions {
   maxVerdictCacheEntries?: number;
   /** Allow non-Base-USDC assets such as official Polygon JPYC (default: `false`) */
   allowNonBaseUsdcAssets?: boolean;
+  /**
+   * Hard cap in the asset's own atomic units for allowed non-Base-USDC assets (e.g. JPYC has 18 decimals).
+   * REQUIRED when `allowNonBaseUsdcAssets` is `true`; without it every non-USDC payment is blocked
+   * (`MAX_PRICE_EXCEEDED`) because `maxAcceptableUsd` cannot be applied to non-USD assets.
+   */
+  maxAcceptableNonBaseAtomic?: string | bigint;
+  /**
+   * Hard cap in USD for the Foundry Oracle's own x402 fee when paid via `paymentAdapter` (default: `0.02`).
+   * The Oracle challenge must also be official Base USDC with a valid `payTo`, otherwise nothing is signed.
+   */
+  maxOracleFeeUsd?: number;
   /** Optional zero-extra-RTT payment signer adapter */
   paymentAdapter?: X402PaymentAdapter;
   /** Optional custom post-payment response validator (receives a cloned Response) */

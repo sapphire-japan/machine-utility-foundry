@@ -950,6 +950,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
         sessionBudgetUsd: 0.015, // Tight $0.015 session budget to test circuit breaker!
         rawFetch: bridgeFetch,
         rpcUrls: ["https://rpc.base.test"],
+        dnsLookup: async () => ["93.184.216.34"],
       });
 
       // 1. tools/list returns 2 local tools + 12 Foundry tools = 14 tools
@@ -1156,5 +1157,231 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+
+  it("closes all 8 cross-model SDK audit findings: fail-on-sign debit, concurrent race, non-USDC cap, Foundry cap, timeout clamp, split-horizon 200, DNS fail-closed, & 1e30 maxUsd", async () => {
+    const pk = ("0x" + "77".repeat(32)) as `0x${string}`;
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+
+    // 1. Timeout clamp: years-long & NaN timeouts clamp strictly to [30, 600]
+    const nowSec = Math.floor(Date.now() / 1000);
+    const clampedLong = signEip3009TransferWithAuthorization({
+      privateKeyHex: pk,
+      network: "eip155:8453",
+      asset: OFFICIAL_BASE_USDC,
+      payTo: HONEST_MERCHANT,
+      amountAtomic: "1000",
+      maxTimeoutSeconds: 86400 * 365 * 5,
+    });
+    expect(Number(clampedLong.authorization.validBefore) - nowSec).toBeLessThanOrEqual(605);
+    const clampedNan = signEip3009TransferWithAuthorization({
+      privateKeyHex: pk,
+      network: "eip155:8453",
+      asset: OFFICIAL_BASE_USDC,
+      payTo: HONEST_MERCHANT,
+      amountAtomic: "1000",
+      maxTimeoutSeconds: Number.NaN,
+    });
+    expect(Number(clampedNan.authorization.validBefore) - nowSec).toBeLessThanOrEqual(305);
+
+    // 2. Non-Base-USDC (`allowNonBaseUsdcAssets: true`) fails closed without `maxAcceptableNonBaseAtomic`
+    const jpycFetch = wrapFetchWithSafeX402(
+      async () => new Response("ok"),
+      {
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        allowNonBaseUsdcAssets: true,
+        maxAcceptableUsd: 0.05,
+        rawFetch: async () =>
+          new Response(null, {
+            status: 402,
+            headers: {
+              "PAYMENT-REQUIRED": makePaymentRequiredHeader({
+                network: "eip155:137",
+                asset: "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29",
+                amount: "999999999999999999999999",
+              }),
+            },
+          }),
+      },
+    );
+    await expect(jpycFetch("https://jpyc.example/api")).rejects.toMatchObject({
+      reasonCode: "MAX_PRICE_EXCEEDED",
+    });
+
+    // 3. Foundry Oracle inflated 402 fee ($5.00 > $0.02 maxOracleFeeUsd) is rejected BEFORE signing
+    let oracleSigned = false;
+    const inflatedOracleFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      maxAcceptableUsd: 0.05,
+      maxOracleFeeUsd: 0.02,
+      paymentAdapter: {
+        createPaymentHeaders: async () => {
+          oracleSigned = true;
+          return { "PAYMENT-SIGNATURE": "dummy" };
+        },
+      },
+      rawFetch: async (url) => {
+        const u = url.toString();
+        if (u.startsWith(TEST_FOUNDRY_ORIGIN)) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "5000000" }) },
+          });
+        }
+        return new Response(null, {
+          status: 402,
+          headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+        });
+      },
+    });
+    await expect(inflatedOracleFetch("https://ext.example/api")).rejects.toThrow("Refused to pay Foundry Oracle fee");
+    expect(oracleSigned).toBe(false);
+
+    // 4. Split-horizon cloaking: Oracle saw HTTP 200 (CAUTION), client sees HTTP 402 -> BLOCKED!
+    const cloakedUrl = "https://cloaked.example/v1/data";
+    const cloakedAt = "2026-12-02T00:00:00.000Z";
+    const { sha256: cloakedSha } = await serverCanonicalHash({
+      targetUrl: cloakedUrl,
+      verdict: "CAUTION",
+      trustScore: 70,
+      payTo: null,
+      asset: null,
+      amountAtomic: null,
+      ledgerSnapshotSha256: "0".repeat(64),
+      probedAtUtc: cloakedAt,
+    });
+    const cloakedAtt = await signFoundryVerdictDigest(cloakedSha, TEST_FOUNDRY_ORIGIN, TEST_SIGNING_SECRET);
+    const cloakedVerdict: CounterpartyProbeResult = {
+      targetUrl: cloakedUrl,
+      httpStatus: 200,
+      latencyMs: 50,
+      verdict: "CAUTION",
+      trustScore: 70,
+      x402Version: null,
+      hasWellKnownX402: false,
+      paymentTerms: {
+        network: null,
+        asset: null,
+        isOfficialBaseUsdc: false,
+        payTo: null,
+        amountAtomic: null,
+        estimatedUsd: null,
+        hasBazaarSchema: false,
+      },
+      historicalReputation: {
+        knownEndpoint: false,
+        knownMerchantWallet: false,
+        observations: 0,
+        uptime402Rate: null,
+        verifiedPaidSuccessCount: 0,
+        postPaymentFailureCount: 0,
+        baitAndSwitchDetected: false,
+        washTradeSuspected: false,
+        ledgerProof: {
+          updatedAtUtc: cloakedAt,
+          trackedEndpoints: 0,
+          trackedWallets: 0,
+          snapshotSha256: "0".repeat(64),
+          icpAnchorReceiptId: null,
+          verifyUrl: null,
+        },
+      },
+      findings: [],
+      probeSha256: cloakedSha,
+      cryptographicAttestation: cloakedAtt,
+      probedAtUtc: cloakedAt,
+    };
+    const cloakedSafeFetch = wrapFetchWithSafeX402(
+      async (url) => {
+        if (url.toString().endsWith("/v1/oracle/x402-counterparty")) {
+          return Response.json(cloakedVerdict);
+        }
+        return new Response("paid");
+      },
+      {
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        maxAcceptableUsd: 0.05,
+        rawFetch: async (url) => {
+          const u = url.toString();
+          if (u.endsWith("/.well-known/jwks.json")) return Response.json(jwks);
+          if (u.endsWith("/v1/oracle/x402-counterparty")) return Response.json(cloakedVerdict);
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        },
+      },
+    );
+    await expect(cloakedSafeFetch(cloakedUrl)).rejects.toMatchObject({
+      reasonCode: "SPLIT_HORIZON_BAIT_AND_SWITCH",
+    });
+
+    // 5. Bridge: concurrent race + failed-call debit + DNS empty fail-closed + 1e30 maxUsd no-crash
+    let signedCount = 0;
+    const bridge = new FoundryLocalMcpBridge({
+      privateKeyHex: pk,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      maxPerCallUsd: 0.01,
+      sessionBudgetUsd: 0.01, // Allows strictly 1 call of $0.01 across parallel calls!
+      dnsLookup: async (h) => (h === "nxdomain.example" ? [] : ["93.184.216.34"]),
+      rawFetch: async (_url, init) => {
+        const hdrs = new Headers(init?.headers);
+        if (!hdrs.has("PAYMENT-SIGNATURE")) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              isError: true,
+              structuredContent: {
+                paymentRequired: true,
+                paymentRequiredHeaderBase64: makePaymentRequiredHeader({ amount: "10000" }),
+              },
+            },
+          });
+        }
+        signedCount += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        // Simulate server 500 AFTER receiving signed header -> budget MUST still be debited!
+        return new Response("Internal Server Error", { status: 500 });
+      },
+    });
+
+    const [r1, r2] = (await Promise.all([
+      bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "diff_breaking_openapi", arguments: {} },
+      }),
+      bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "diff_breaking_openapi", arguments: {} },
+      }),
+    ])) as Array<{ result: { isError: boolean } }>;
+    expect(r1?.result.isError).toBe(true);
+    expect(r2?.result.isError).toBe(true);
+    expect(signedCount).toBe(1); // Race prevented! Only 1 signed even under concurrent calls!
+    expect(bridge.sessionSpentMicroUsdc).toBe(10_000n); // Failed 500 still counted as spent!
+
+    // DNS failure (empty array) fails closed
+    const nxResp = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 23,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: "https://nxdomain.example/api" } },
+    })) as { result: { isError: boolean; structuredContent: { error: string } } };
+    expect(nxResp.result.isError).toBe(true);
+    expect(nxResp.result.structuredContent.error).toContain("DNS resolution failed");
+
+    // Extreme maxUsd (1e30) never throws uncaught exception
+    const hugeUsdResp = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 24,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: "https://ok.example/api", maxUsd: 1e30 } },
+    })) as { result: { isError: boolean } };
+    expect(hugeUsdResp.result.isError).toBe(true);
   });
 });

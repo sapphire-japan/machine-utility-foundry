@@ -137,6 +137,18 @@ const EIP3009_TRANSFER_WITH_AUTH_TYPEHASH = keccak_256(
   ),
 );
 
+export const MIN_AUTHORIZATION_TIMEOUT_SECONDS = 30;
+export const MAX_AUTHORIZATION_TIMEOUT_SECONDS = 600;
+
+/**
+ * Clamps the merchant-supplied `maxTimeoutSeconds` so a counterparty can never obtain a long-lived
+ * (days/years) EIP-3009 authorization it could hold and settle later. NaN/Infinity/negatives => 300s.
+ */
+export function clampAuthorizationTimeoutSeconds(raw: unknown): number {
+  const n = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 300;
+  return Math.min(MAX_AUTHORIZATION_TIMEOUT_SECONDS, Math.max(MIN_AUTHORIZATION_TIMEOUT_SECONDS, n));
+}
+
 function parseEvmChainId(network: string): bigint {
   const norm = network.trim().toLowerCase();
   if (norm === "base") return 8453n;
@@ -191,7 +203,16 @@ export function signEip3009TransferWithAuthorization(
   const nowSec = Math.floor(Date.now() / 1000);
   const validAfter = params.validAfter ?? "0";
   const validBefore =
-    params.validBefore ?? String(nowSec + Math.max(30, params.maxTimeoutSeconds ?? 300));
+    params.validBefore ?? String(nowSec + clampAuthorizationTimeoutSeconds(params.maxTimeoutSeconds));
+  if (!/^[0-9]{1,20}$/.test(validAfter) || !/^[0-9]{1,20}$/.test(validBefore)) {
+    throw new Error("EIP-3009 validAfter/validBefore must be non-negative integer seconds");
+  }
+  if (BigInt(validBefore) <= BigInt(nowSec)) {
+    throw new Error("EIP-3009 validBefore is already in the past");
+  }
+  if (!/^[0-9]{1,78}$/.test(params.amountAtomic)) {
+    throw new Error("EIP-3009 amount must be a non-negative integer string");
+  }
 
   let nonce = params.nonceHex;
   if (!nonce) {
@@ -272,14 +293,30 @@ export function buildSignedX402HeaderFromDecodedChallenge(
   }
 
   const acceptsArr = Array.isArray(rawDecoded.accepts)
-    ? (rawDecoded.accepts.filter((x) => x && typeof x === "object") as Array<Record<string, unknown>>)
+    ? (rawDecoded.accepts.filter((x) => x && typeof x === "object" && !Array.isArray(x)) as Array<
+        Record<string, unknown>
+      >)
     : [];
-  const matchedAccept =
-    acceptsArr.find(
-      (a) =>
-        String(a.payTo ?? "").toLowerCase() === parsedChallenge.payTo!.toLowerCase() &&
-        String(a.asset ?? "").toLowerCase() === parsedChallenge.asset!.toLowerCase(),
-    ) ?? acceptsArr[0] ?? {};
+  const lc = (v: unknown) => String(v ?? "").trim().toLowerCase();
+  const wantPayTo = lc(parsedChallenge.payTo);
+  const wantAsset = lc(parsedChallenge.asset);
+  const wantNet = lc(parsedChallenge.network);
+  const wantAmt = String(parsedChallenge.amountAtomic);
+  // `accepted` echoed to the server MUST describe exactly what we sign (payTo, asset, network, amount).
+  // Never fall back to an arbitrary accepts[0] that could carry different terms.
+  const matchedAccept: Record<string, unknown> = acceptsArr.find(
+    (a) =>
+      lc(a.payTo) === wantPayTo &&
+      lc(a.asset) === wantAsset &&
+      lc(a.network) === wantNet &&
+      String(a.amount ?? a.maxAmountRequired ?? "").trim() === wantAmt,
+  ) ?? {
+    scheme: "exact",
+    network: parsedChallenge.network,
+    asset: parsedChallenge.asset,
+    payTo: parsedChallenge.payTo,
+    amount: wantAmt,
+  };
 
   const extra =
     matchedAccept.extra && typeof matchedAccept.extra === "object"
@@ -287,8 +324,7 @@ export function buildSignedX402HeaderFromDecodedChallenge(
       : {};
   const tokenName = typeof extra.name === "string" && extra.name ? extra.name : "USD Coin";
   const tokenVersion = typeof extra.version === "string" && extra.version ? extra.version : "2";
-  const maxTimeoutSeconds =
-    typeof matchedAccept.maxTimeoutSeconds === "number" ? matchedAccept.maxTimeoutSeconds : 300;
+  const maxTimeoutSeconds = clampAuthorizationTimeoutSeconds(matchedAccept.maxTimeoutSeconds);
 
   const signed = signEip3009TransferWithAuthorization({
     privateKeyHex,
@@ -353,6 +389,21 @@ export function createBaseUsdcPaymentAdapter(
   return {
     address,
     async createPaymentHeaders(_challengeResponse, parsedChallenge) {
+      // Defense-in-depth: this adapter signs ONLY official Base Mainnet USDC to a valid non-zero payTo,
+      // regardless of what the caller's gating logic did or did not check.
+      const net = (parsedChallenge.network ?? "").trim().toLowerCase();
+      const asset = (parsedChallenge.asset ?? "").trim().toLowerCase();
+      const payTo = (parsedChallenge.payTo ?? "").trim();
+      if (
+        !(net === "eip155:8453" || net === "base") ||
+        asset !== OFFICIAL_BASE_USDC.toLowerCase() ||
+        !/^0x[0-9a-fA-F]{40}$/.test(payTo) ||
+        /^0x0{40}$/i.test(payTo)
+      ) {
+        throw new Error(
+          `createBaseUsdcPaymentAdapter refused to sign non-Base-USDC challenge (network="${String(parsedChallenge.network)}", asset="${String(parsedChallenge.asset)}")`,
+        );
+      }
       const built = buildSignedX402HeaderFromDecodedChallenge(
         parsedChallenge.rawDecoded,
         parsedChallenge,
