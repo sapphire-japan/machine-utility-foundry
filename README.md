@@ -1,5 +1,7 @@
 # Machine Utility Foundry (`foundry-x402`)
 
+[![Machine Utility Foundry (x402 + ICP Trust & Safety Oracles) MCP on mcprush](https://mcprush.com/badge/machine-utility-foundry-x402-icp-trust-safety-mcp/score.svg)](https://mcprush.com/to/machine-utility-foundry-x402-icp-trust-safety-mcp?ref=badge)
+
 **Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents.**
 
 Autonomous agents and desktop AI clients face two blockers when consuming **x402** paid APIs on Base Mainnet (`eip155:8453` USDC):
