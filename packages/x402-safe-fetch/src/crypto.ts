@@ -7,7 +7,7 @@ import type {
   RecommendX402Result,
   RoutePlanResult,
 } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, LEGACY_FOUNDRY_ORIGINS } from "./types.js";
 
 /**
  * RFC 8785-compatible deterministic JSON key-sorted serialization,
@@ -92,6 +92,7 @@ export class JwksVerdictVerifier {
     this.foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
     this.allowedJwksUrls = new Set([
       `${this.foundryOrigin}/.well-known/jwks.json`,
+      ...LEGACY_FOUNDRY_ORIGINS.map((o) => `${o.replace(/\/+$/, "")}/.well-known/jwks.json`),
       ...(options?.trustedFoundryOrigins ?? []).map(
         (o) => `${o.replace(/\/+$/, "")}/.well-known/jwks.json`,
       ),

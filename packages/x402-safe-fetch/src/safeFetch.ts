@@ -13,6 +13,7 @@ import type {
   SafeX402FetchOptions,
 } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
+import { InMemoryPaymentAttemptStore } from "./walStore.js";
 import {
   buildDeliveryFeedbackSigningMessage,
   decodeBase64Json,
@@ -394,7 +395,8 @@ export function wrapFetchWithSafeX402(
   const foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
   const foundryOriginNorm = new URL(foundryOrigin).origin.toLowerCase();
   const policy = options?.policy ?? "block-do-not-pay";
-  if (options?.attemptStore && !options?.paymentAdapter) {
+  const attemptStore = options?.attemptStore === false ? undefined : options?.attemptStore;
+  if (attemptStore && !options?.paymentAdapter) {
     throw new Error(
       "attemptStore requires paymentAdapter so EIP-3009 nonce/authorizer/validBefore can be durably persisted before socket egress",
     );
@@ -416,7 +418,6 @@ export function wrapFetchWithSafeX402(
     Math.max(1, Math.round(options?.maxDynamicPriceMultiplier ?? 5)),
   );
   const maxDynamicMultiplierByEndpoint = options?.maxDynamicPriceMultiplierByEndpoint;
-  const attemptStore = options?.attemptStore;
   const probeMode = options?.probeMode ?? "standard";
   const verifier =
     options?.verifier ??
@@ -1002,7 +1003,13 @@ export function createSafeX402Fetch(
     await first.body?.cancel().catch(() => {});
     return rawFetch(prepared.url, prepared.buildInit(headers));
   };
-  return wrapFetchWithSafeX402(directAdapterFetch, options);
+  return wrapFetchWithSafeX402(directAdapterFetch, {
+    ...options,
+    attemptStore:
+      options.attemptStore === undefined
+        ? new InMemoryPaymentAttemptStore()
+        : options.attemptStore,
+  });
 }
 
 export type FailoverAttemptOutcomeState =

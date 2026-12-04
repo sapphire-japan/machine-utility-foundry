@@ -653,7 +653,7 @@ export function handleMcpRequest(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "machine-utility-foundry",
-            version: "1.2.1",
+            version: "1.2.2",
           },
           instructions:
             "4 tools (`get_x402_reputation_stats`, `preview_x402_recommendation`, `verify_icp_attestation_receipt`, `report_x402_delivery_outcome`) are FREE to call immediately. All 8 stateful/oracle tools are x402-monetized on Base Mainnet (eip155:8453 USDC): send standard `@x402/mcp` payment in `params._meta[\"x402/payment\"]`, attach `PAYMENT-SIGNATURE` HTTP header on `POST /mcp`, or invoke `/v1/*` directly. All oracle verdicts include offline-verifiable Ed25519 signatures (`/.well-known/jwks.json`).",

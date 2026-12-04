@@ -28,6 +28,8 @@ export interface LocalMcpBridgeOptions {
   privateKeyHex?: string;
   /** Foundry remote origin (default: production Machine Utility Foundry) */
   foundryOrigin?: string;
+  /** Additional trusted Foundry origins accepted during JWKS verification (custom-domain dual operation) */
+  trustedFoundryOrigins?: string[];
   /** Maximum USD allowed on any single MCP tool call or `safe_x402_request` (default: `0.05`) */
   maxPerCallUsd?: number;
   /** Maximum cumulative USD spend allowed across this MCP session (default: `1.00`) */
@@ -318,6 +320,7 @@ const LOCAL_EXTRA_TOOLS = [
 
 export class FoundryLocalMcpBridge {
   private readonly foundryOrigin: string;
+  private readonly trustedFoundryOrigins?: string[];
   private readonly rawFetch: FetchLike;
   private readonly privateKeyHex: string | null;
   private readonly walletAddress: `0x${string}` | null;
@@ -331,6 +334,7 @@ export class FoundryLocalMcpBridge {
 
   constructor(options?: LocalMcpBridgeOptions) {
     this.foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
+    this.trustedFoundryOrigins = options?.trustedFoundryOrigins;
     this.rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
     this.maxPerCallMicro = usdToMicroUsdc(options?.maxPerCallUsd ?? 0.05);
     this.sessionBudgetMicro = usdToMicroUsdc(options?.sessionBudgetUsd ?? 1.0);
@@ -516,6 +520,7 @@ export class FoundryLocalMcpBridge {
     const safeFetch = createSafeX402Fetch({
       rawFetch: this.rawFetch,
       foundryOrigin: this.foundryOrigin,
+      trustedFoundryOrigins: this.trustedFoundryOrigins,
       paymentAdapter: meteredAdapter,
       attemptStore: this.attemptStore,
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
@@ -1043,7 +1048,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.3",
+            version: "0.4.4",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`

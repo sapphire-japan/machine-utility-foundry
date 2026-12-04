@@ -1,7 +1,14 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { privateKeyToAccount } from "viem/accounts";
+import { buildLlmsTxt, buildMcpServerCard, buildX402Manifest } from "../src/discovery.js";
 import { diffOpenApiContracts } from "../src/engines/openapiDiff.js";
-import { buildDeliveryFeedbackSigningMessage } from "../src/reputationCrawler.js";
+import {
+  buildDeliveryFeedbackSigningMessage,
+  saveLiveReputationSnapshot,
+} from "../src/reputationCrawler.js";
 import { probeX402Counterparty } from "../src/engines/x402Counterparty.js";
 import { runEvmPreflightGuard } from "../src/engines/evmPreflight.js";
 import {
@@ -1816,5 +1823,510 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     );
     expect(postSlashProbe.verdict).toBe("DO_NOT_PAY");
     expect(postSlashProbe.findings.map((f) => f.code)).toContain("POST_SETTLEMENT_DELIVERY_FRAUD");
+  });
+
+  it(
+    "Docs, MCP Registry 2025-12-11 schema, & TypeScript snippets stay strictly synced with wrangler.jsonc, Worker v1.2.2 & foundry-x402@0.4.4",
+    { timeout: 25_000 },
+    async () => {
+    const tsModSpec = "typescript";
+    const ts = ((await import(tsModSpec)) as { default: typeof import("typescript") }).default;
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const readRepoText = (relPath: string) =>
+      readFileSync(join(repoRoot, relPath), "utf8").replace(/\r\n/g, "\n");
+
+    const parseJsonc = (raw: string): Record<string, unknown> => {
+      const stripped = raw.replace(
+        /\\"|"(?:\\"|[^"])*"|(\/\/.*|\/\*[\s\S]*?\*\/)/g,
+        (m, comment) => (comment ? "" : m),
+      );
+      return JSON.parse(stripped) as Record<string, unknown>;
+    };
+
+    const rootPkg = JSON.parse(readRepoText("package.json")) as { version: string };
+    const sdkPkg = JSON.parse(readRepoText("packages/x402-safe-fetch/package.json")) as {
+      version: string;
+    };
+    const wranglerCfg = parseJsonc(readRepoText("wrangler.jsonc")) as {
+      vars: Record<string, string>;
+    };
+    const serverJson = JSON.parse(readRepoText("server.json")) as Record<string, unknown> & {
+      $schema: string;
+      description: string;
+      version: string;
+      websiteUrl: string;
+      packages: Array<{
+        identifier: string;
+        version: string;
+        runtimeHint?: string;
+        packageArguments?: Array<{ type: string; value: string }>;
+        environmentVariables: Array<{ name: string; description: string }>;
+      }>;
+      remotes: Array<Record<string, unknown>>;
+      _meta?: Record<string, Record<string, unknown>>;
+    };
+
+    const vars = wranglerCfg.vars;
+    const rootLlmsTxt = readRepoText("llms.txt");
+    const payToMatch = /payTo\s+(0x[a-fA-F0-9]{40})/.exec(rootLlmsTxt);
+    expect(payToMatch?.[1]).toBeTruthy();
+
+    // Derived directly from wrangler.jsonc (ZERO hardcoded origin/network/facilitator/prices!)
+    const prodConfig = {
+      origin: vars.PUBLIC_ORIGIN!,
+      network: vars.X402_NETWORK!,
+      facilitatorUrl: vars.X402_FACILITATOR_URL!,
+      payTo: payToMatch![1]!,
+      prices: {
+        budgetGuard: vars.PRICE_BUDGET_GUARD!,
+        x402Oracle: vars.PRICE_X402_ORACLE!,
+        x402Recommend: vars.PRICE_X402_RECOMMEND!,
+        x402RoutePlan: vars.PRICE_X402_ROUTE_PLAN!,
+        evmPreflight: vars.PRICE_EVM_PREFLIGHT!,
+        attestArtifact: vars.PRICE_ATTEST_ARTIFACT!,
+        attestBundle: vars.PRICE_ATTEST_BUNDLE!,
+        diffOpenApi: vars.PRICE_DIFF_OPENAPI!,
+      },
+    };
+
+    expect(rootPkg.version).toBe("1.2.2");
+    expect(sdkPkg.version).toBe("0.4.4");
+    expect(serverJson.version).toBe(rootPkg.version);
+    expect(serverJson.websiteUrl).toBe(prodConfig.origin);
+
+    const serverCard = buildMcpServerCard(prodConfig) as Record<string, unknown> & typeof serverJson;
+    const allowedMcpRootKeys = new Set([
+      "$schema",
+      "name",
+      "title",
+      "description",
+      "version",
+      "websiteUrl",
+      "repository",
+      "icons",
+      "packages",
+      "remotes",
+      "_meta",
+    ]);
+
+    for (const doc of [serverJson, serverCard]) {
+      expect(doc.$schema).toBe("https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+      expect(doc.description.length).toBeLessThanOrEqual(100);
+      for (const key of Object.keys(doc)) {
+        expect(allowedMcpRootKeys.has(key)).toBe(true);
+      }
+      expect("iconUrl" in doc).toBe(false);
+      expect("authentication" in doc).toBe(false);
+      expect("extensions" in doc).toBe(false);
+      expect(Object.keys(doc.remotes[0]!)).toEqual(["type", "url"]);
+      expect(doc.packages[0]?.identifier).toBe("foundry-x402");
+      expect(doc.packages[0]?.version).toBe(sdkPkg.version);
+      expect(doc.packages[0]?.runtimeHint).toBe("npx");
+      expect(doc.packages[0]?.packageArguments).toEqual([{ type: "positional", value: "mcp" }]);
+      const envNames = doc.packages[0]?.environmentVariables.map((v) => v.name) ?? [];
+      expect(envNames).toEqual([
+        "EVM_PRIVATE_KEY",
+        "MAX_PAYMENT_USD",
+        "SESSION_BUDGET_USD",
+        "FOUNDRY_WAL_PATH",
+        "FOUNDRY_BASE_URL",
+      ]);
+      const walEnv = doc.packages[0]?.environmentVariables.find((v) => v.name === "FOUNDRY_WAL_PATH");
+      expect(walEnv?.description).toContain("LOCALAPPDATA");
+      expect(walEnv?.description).toContain("XDG_STATE_HOME");
+    }
+    expect(serverCard).toEqual(serverJson);
+
+    const x402Manifest = buildX402Manifest(prodConfig);
+    expect(x402Manifest.clientSdk.version).toBe(sdkPkg.version);
+    expect(x402Manifest.freeDiscoveryEndpoints).toContain(`GET ${prodConfig.origin}/llms.txt`);
+    expect(x402Manifest.freeDiscoveryEndpoints).toContain(`GET ${prodConfig.origin}/.well-known/mcp.json`);
+
+    expect(rootLlmsTxt).toBe(buildLlmsTxt(prodConfig));
+    expect(rootLlmsTxt).not.toContain("JSON with `MAX_PAYMENT_USD`, `SESSION_BUDGET_USD`, and `FOUNDRY_WAL_PATH`");
+
+    // Verify live Hono Worker routes match static llms.txt & MCP server card metadata
+    const llmsRes = await app.request(
+      `${prodConfig.origin}/llms.txt`,
+      { method: "GET" },
+      { EVM_PAY_TO: prodConfig.payTo },
+    );
+    expect(llmsRes.status).toBe(200);
+    const liveLlmsTxt = (await llmsRes.text()).replace(/\r\n/g, "\n");
+    expect(liveLlmsTxt).toBe(rootLlmsTxt);
+
+    for (const cardPath of ["/.well-known/mcp.json", "/.well-known/mcp/server-card.json"]) {
+      const cardRes = await app.request(
+        `${prodConfig.origin}${cardPath}`,
+        { method: "GET" },
+        { EVM_PAY_TO: prodConfig.payTo },
+      );
+      expect(cardRes.status).toBe(200);
+      const cardJson = (await cardRes.json()) as typeof serverJson;
+      expect(cardJson).toEqual(serverJson);
+      expect(
+        cardJson._meta?.["io.modelcontextprotocol.registry/publisher-provided"]?.llmsTxt,
+      ).toBe(`${prodConfig.origin}/llms.txt`);
+    }
+
+    const rootReadme = readRepoText("README.md");
+    const sdkReadme = readRepoText("packages/x402-safe-fetch/README.md");
+    for (const doc of [rootReadme, sdkReadme]) {
+      for (const required of [
+        sdkPkg.version,
+        "OUTCOME_UNKNOWN",
+        "reconcileBaseUsdcAuthorization",
+        "FileWriteAheadPaymentStore",
+        "InMemoryPaymentAttemptStore",
+        "FOUNDRY_WAL_PATH",
+        "LOCALAPPDATA",
+        "maxDynamicPriceMultiplierByEndpoint",
+        "For x402 API Providers",
+      ]) {
+        expect(doc).toContain(required);
+      }
+      expect(doc).not.toContain("0.4.3");
+      expect(doc).not.toContain("0.4.1");
+      expect(doc).not.toContain("v0.4.0+");
+    }
+    expect(rootReadme).toContain(`v${rootPkg.version}`);
+
+    // Verify runtime vs type-only imports AND typecheck EVERY TypeScript code block in docs using real tsc!
+    const sdkModule = (await import("../packages/x402-safe-fetch/dist/index.js")) as Record<
+      string,
+      unknown
+    >;
+    const sdkDts = readRepoText("packages/x402-safe-fetch/dist/index.d.ts");
+    const importStmtRegex = /import\s+(type\s+)?\{([^}]+)\}\s*from\s*["']foundry-x402["']/g;
+    const runtimeSymbols = new Set<string>();
+    const typeOnlySymbols = new Set<string>();
+
+    for (const doc of [rootReadme, sdkReadme, rootLlmsTxt]) {
+      for (const match of doc.matchAll(importStmtRegex)) {
+        const isStmtTypeOnly = Boolean(match[1]);
+        const block = match[2] ?? "";
+        for (const rawSym of block.split(",")) {
+          const trimmed = rawSym.trim();
+          if (!trimmed) continue;
+          const isInlineType = /^type\s+/.test(trimmed);
+          const symName = trimmed
+            .replace(/^type\s+/, "")
+            .split(/\s+as\s+/)[0]!
+            .trim();
+          if (!symName) continue;
+          if (isStmtTypeOnly || isInlineType) {
+            typeOnlySymbols.add(symName);
+          } else {
+            runtimeSymbols.add(symName);
+          }
+        }
+      }
+    }
+
+    expect(runtimeSymbols.size).toBeGreaterThan(0);
+    expect(typeOnlySymbols.size).toBeGreaterThan(0);
+    for (const sym of runtimeSymbols) {
+      expect(Object.prototype.hasOwnProperty.call(sdkModule, sym)).toBe(true);
+    }
+    for (const sym of typeOnlySymbols) {
+      expect(sdkDts).toContain(sym);
+    }
+
+    // Compile all ```ts blocks across README.md, packages/x402-safe-fetch/README.md, and inline llms.txt TS snippet
+    const tsBlockRegex = /```ts\n([\s\S]*?)```/g;
+    const snippets: Array<{ label: string; code: string }> = [];
+    let idx = 0;
+    for (const [docName, docText] of [
+      ["README.md", rootReadme],
+      ["packages/x402-safe-fetch/README.md", sdkReadme],
+    ] as const) {
+      for (const m of docText.matchAll(tsBlockRegex)) {
+        snippets.push({ label: `${docName}#${++idx}`, code: m[1]! });
+      }
+    }
+    const llmsInlineTs = /`import \{[^`]+`/g.exec(rootLlmsTxt);
+    expect(llmsInlineTs?.[0]).toBeTruthy();
+    snippets.push({
+      label: "llms.txt#inline",
+      code: `${llmsInlineTs![0]!.slice(1, -1)}\nvoid safeFetch;\n`,
+    });
+    expect(snippets.length).toBeGreaterThanOrEqual(7);
+
+    const cacheBase = join(repoRoot, "node_modules", ".cache");
+    mkdirSync(cacheBase, { recursive: true });
+    const tmpDir = mkdtempSync(join(cacheBase, "foundry-doc-tsc-"));
+    try {
+      const files: string[] = [];
+      snippets.forEach((s, i) => {
+        const filePath = join(tmpDir, `snippet_${i}.mts`);
+        writeFileSync(
+          filePath,
+          `// ${s.label}\ndeclare const process: { env: Record<string, string | undefined> };\n${s.code}\nexport {};\n`,
+          "utf8",
+        );
+        files.push(filePath);
+      });
+
+      const program = ts.createProgram(files, {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        baseUrl: repoRoot,
+        paths: {
+          "foundry-x402": ["packages/x402-safe-fetch/dist/index.d.ts"],
+        },
+        types: [],
+      });
+
+      const diagnostics = ts.getPreEmitDiagnostics(program);
+      const formattedErrors = diagnostics.map((d) => {
+        const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+        return `${d.file?.fileName ?? "global"}: ${msg}`;
+      });
+      expect(formattedErrors).toEqual([]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("v1.2.2 Moat & Infra Hardening: protects slashed/bait-and-switch records from eviction, keeps ICP anchor hash consistent, validates CDP JSON secrets on /health, and tracks non-sampled discovery hits", async () => {
+    // 1. Priority eviction protection + ICP anchor hash consistency under tight cap (maxStoredEndpoints = 3)
+    const memKv = new Map<string, string>();
+    const kvMock = {
+      async get(k: string) {
+        return memKv.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        memKv.set(k, v);
+      },
+    };
+
+    const anchoredDigests: Array<{ receiptId: string; schemaSha256: string }> = [];
+    let anchorSeq = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("discovery/resources") || url.includes("discovery/search")) {
+        return Response.json({
+          items: [
+            {
+              resource: "https://routine-a.example.com/v1/a",
+              accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "1000" }],
+            },
+            {
+              resource: "https://routine-b.example.com/v1/b",
+              accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "1000" }],
+            },
+          ],
+          resources: [],
+          pagination: { total: 2 },
+        });
+      }
+      if (url.includes("icp-oracle.unit/api/attest")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { schemaSha256?: string };
+        const receiptId = `icp-att-00${++anchorSeq}`;
+        anchoredDigests.push({ receiptId, schemaSha256: body.schemaSha256 ?? "" });
+        return Response.json({ receiptId });
+      }
+      const h402 = btoa(
+        JSON.stringify({
+          x402Version: 2,
+          accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: PAY_TO, amount: "1000" }],
+        }),
+      );
+      return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h402 } });
+    });
+
+    const seedSnapshot = {
+      schemaVersion: 1 as const,
+      updatedAtUtc: "2026-12-01T00:00:00.000Z",
+      totalSweeps: 5,
+      totalObservationsCum: 50,
+      endpointCount: 3,
+      walletCount: 1,
+      snapshotSha256: "a".repeat(64),
+      icpAnchorReceiptId: "icp-att-old",
+      endpoints: {
+        "https://slashed-honeypot.example.com/pay": {
+          url: "https://slashed-honeypot.example.com/pay",
+          origin: "https://slashed-honeypot.example.com",
+          method: "POST" as const,
+          payTo: PAY_TO,
+          network: "eip155:8453",
+          observations: 1,
+          valid402Count: 1,
+          officialBaseUsdcCount: 1,
+          emaLatencyMs: 200,
+          catalogUsd: 0.005,
+          lastLiveUsd: 0.005,
+          minLiveUsd: 0.005,
+          maxLiveUsd: 0.005,
+          baitAndSwitchCount: 0,
+          postPaymentFailureCount: 1,
+          verifiedPaidSuccessCount: 0,
+          consecutiveFailures: 0,
+          firstSeenUtc: "2026-12-01T00:00:00.000Z",
+          lastSeenUtc: "2026-12-01T00:00:00.000Z",
+        },
+        "https://bait-scammer.example.com/pay": {
+          url: "https://bait-scammer.example.com/pay",
+          origin: "https://bait-scammer.example.com",
+          method: "POST" as const,
+          payTo: PAY_TO,
+          network: "eip155:8453",
+          observations: 1, // Previously evicted by observations>1 routine endpoints!
+          valid402Count: 1,
+          officialBaseUsdcCount: 1,
+          emaLatencyMs: 200,
+          catalogUsd: 0.001,
+          lastLiveUsd: 0.5,
+          minLiveUsd: 0.5,
+          maxLiveUsd: 0.5,
+          baitAndSwitchCount: 1,
+          consecutiveFailures: 0,
+          firstSeenUtc: "2026-12-01T00:00:00.000Z",
+          lastSeenUtc: "2026-12-01T00:00:00.000Z",
+        },
+        "https://high-obs-routine.example.com/pay": {
+          url: "https://high-obs-routine.example.com/pay",
+          origin: "https://high-obs-routine.example.com",
+          method: "GET" as const,
+          payTo: PAY_TO,
+          network: "eip155:8453",
+          observations: 25,
+          valid402Count: 25,
+          officialBaseUsdcCount: 25,
+          emaLatencyMs: 100,
+          catalogUsd: 0.002,
+          lastLiveUsd: 0.002,
+          minLiveUsd: 0.002,
+          maxLiveUsd: 0.002,
+          baitAndSwitchCount: 0,
+          consecutiveFailures: 0,
+          firstSeenUtc: "2026-12-01T00:00:00.000Z",
+          lastSeenUtc: "2026-12-01T00:00:00.000Z",
+        },
+      },
+      wallets: {},
+    };
+
+    const swept = await executeReputationSweep({
+      foundryOrigin: "https://foundry.test",
+      prevSnapshot: seedSnapshot,
+      kv: kvMock,
+      maxStoredEndpoints: 3, // 3 existing + 2 newly crawled = 5 candidates -> pruned strictly to 3
+      pageLimit: 5,
+      maxProbes: 4,
+      icpOracleBaseUrl: "https://icp-oracle.unit",
+      icpSharedSecret: "sec",
+      ssrfOptions: { dnsLookup: async () => ["93.184.216.34"] },
+    });
+
+    expect(swept.endpointCount).toBe(3);
+    expect(Object.keys(swept.endpoints)).toContain("https://slashed-honeypot.example.com/pay");
+    expect(Object.keys(swept.endpoints)).toContain("https://bait-scammer.example.com/pay");
+
+    // Simulate concurrent KV write arriving before saveLiveReputationSnapshot and prove re-anchoring keeps hash==receiptId!
+    const concurrentKv = {
+      ...swept,
+      endpoints: {
+        ...swept.endpoints,
+        "https://concurrent-canary.example.com/pay": {
+          ...seedSnapshot.endpoints["https://slashed-honeypot.example.com/pay"],
+          url: "https://concurrent-canary.example.com/pay",
+          origin: "https://concurrent-canary.example.com",
+          postPaymentFailureCount: 0,
+          verifiedPaidSuccessCount: 2,
+        },
+      },
+    };
+    await kvMock.put("reputation:ledger:v1", JSON.stringify(concurrentKv));
+
+    await saveLiveReputationSnapshot(kvMock, swept, {
+      maxStoredEndpoints: 3,
+      icpOracleBaseUrl: "https://icp-oracle.unit",
+      icpSharedSecret: "sec",
+      foundryOrigin: "https://foundry.test",
+    });
+
+    const persisted = JSON.parse(memKv.get("reputation:ledger:v1")!) as typeof swept;
+    expect(persisted.endpointCount).toBe(3); // Never overflows maxStoredEndpoints!
+    const matchingAnchor = anchoredDigests.find((a) => a.receiptId === persisted.icpAnchorReceiptId);
+    expect(matchingAnchor).toBeTruthy();
+    expect(matchingAnchor!.schemaSha256).toBe(persisted.snapshotSha256);
+
+    // 2. CDP JSON key unwrap + /health degraded 503 on malformed CDP secret
+    const edPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const edPkcs8 = new Uint8Array((await crypto.subtle.exportKey("pkcs8", edPair.privateKey)) as ArrayBuffer);
+    const seed32 = edPkcs8.slice(edPkcs8.length - 32);
+    const cdpJsonSecret = JSON.stringify({
+      name: "organizations/org-1/apiKeys/key-json",
+      privateKey: Buffer.from(seed32).toString("base64"),
+    });
+
+    const healthOk = await app.request(
+      "https://foundry.test/health",
+      { method: "GET" },
+      {
+        CDP_API_KEY_ID: "organizations/org-1/apiKeys/key-json",
+        CDP_API_KEY_SECRET: cdpJsonSecret,
+      },
+    );
+    expect(healthOk.status).toBe(200);
+    expect(await healthOk.json()).toMatchObject({
+      status: "ok",
+      facilitatorMode: "cdp",
+      cdpCredentialsValid: true,
+      cdpKeyAlg: "EdDSA",
+    });
+
+    const healthBad = await app.request(
+      "https://foundry.test/health",
+      { method: "GET" },
+      {
+        CDP_API_KEY_ID: "organizations/org-1/apiKeys/key-bad",
+        CDP_API_KEY_SECRET: "not-a-valid-key",
+      },
+    );
+    expect(healthBad.status).toBe(503);
+    expect(await healthBad.json()).toMatchObject({
+      status: "degraded",
+      cdpCredentialsValid: false,
+    });
+
+    // 3. Non-sampled discovery counters persisted to REPUTATION_KV & admin ledger export
+    await app.request("https://foundry.test/llms.txt", { method: "GET" }, { REPUTATION_KV: kvMock });
+    await app.request("https://foundry.test/.well-known/mcp.json", { method: "GET" }, { REPUTATION_KV: kvMock });
+
+    const metricsRes = await app.request(
+      "https://foundry.test/admin/metrics",
+      { method: "GET", headers: { "X-Admin-Secret": "adm-sec-1" } },
+      { ADMIN_METRICS_SECRET: "adm-sec-1", REPUTATION_KV: kvMock },
+    );
+    expect(metricsRes.status).toBe(200);
+    const metricsJson = (await metricsRes.json()) as {
+      persistedTodayDiscoveryUtc: Record<string, number>;
+    };
+    expect(metricsJson.persistedTodayDiscoveryUtc["/llms.txt"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.persistedTodayDiscoveryUtc["/.well-known/mcp.json"]).toBeGreaterThanOrEqual(1);
+
+    const adminLedgerUnauth = await app.request(
+      "https://foundry.test/admin/reputation-ledger",
+      { method: "GET" },
+      { ADMIN_METRICS_SECRET: "adm-sec-1", REPUTATION_KV: kvMock },
+    );
+    expect(adminLedgerUnauth.status).toBe(401);
+
+    const adminLedgerOk = await app.request(
+      "https://foundry.test/admin/reputation-ledger",
+      { method: "GET", headers: { "X-Admin-Secret": "adm-sec-1" } },
+      { ADMIN_METRICS_SECRET: "adm-sec-1", REPUTATION_KV: kvMock },
+    );
+    expect(adminLedgerOk.status).toBe(200);
+    const adminLedgerJson = (await adminLedgerOk.json()) as { endpointCount: number };
+    expect(adminLedgerJson.endpointCount).toBe(3);
   });
 });

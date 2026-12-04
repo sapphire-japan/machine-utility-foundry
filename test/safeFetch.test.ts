@@ -10,6 +10,7 @@ import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
 import { recommendX402Endpoints } from "../src/engines/x402Recommend";
 import { planSafeFailoverRoute } from "../src/engines/x402RoutePlan";
 import {
+  DEFAULT_FOUNDRY_ORIGIN,
   FileWriteAheadPaymentStore,
   FoundryLocalMcpBridge,
   InMemoryPaymentAttemptStore,
@@ -35,7 +36,7 @@ import {
   type RoutePlanResult,
 } from "../packages/x402-safe-fetch/src/index.js";
 // @ts-expect-error -- ESM CLI script exported helper
-import { inspectCanaryDeliveryPayload, loadRankedCandidates } from "../scripts/canary-prober.mjs";
+import { buildCanaryRequestTarget, extractBazaarSampleInput, hasUnresolvedPathTemplate, inspectCanaryDeliveryPayload, loadRankedCandidates } from "../scripts/canary-prober.mjs";
 
 const TEST_FOUNDRY_ORIGIN = "https://foundry.example.test";
 const TEST_SIGNING_SECRET = "unit-test-ed25519-verdict-seed-v1";
@@ -2260,5 +2261,131 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     await expect(m3Fetch(primaryUrl)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
     expect(m3Store.listUnresolved()[0]?.nonce).toBe(sampleNonce);
     expect(m3Store.listUnresolved()[0]?.authorizer).toBe(buyerAddress);
+  });
+
+  it("v0.4.4 SDK & Canary Hardening: default in-memory double-pay guard on 1-line createSafeX402Fetch, clear missing-key error, seamless custom-domain JWKS trust, & Bazaar sample input extraction", async () => {
+    // 1. Clear actionable error when EVM_PRIVATE_KEY is missing/empty
+    expect(() => createBaseUsdcPaymentAdapter("")).toThrow("EVM_PRIVATE_KEY");
+
+    // 2. Default InMemoryPaymentAttemptStore in createSafeX402Fetch blocks duplicate retry WITHOUT explicit attemptStore!
+    const pk = ("0x" + "77".repeat(32)) as `0x${string}`;
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+    const targetUrl = "https://one-liner.example/v1/search";
+    const verdict = await buildSignedCounterpartyVerdict({
+      targetUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+
+    const baseAdapter = createBaseUsdcPaymentAdapter(pk);
+    let signCalls = 0;
+    const oneLineSafeFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      telemetry: { enabled: false },
+      paymentAdapter: {
+        signMessage: baseAdapter.signMessage,
+        createPaymentHeaders: async (res, parsed) => {
+          signCalls += 1;
+          return baseAdapter.createPaymentHeaders(res, parsed);
+        },
+      },
+      rawFetch: async (_url, init) => {
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        throw new Error("ECONNRESET mid-settlement");
+      },
+    });
+    await oneLineSafeFetch.seedVerifiedVerdict(verdict);
+
+    await expect(oneLineSafeFetch(targetUrl)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    // Immediate retry on the 1-line client MUST fail closed BEFORE signing a 2nd EIP-3009 nonce!
+    await expect(oneLineSafeFetch(targetUrl)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(signCalls).toBe(1);
+
+    // 3. Seamless custom-domain migration: custom foundryOrigin automatically trusts LEGACY_FOUNDRY_ORIGINS (workers.dev)
+    const customDomainVerifier = new JwksVerdictVerifier({
+      foundryOrigin: "https://foundry.custom-domain.example",
+      staticJwks: jwks,
+    });
+    const legacySignedProbe = await buildSignedCounterpartyVerdict({
+      targetUrl,
+      verdict: "SAFE_TO_PAY",
+    });
+    const migratedProbe: CounterpartyProbeResult = {
+      ...legacySignedProbe,
+      cryptographicAttestation: {
+        ...legacySignedProbe.cryptographicAttestation!,
+        jwksUrl: `${DEFAULT_FOUNDRY_ORIGIN}/.well-known/jwks.json`,
+      },
+    };
+    expect(await customDomainVerifier.verifyCounterpartyProbeResult(migratedProbe)).toBe(true);
+
+    // 4. Canary prober: rejects `:address` templates, extracts Bazaar query/body samples, & penalizes bare GET /search
+    expect(hasUnresolvedPathTemplate("https://x402.asterpay.io/v1/wallet-score/:address")).toBe(true);
+    expect(hasUnresolvedPathTemplate("https://api.onesource.io/api/chain/block-number")).toBe(false);
+
+    const sampleGet = extractBazaarSampleInput({
+      extensions: { bazaar: { info: { input: { method: "GET", queryParams: { city: "Tokyo" } } } } },
+    });
+    expect(sampleGet).toEqual({ kind: "query", value: { city: "Tokyo" } });
+    expect(
+      buildCanaryRequestTarget("https://x402.tbs-digital.com/weather/current", "GET", sampleGet),
+    ).toEqual({
+      url: "https://x402.tbs-digital.com/weather/current?city=Tokyo",
+      body: undefined,
+    });
+
+    const ranked = loadRankedCandidates(
+      { targets: [], maxPerCallUsd: 0.01, retestSlashed: false },
+      "foundry.example.test",
+      new Set(),
+      1,
+      {
+        endpoints: {
+          "https://x402.asterpay.io/v1/agent/deep-analysis/:address": {
+            url: "https://x402.asterpay.io/v1/agent/deep-analysis/:address",
+            method: "GET",
+            network: "eip155:8453",
+            lastLiveUsd: 0.002,
+            valid402Count: 2,
+          },
+          "https://bare-search.example/v1/search": {
+            url: "https://bare-search.example/v1/search",
+            method: "GET",
+            network: "eip155:8453",
+            lastLiveUsd: 0.002,
+            valid402Count: 2,
+          },
+          "https://with-sample.example/v1/search": {
+            url: "https://with-sample.example/v1/search",
+            method: "GET",
+            network: "eip155:8453",
+            lastLiveUsd: 0.002,
+            valid402Count: 2,
+          },
+        },
+      },
+      [
+        {
+          resource: "https://with-sample.example/v1/search",
+          extensions: { bazaar: { info: { input: { method: "GET", query: "bitcoin" } } } },
+        },
+      ],
+    );
+    expect(ranked.some((r: { url: string }) => r.url.includes(":address"))).toBe(false);
+    const sampleIdx = ranked.findIndex((r: { url: string }) => r.url === "https://with-sample.example/v1/search");
+    const bareIdx = ranked.findIndex((r: { url: string }) => r.url === "https://bare-search.example/v1/search");
+    expect(sampleIdx).toBeGreaterThanOrEqual(0);
+    expect(bareIdx).toBeGreaterThan(sampleIdx); // Sample-backed endpoint ranks strictly ahead of bare /search!
   });
 });

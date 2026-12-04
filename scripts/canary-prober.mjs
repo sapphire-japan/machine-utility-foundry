@@ -26,9 +26,12 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { registerExactEvmScheme } from "@x402/evm/exact/client";
 import {
+  FileWriteAheadPaymentStore,
   OFFICIAL_BASE_USDC,
+  X402OutcomeUnknownError,
   createSafeX402Fetch,
   createX402HttpClientAdapter,
+  getPaymentAttemptForResponse,
   isValidEvmPayTo,
   parseX402Challenge,
   recoverRecentBaseUsdcTransferTxHash,
@@ -48,6 +51,81 @@ const BASE_RPC_URLS = [
   "https://mainnet.base.org",
   "https://base-rpc.publicnode.com",
 ];
+
+const CDP_DISCOVERY_FEED = "https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources";
+const PAYAI_DISCOVERY_FEED = "https://facilitator.payai.network/discovery/resources";
+
+export function hasUnresolvedPathTemplate(rawUrl) {
+  return /\/:[a-zA-Z_]|\{[a-zA-Z_]|%7[bBdD]/.test(String(rawUrl || ""));
+}
+
+/**
+ * Extracts sample query parameters or JSON body from a Bazaar discovery resource's
+ * `extensions.bazaar.info.input` metadata so Canary never burns USDC on bare `{}` / `?` 400 errors.
+ */
+export function extractBazaarSampleInput(item) {
+  if (!item || typeof item !== "object") return null;
+  const infoInput = item?.extensions?.bazaar?.info?.input;
+  if (!infoInput || typeof infoInput !== "object") return null;
+
+  if (infoInput.queryParams && typeof infoInput.queryParams === "object" && !Array.isArray(infoInput.queryParams)) {
+    return { kind: "query", value: infoInput.queryParams };
+  }
+  if (infoInput.body !== undefined && infoInput.body !== null) {
+    return { kind: "body", value: infoInput.body };
+  }
+  // Direct key-value input object when not wrapped in HTTP transport envelope
+  const metaKeys = new Set(["type", "method", "bodyType", "headers", "queryParams", "body"]);
+  const directEntries = Object.entries(infoInput).filter(([k, v]) => !metaKeys.has(k) && v !== undefined);
+  if (directEntries.length > 0) {
+    const obj = Object.fromEntries(directEntries);
+    const methodUpper = String(infoInput.method || "").toUpperCase();
+    return {
+      kind: methodUpper === "GET" ? "query" : "body",
+      value: obj,
+    };
+  }
+  return null;
+}
+
+export function buildCanaryRequestTarget(baseUrl, method, sampleInput) {
+  const u = new URL(baseUrl);
+  if (method === "GET") {
+    if (sampleInput?.kind === "query" && sampleInput.value && typeof sampleInput.value === "object") {
+      for (const [k, v] of Object.entries(sampleInput.value)) {
+        if (v !== undefined && v !== null && !u.searchParams.has(k)) {
+          u.searchParams.set(k, String(v));
+        }
+      }
+    }
+    return { url: u.toString(), body: undefined };
+  }
+  if (sampleInput?.kind === "body" && sampleInput.value !== undefined) {
+    return {
+      url: u.toString(),
+      body: typeof sampleInput.value === "string" ? sampleInput.value : JSON.stringify(sampleInput.value),
+    };
+  }
+  return { url: u.toString(), body: "{}" };
+}
+
+function looksLikeParameterizedGetWithoutQuery(urlStr, description = "") {
+  try {
+    const u = new URL(urlStr);
+    if (u.search && u.search.length > 1) return false;
+    const pathLower = u.pathname.toLowerCase();
+    const descLower = String(description || "").toLowerCase();
+    if (/\/(search|lookup|balance|erc20-balance|live-balance|quote|convert|resolve|whois)$/i.test(pathLower)) {
+      return true;
+    }
+    if (/\bby (city|ticker|address|wallet|symbol|domain|query)\b/.test(descLower)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 function parseCliArgs(argv) {
   const opts = {
@@ -140,19 +218,44 @@ function extractEmbeddedJson(tsPath, marker) {
   return JSON.parse(trimmed);
 }
 
-export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new Set(), epochBucket = 0) {
+export function loadRankedCandidates(
+  opts,
+  foundryHost,
+  liveProbedDigests = new Set(),
+  epochBucket = 0,
+  extraLiveSnapshot = null,
+  bazaarDiscoveryItems = [],
+) {
   if (opts.targets.length > 0) {
     return opts.targets.map((url) => ({
       url,
       method: "GET",
       quotedUsd: opts.maxPerCallUsd,
+      sampleInput: null,
       infoGainScore: 1000,
       reason: "explicit-cli-target",
     }));
   }
 
-  const snapshot = extractEmbeddedJson(SNAPSHOT_TS_PATH, "export const REPUTATION_SNAPSHOT");
+  const staticSnapshot = extractEmbeddedJson(SNAPSHOT_TS_PATH, "export const REPUTATION_SNAPSHOT");
+  const snapshot =
+    extraLiveSnapshot && typeof extraLiveSnapshot.endpoints === "object"
+      ? extraLiveSnapshot
+      : staticSnapshot;
   const catalog = extractEmbeddedJson(CATALOG_TS_PATH, "export const VERIFIED_CATALOG_SEED") || [];
+
+  const sampleInputsByUrl = new Map();
+  for (const rawItem of bazaarDiscoveryItems) {
+    const resUrl =
+      typeof rawItem?.resource === "string"
+        ? rawItem.resource
+        : typeof rawItem?.resource?.url === "string"
+          ? rawItem.resource.url
+          : null;
+    if (!resUrl) continue;
+    const sample = extractBazaarSampleInput(rawItem);
+    if (sample) sampleInputsByUrl.set(resUrl, sample);
+  }
 
   const merged = new Map();
 
@@ -164,6 +267,8 @@ export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new 
       method: ep.method === "GET" ? "GET" : "POST",
       network: ep.network,
       payTo: ep.payTo,
+      description: "",
+      sampleInput: sampleInputsByUrl.get(ep.url) || null,
       quotedUsd: typeof price === "number" ? price : null,
       valid402Count: ep.valid402Count ?? 0,
       verifiedPaidSuccessCount: ep.verifiedPaidSuccessCount ?? 0,
@@ -179,21 +284,64 @@ export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new 
 
   for (const item of catalog) {
     if (!item || typeof item.url !== "string") continue;
-    if (!merged.has(item.url)) {
-      merged.set(item.url, {
-        url: item.url,
-        method: item.method === "GET" ? "GET" : "POST",
-        network: item.network,
-        payTo: item.payTo,
-        quotedUsd: item.priceUsd,
-        valid402Count: 1,
-        verifiedPaidSuccessCount: 0,
-        postPaymentFailureCount: 0,
-        washTradeSuspected: false,
-        priceVariance: false,
-        uniquePayers30d: item.uniquePayers30d ?? 0,
-      });
+    const existing = merged.get(item.url);
+    if (existing) {
+      if (!existing.description && item.description) existing.description = item.description;
+      if (!existing.sampleInput && sampleInputsByUrl.has(item.url)) {
+        existing.sampleInput = sampleInputsByUrl.get(item.url);
+      }
+      continue;
     }
+    merged.set(item.url, {
+      url: item.url,
+      method: item.method === "GET" ? "GET" : "POST",
+      network: item.network,
+      payTo: item.payTo,
+      description: item.description || "",
+      sampleInput: sampleInputsByUrl.get(item.url) || null,
+      quotedUsd: item.priceUsd,
+      valid402Count: 1,
+      verifiedPaidSuccessCount: 0,
+      postPaymentFailureCount: 0,
+      washTradeSuspected: false,
+      priceVariance: false,
+      uniquePayers30d: item.uniquePayers30d ?? 0,
+    });
+  }
+
+  for (const rawItem of bazaarDiscoveryItems) {
+    const resUrl =
+      typeof rawItem?.resource === "string"
+        ? rawItem.resource
+        : typeof rawItem?.resource?.url === "string"
+          ? rawItem.resource.url
+          : null;
+    if (!resUrl || merged.has(resUrl)) continue;
+    const acc = Array.isArray(rawItem?.accepts)
+      ? rawItem.accepts.find(
+          (a) =>
+            (a?.network === "eip155:8453" || a?.network === "base") &&
+            String(a?.asset || "").toLowerCase() === OFFICIAL_BASE_USDC,
+        )
+      : null;
+    const rawAmt = acc?.amount ?? acc?.maxAmountRequired;
+    if (!acc || !rawAmt || !/^\d+$/.test(String(rawAmt))) continue;
+    const methodUpper = String(rawItem?.extensions?.bazaar?.info?.input?.method || "POST").toUpperCase();
+    merged.set(resUrl, {
+      url: resUrl,
+      method: methodUpper === "GET" ? "GET" : "POST",
+      network: "eip155:8453",
+      payTo: acc.payTo || null,
+      description: String(acc.description || rawItem?.description || ""),
+      sampleInput: extractBazaarSampleInput(rawItem),
+      quotedUsd: Number(rawAmt) / 1e6,
+      valid402Count: 1,
+      verifiedPaidSuccessCount: 0,
+      postPaymentFailureCount: 0,
+      washTradeSuspected: false,
+      priceVariance: false,
+      uniquePayers30d: Number(rawItem?.quality?.l30DaysUniquePayers || 0),
+    });
   }
 
   const ranked = [];
@@ -201,8 +349,7 @@ export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new 
     try {
       const u = new URL(c.url);
       if (u.protocol !== "https:" || u.hostname.toLowerCase() === foundryHost) continue;
-      // Skip parameterized URL templates
-      if (c.url.includes("{") || c.url.includes("}")) continue;
+      if (hasUnresolvedPathTemplate(c.url)) continue;
     } catch {
       continue;
     }
@@ -225,11 +372,19 @@ export function loadRankedCandidates(opts, foundryHost, liveProbedDigests = new 
     } else if (alreadyProbedInLiveKv) {
       reasons.push("recheck-probed");
     }
-    // Prefer GET endpoints for parameterless mystery-shopping (avoids false 400 on generic `{}` POST)
-    if (c.method === "GET") {
+
+    if (c.sampleInput) {
+      infoGainScore += 40;
+      reasons.push("bazaar-sample-input");
+    } else if (c.method === "GET" && !looksLikeParameterizedGetWithoutQuery(c.url, c.description)) {
       infoGainScore += 35;
-      reasons.push("get-ready");
+      reasons.push("parameterless-get");
+    } else if (c.method === "GET") {
+      // Penalize queryless GET endpoints that likely require ?query= / ?address= and return 400 after payment
+      infoGainScore -= 50;
+      reasons.push("needs-query-risk");
     }
+
     if (c.washTradeSuspected) {
       infoGainScore += 45;
       reasons.push("wash-suspected");
@@ -415,19 +570,33 @@ async function main() {
   const maxPerCallMicro = usdToMicroUsdc(opts.maxPerCallUsd);
   const maxRunMicro = usdToMicroUsdc(opts.maxTotalRunUsd);
 
-  // Discover Foundry's own payTo AND live KV `probedUrlDigests` so we never self-loop or repeat already-verified URLs
+  // Discover Foundry's own payTo, live KV ledger (if ADMIN_SECRET set), AND live Bazaar sample-input feeds
   let foundryPayToLower = "";
+  let liveKvSnapshot = null;
+  let liveBazaarItems = [];
   const liveProbedDigests = new Set();
+  const adminSecret = (process.env.ADMIN_SECRET || process.env.ADMIN_METRICS_SECRET || "").trim();
+  const epochBucket = Math.floor(Date.now() / (12 * 3600_000));
+  const feedOffset = (epochBucket % 20) * 20;
+
   try {
-    const [manifestRes, statsRes] = await Promise.all([
-      fetch(`${FOUNDRY_ORIGIN}/.well-known/x402.json`, { signal: AbortSignal.timeout(4000) }),
-      fetch(`${FOUNDRY_ORIGIN}/v1/oracle/reputation-stats`, { signal: AbortSignal.timeout(4000) }),
+    const [manifestRes, statsRes, adminLedgerRes, cdpFeedRes, payaiFeedRes] = await Promise.all([
+      fetch(`${FOUNDRY_ORIGIN}/.well-known/x402.json`, { signal: AbortSignal.timeout(4000) }).catch(() => null),
+      fetch(`${FOUNDRY_ORIGIN}/v1/oracle/reputation-stats`, { signal: AbortSignal.timeout(4000) }).catch(() => null),
+      adminSecret
+        ? fetch(`${FOUNDRY_ORIGIN}/admin/reputation-ledger`, {
+            headers: { "X-Admin-Secret": adminSecret },
+            signal: AbortSignal.timeout(4500),
+          }).catch(() => null)
+        : Promise.resolve(null),
+      fetch(`${CDP_DISCOVERY_FEED}?limit=25&offset=${feedOffset}`, { signal: AbortSignal.timeout(4500) }).catch(() => null),
+      fetch(`${PAYAI_DISCOVERY_FEED}?limit=15&offset=${feedOffset}`, { signal: AbortSignal.timeout(4500) }).catch(() => null),
     ]);
-    if (manifestRes.ok) {
+    if (manifestRes?.ok) {
       const manifest = await manifestRes.json();
       foundryPayToLower = String(manifest.payTo || "").toLowerCase();
     }
-    if (statsRes.ok) {
+    if (statsRes?.ok) {
       const stats = await statsRes.json();
       if (Array.isArray(stats?.probedUrlDigests)) {
         for (const d of stats.probedUrlDigests) {
@@ -435,14 +604,31 @@ async function main() {
         }
       }
     }
+    if (adminLedgerRes?.ok) {
+      liveKvSnapshot = await adminLedgerRes.json().catch(() => null);
+    }
+    if (cdpFeedRes?.ok) {
+      const j = await cdpFeedRes.json().catch(() => null);
+      if (Array.isArray(j?.items)) liveBazaarItems.push(...j.items);
+    }
+    if (payaiFeedRes?.ok) {
+      const j = await payaiFeedRes.json().catch(() => null);
+      if (Array.isArray(j?.items)) liveBazaarItems.push(...j.items);
+    }
   } catch {
     // continue with host-level guard & static seed fallback
   }
 
-  const epochBucket = Math.floor(Date.now() / (12 * 3600_000));
-  const rawCandidates = loadRankedCandidates(opts, foundryHost, liveProbedDigests, epochBucket);
+  const rawCandidates = loadRankedCandidates(
+    opts,
+    foundryHost,
+    liveProbedDigests,
+    epochBucket,
+    liveKvSnapshot,
+    liveBazaarItems,
+  );
   console.log(
-    `\n[Canary Prober] Mode: ${opts.live ? "LIVE MICRO-SETTLEMENT" : "DRY-RUN PLAN"} | Pool: ${rawCandidates.length} candidates | Caps: <=$${opts.maxPerCallUsd}/call, <=$${opts.maxTotalRunUsd}/run\n`,
+    `\n[Canary Prober] Mode: ${opts.live ? "LIVE MICRO-SETTLEMENT" : "DRY-RUN PLAN"} | Pool: ${rawCandidates.length} candidates (${liveKvSnapshot ? "Live KV" : "Seed+Bazaar"}) | Caps: <=$${opts.maxPerCallUsd}/call, <=$${opts.maxTotalRunUsd}/run\n`,
   );
 
   // Pre-screen candidates live (free unpaid 402 check) until we fill `opts.limit` within `maxRunMicro`
@@ -452,20 +638,23 @@ async function main() {
   for (const cand of rawCandidates) {
     if (selectedPlan.length >= opts.limit) break;
     try {
-      const safeUrl = await assertSafeCanaryUrl(cand.url, foundryHost);
+      const builtReq = buildCanaryRequestTarget(cand.url, cand.method, cand.sampleInput);
+      const safeUrl = await assertSafeCanaryUrl(builtReq.url, foundryHost);
       const init = {
         method: cand.method,
         headers: cand.method === "POST" ? { "Content-Type": "application/json" } : {},
-        body: cand.method === "POST" ? "{}" : undefined,
+        body: cand.method === "POST" ? builtReq.body : undefined,
         redirect: "manual",
         signal: AbortSignal.timeout(4000),
       };
       let res = await fetch(safeUrl, init);
       let effectiveMethod = cand.method;
+      let effectiveBody = cand.method === "POST" ? builtReq.body : undefined;
       if (cand.method === "POST" && (res.status === 404 || res.status === 405)) {
         await res.body?.cancel().catch(() => {});
         res = await fetch(safeUrl, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(3500) });
         effectiveMethod = "GET";
+        effectiveBody = undefined;
       }
 
       if (res.status !== 402) {
@@ -485,6 +674,7 @@ async function main() {
       selectedPlan.push({
         url: safeUrl,
         method: effectiveMethod,
+        body: effectiveBody,
         payTo: parsed.payTo,
         amountMicroUsdc: parsed.amountMicroUsdc,
         usd: Number(parsed.amountMicroUsdc) / 1e6,
@@ -555,8 +745,15 @@ async function main() {
   const httpClient = new x402HTTPClient(x402);
 
   const feedbackPromises = [];
+  const walRaw = (process.env.FOUNDRY_WAL_PATH || "").trim();
+  const canaryWalStore =
+    walRaw.toLowerCase() === "off" || walRaw.toLowerCase() === "none"
+      ? undefined
+      : new FileWriteAheadPaymentStore(walRaw || join(ROOT, ".foundry-x402/canary-wal.jsonl"));
+
   const safeCanaryFetch = createSafeX402Fetch({
     foundryOrigin: FOUNDRY_ORIGIN,
+    attemptStore: canaryWalStore,
     paymentAdapter: createX402HttpClientAdapter(httpClient, {
       signMessage: (message) => account.signMessage({ message }),
     }),
@@ -604,14 +801,20 @@ async function main() {
       const res = await safeCanaryFetch(target.url, {
         method: target.method,
         headers: target.method === "POST" ? { "Content-Type": "application/json" } : {},
-        body: target.method === "POST" ? "{}" : undefined,
+        body: target.method === "POST" ? (target.body ?? "{}") : undefined,
       });
-      cumulativeSpentMicro += target.amountMicroUsdc;
+      const attemptRec = getPaymentAttemptForResponse(res);
+      if (attemptRec) {
+        cumulativeSpentMicro += target.amountMicroUsdc;
+      }
       const check = await inspectCanaryDeliveryPayload(res.clone());
       console.log(
-        `   HTTP ${res.status} | PayloadCheck=${check.valid ? "VALID" : `HONEYPOT/BROKEN (${check.reason})`}`,
+        `   HTTP ${res.status} | Signed=${Boolean(attemptRec)} | PayloadCheck=${check.valid ? "VALID" : `HONEYPOT/BROKEN (${check.reason})`}`,
       );
     } catch (err) {
+      if (err instanceof X402OutcomeUnknownError) {
+        cumulativeSpentMicro += target.amountMicroUsdc;
+      }
       console.log(`   Probe aborted/blocked: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

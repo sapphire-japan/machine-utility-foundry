@@ -22,9 +22,15 @@ const BASE_RPC_URLS = [
 
 const SCAN_HOURS = Math.min(
   Math.max(Number(process.env.SCAN_HOURS || "8"), 1),
-  168,
+  720,
 );
 const CHUNK_BLOCKS = 8000n;
+const EXCLUDED_SELF_WALLETS = new Set(
+  (process.env.EXCLUDED_SELF_WALLETS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => /^0x[a-f0-9]{40}$/.test(s)),
+);
 
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const TRANSFER_TOPIC =
@@ -105,9 +111,13 @@ async function queryBaseOnChainUsdcRevenue(payToAddress, scanHours) {
 
     let totalAtomic = 0n;
     let totalTransfers = 0;
+    let externalAtomic = 0n;
+    let externalTransfers = 0;
     const uniquePayers = new Set();
+    const externalUniquePayers = new Set();
     const seenTxLogKeys = new Set();
     let chunksScanned = 0;
+    const selfSet = new Set([payToAddress.toLowerCase(), ...EXCLUDED_SELF_WALLETS]);
 
     for (let cursor = startBlock; cursor <= latestBlock; cursor += CHUNK_BLOCKS) {
       const toBlock =
@@ -131,9 +141,19 @@ async function queryBaseOnChainUsdcRevenue(payToAddress, scanHours) {
           if (seenTxLogKeys.has(dedupKey)) continue;
           seenTxLogKeys.add(dedupKey);
           totalTransfers += 1;
-          if (log.data) totalAtomic += BigInt(log.data);
-          if (Array.isArray(log.topics) && log.topics[1]) {
-            uniquePayers.add("0x" + log.topics[1].slice(26).toLowerCase());
+          const amountVal = log.data ? BigInt(log.data) : 0n;
+          totalAtomic += amountVal;
+          const payerLower =
+            Array.isArray(log.topics) && log.topics[1]
+              ? "0x" + log.topics[1].slice(26).toLowerCase()
+              : null;
+          if (payerLower) {
+            uniquePayers.add(payerLower);
+            if (!selfSet.has(payerLower)) {
+              externalTransfers += 1;
+              externalAtomic += amountVal;
+              externalUniquePayers.add(payerLower);
+            }
           }
         }
       }
@@ -156,6 +176,10 @@ async function queryBaseOnChainUsdcRevenue(payToAddress, scanHours) {
       windowTransferCount: totalTransfers,
       windowUniquePayers: uniquePayers.size,
       windowInflowUsd: Number(totalAtomic) / 1_000_000,
+      externalTransferCount: externalTransfers,
+      externalUniquePayers: externalUniquePayers.size,
+      externalInflowUsd: Number(externalAtomic) / 1_000_000,
+      excludedSelfWalletCount: selfSet.size,
       currentWalletUsdcBalanceUsd: Number(balanceAtomic) / 1_000_000,
     };
   } catch (err) {

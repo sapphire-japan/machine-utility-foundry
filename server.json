@@ -3,14 +3,27 @@
   "name": "io.github.sapphire-japan/machine-utility-foundry",
   "title": "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
   "description": "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+  "repository": {
+    "url": "https://github.com/sapphire-japan/machine-utility-foundry",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "foundry-x402",
-      "version": "0.4.1",
+      "version": "0.4.4",
       "runtimeHint": "npx",
       "packageArguments": [
         {
@@ -36,6 +49,17 @@
           "description": "Maximum cumulative USD spend allowed per MCP session.",
           "default": "1.00",
           "isRequired": false
+        },
+        {
+          "name": "FOUNDRY_WAL_PATH",
+          "description": "Optional path for the pre-send fsync JSONL payment WAL (default resolves via LOCALAPPDATA, XDG_STATE_HOME, or ~/.foundry-x402/wal.jsonl; set to 'off' or 'none' to disable).",
+          "isRequired": false
+        },
+        {
+          "name": "FOUNDRY_BASE_URL",
+          "description": "Optional Machine Utility Foundry origin URL override.",
+          "default": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+          "isRequired": false
         }
       ],
       "transport": {
@@ -48,5 +72,15 @@
       "type": "streamable-http",
       "url": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/mcp"
     }
-  ]
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "x402Manifest": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/x402",
+      "jwks": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/jwks.json",
+      "openapi": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/openapi.json",
+      "llmsTxt": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/llms.txt",
+      "reputationStats": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/oracle/reputation-stats",
+      "recommendPreview": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev/v1/x402/recommend-preview?need=web+search"
+    }
+  }
 }

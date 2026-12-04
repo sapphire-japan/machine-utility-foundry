@@ -91,6 +91,7 @@ import {
   buildFacilitatorConfig,
   buildPolygonJpycAcceptOption,
   POLYGON_MAINNET_CAIP2,
+  validateCdpCredentials,
 } from "./cdpFacilitator.js";
 
 export interface Bindings {
@@ -1158,7 +1159,24 @@ function buildApp() {
     });
   });
 
+  const trackDiscovery = (
+    c: { env?: Bindings; executionCtx?: { waitUntil(promise: Promise<unknown>): void } },
+    surface: string,
+  ) => {
+    telemetry.recordDiscoveryHit(surface, {
+      kv: c.env?.REPUTATION_KV,
+      waitUntil: (p) => {
+        try {
+          c.executionCtx?.waitUntil(p);
+        } catch {
+          // test runtime without ExecutionContext
+        }
+      },
+    });
+  };
+
   app.get("/.well-known/x402", (c) => {
+    trackDiscovery(c, "/.well-known/x402");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json(buildX402Manifest(getDiscoveryConfig(c)));
   });
@@ -1171,22 +1189,27 @@ function buildApp() {
     return c.json(await getFoundryPublicJwks(signingSecret));
   });
   app.get("/.well-known/x402.json", (c) => {
+    trackDiscovery(c, "/.well-known/x402");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json(buildX402Manifest(getDiscoveryConfig(c)));
   });
   app.get("/.well-known/mcp.json", (c) => {
+    trackDiscovery(c, "/.well-known/mcp.json");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json(buildMcpServerCard(getDiscoveryConfig(c)));
   });
   app.get("/.well-known/mcp/server-card.json", (c) => {
+    trackDiscovery(c, "/.well-known/mcp/server-card.json");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json(buildMcpServerCard(getDiscoveryConfig(c)));
   });
   app.get("/openapi.json", (c) => {
+    trackDiscovery(c, "/openapi.json");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json(buildOpenApiSpec(getDiscoveryConfig(c)));
   });
   app.get("/llms.txt", (c) => {
+    trackDiscovery(c, "/llms.txt");
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.text(buildLlmsTxt(getDiscoveryConfig(c)));
   });
@@ -1216,6 +1239,7 @@ function buildApp() {
 
   // Hardened Remote MCP Hub (Free Read-Only Tools + Batch JSON-RPC + @x402/mcp `_meta` & Header Paid Bridge)
   app.post("/mcp", async (c) => {
+    trackDiscovery(c, "/mcp");
     const hasPaymentHeader = hasPlausiblePaymentAttempt(c);
     const maxMcpBytes = hasPaymentHeader ? OPENAPI_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
     const mcpBounds = { maxDepth: 64, maxKeys: 10000, maxArrayLen: 10000 };
@@ -1538,7 +1562,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.2.1",
+      version: "1.2.2",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -1565,25 +1589,40 @@ function buildApp() {
     });
   });
 
-  app.get("/health", (c) => {
+  app.get("/health", async (c) => {
     const facResolved = buildFacilitatorConfig({
       cdpApiKeyId: c.env?.CDP_API_KEY_ID,
       cdpApiKeySecret: c.env?.CDP_API_KEY_SECRET,
       fallbackFacilitatorUrl: c.env?.X402_FACILITATOR_URL,
     });
-    return c.json({
-      status: "ok",
-      version: "1.2.1",
-      endpointCount: 8,
-      freeDiscoveryCount: 4,
-      preSettled: true,
-      facilitatorMode: facResolved.mode,
-      polygonJpycEnabled: (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true",
-      x402Enabled: (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false",
-      icpOracleConfigured: Boolean(c.env?.ICP_ORACLE_BASE_URL),
-      icpBudgetGuardConfigured: Boolean(c.env?.ICP_BUDGET_GUARD_BASE_URL),
-      reputationKvBound: Boolean(c.env?.REPUTATION_KV),
+    const cdpCheck = await validateCdpCredentials({
+      cdpApiKeyId: c.env?.CDP_API_KEY_ID,
+      cdpApiKeySecret: c.env?.CDP_API_KEY_SECRET,
     });
+    const healthy = cdpCheck.valid;
+    return c.json(
+      {
+        status: healthy ? "ok" : "degraded",
+        version: "1.2.2",
+        endpointCount: 8,
+        freeDiscoveryCount: 4,
+        preSettled: true,
+        facilitatorMode: facResolved.mode,
+        ...(cdpCheck.configured
+          ? {
+              cdpCredentialsValid: cdpCheck.valid,
+              ...(cdpCheck.alg ? { cdpKeyAlg: cdpCheck.alg } : {}),
+              ...(cdpCheck.error ? { cdpError: cdpCheck.error } : {}),
+            }
+          : {}),
+        polygonJpycEnabled: (c.env?.ENABLE_POLYGON_JPYC ?? "false").toLowerCase() === "true",
+        x402Enabled: (c.env?.X402_ENABLED ?? "true").toLowerCase() !== "false",
+        icpOracleConfigured: Boolean(c.env?.ICP_ORACLE_BASE_URL),
+        icpBudgetGuardConfigured: Boolean(c.env?.ICP_BUDGET_GUARD_BASE_URL),
+        reputationKvBound: Boolean(c.env?.REPUTATION_KV),
+      },
+      healthy ? 200 : 503,
+    );
   });
 
   // Isolated Admin Diagnostics
@@ -1598,7 +1637,30 @@ function buildApp() {
     if (!supplied || !(await sha256TimingSafeEqual(supplied, expected))) {
       return c.json({ error: "Unauthorized" }, 401);
     }
-    return c.json(telemetry.getIsolateDiagnosticSummary());
+    if (c.env?.REPUTATION_KV) {
+      await telemetry.flushPendingDiscoveryHits(c.env.REPUTATION_KV);
+    }
+    const persistedTodayDiscovery = await telemetry.readDailyDiscoverySummary(c.env?.REPUTATION_KV);
+    return c.json({
+      ...telemetry.getIsolateDiagnosticSummary(),
+      persistedTodayDiscoveryUtc: persistedTodayDiscovery,
+    });
+  });
+
+  // Admin-authenticated Full Live Reputation Ledger Export (powers Active Canary live candidate selection)
+  app.get("/admin/reputation-ledger", async (c) => {
+    const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
+    if (!expected) {
+      return c.json({ error: "ADMIN_METRICS_SECRET is not configured" }, 503);
+    }
+    const headerSecret = c.req.header("x-admin-secret")?.trim();
+    const bearer = c.req.header("authorization")?.replace(/^Bearer\s+/i, "").trim();
+    const supplied = headerSecret || bearer || "";
+    if (!supplied || !(await sha256TimingSafeEqual(supplied, expected))) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const ledger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV, { bypassCache: true });
+    return c.json(ledger, 200);
   });
 
   // Admin-authenticated Immediate Edge Reputation Sweep + KV Save + IC Mainnet Anchor
@@ -1615,10 +1677,11 @@ function buildApp() {
     }
 
     const origin = new URL(c.req.url).origin;
-    const prev = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
+    const prev = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV, { bypassCache: true });
     const updated = await executeReputationSweep({
       foundryOrigin: origin,
       prevSnapshot: prev,
+      kv: c.env?.REPUTATION_KV,
       pageLimit: 16,
       maxProbes: 14,
       concurrency: 6,
@@ -1628,7 +1691,11 @@ function buildApp() {
       // skipping redundant DoH lookups keeps subrequests strictly <= 17 (well under CF Free 50 cap).
       ssrfOptions: { dnsLookup: async () => [] },
     });
-    await saveLiveReputationSnapshot(c.env?.REPUTATION_KV, updated);
+    await saveLiveReputationSnapshot(c.env?.REPUTATION_KV, updated, {
+      icpOracleBaseUrl: c.env?.ICP_ORACLE_BASE_URL,
+      icpSharedSecret: c.env?.ICP_ORACLE_SHARED_SECRET,
+      foundryOrigin: origin,
+    });
 
     return c.json({
       ok: true,
@@ -1712,6 +1779,7 @@ function buildApp() {
 
   // Public Cached Reputation Ledger Summary (zero KV writes on GET; Cron handles 2h sweeps)
   app.get("/v1/oracle/reputation-stats", async (c) => {
+    trackDiscovery(c, "/v1/oracle/reputation-stats");
     const origin = new URL(c.req.url).origin;
     const ledger = await loadLiveReputationSnapshot(c.env?.REPUTATION_KV);
     const epValues = Object.values(ledger.endpoints ?? {});
@@ -1784,6 +1852,7 @@ function buildApp() {
 
   // Free Public x402 Recommendation Preview (zero friction -> funnels to paid /v1/x402/recommend)
   app.get("/v1/x402/recommend-preview", async (c) => {
+    trackDiscovery(c, "/v1/x402/recommend-preview");
     const need = (c.req.query("need") ?? "").trim();
     if (need.length < 2 || need.length > 300) {
       return c.json({ error: "Query parameter 'need' (2..300 chars) is required." }, 400);
@@ -1891,6 +1960,8 @@ function buildApp() {
       const res = await recordVerifiedDeliveryOutcome(body, {
         foundryOrigin: origin,
         kv: c.env?.REPUTATION_KV,
+        icpOracleBaseUrl: c.env?.ICP_ORACLE_BASE_URL,
+        icpSharedSecret: c.env?.ICP_ORACLE_SHARED_SECRET,
         ssrfOptions: { dnsLookup: async () => [] },
       });
       return c.json(res, res.recorded ? 200 : 422);
@@ -2039,10 +2110,11 @@ export const app = buildApp();
 
 export async function runScheduledReputationSweep(env: Bindings): Promise<void> {
   const origin = (env.PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, "");
-  const prev = await loadLiveReputationSnapshot(env.REPUTATION_KV);
+  const prev = await loadLiveReputationSnapshot(env.REPUTATION_KV, { bypassCache: true });
   const updated = await executeReputationSweep({
     foundryOrigin: origin,
     prevSnapshot: prev,
+    kv: env.REPUTATION_KV,
     pageLimit: 16,
     maxProbes: 14,
     concurrency: 6,
@@ -2050,7 +2122,11 @@ export async function runScheduledReputationSweep(env: Bindings): Promise<void> 
     icpSharedSecret: env.ICP_ORACLE_SHARED_SECRET,
     ssrfOptions: { dnsLookup: async () => [] },
   });
-  await saveLiveReputationSnapshot(env.REPUTATION_KV, updated);
+  await saveLiveReputationSnapshot(env.REPUTATION_KV, updated, {
+    icpOracleBaseUrl: env.ICP_ORACLE_BASE_URL,
+    icpSharedSecret: env.ICP_ORACLE_SHARED_SECRET,
+    foundryOrigin: origin,
+  });
 }
 
 export default {

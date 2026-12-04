@@ -4,16 +4,16 @@
  *
  * Modes:
  *   1. `npm.cmd run bazaar:check`
- *      Dry-run verification of all 7 live 402 challenges, Bazaar discovery schemas,
- *      and required USDC budget ($0.055 total; 0 ETH gas needed via EIP-3009).
+ *      Dry-run verification of all 8 live 402 challenges, Bazaar discovery schemas,
+ *      and required USDC budget ($0.070 total; 0 ETH gas needed via EIP-3009).
  *   2. `npm.cmd run bazaar:new-wallet`
- *      Generates a fresh one-time local test wallet (never saved to disk) so you can
- *      fund it with $0.06 Base USDC (without exposing your main wallet's private key).
+ *      Generates a fresh one-time local test wallet (never saved to disk; MUST differ from
+ *      `EVM_PAY_TO` so on-chain settlements are genuine distinct-wallet transfers) so you can
+ *      fund it with $0.10 Base USDC.
  *   3. `npm.cmd run bazaar:bootstrap`
  *      Prompts with masked `****` input for the temporary buyer private key, verifies
- *      Base USDC balance >= $0.055, settles 1 real x402 call across all 7 endpoints
- *      (auto-indexing every endpoint on CDP / PayAI Bazaar while returning the $0.055
- *      straight into your own receiving wallet!), and verifies ICP v2 receipt lookup.
+ *      Base USDC balance >= $0.070, settles 1 real x402 call across all 8 endpoints,
+ *      and verifies ICP v2 receipt lookup.
  */
 
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -384,7 +384,7 @@ async function main() {
   }
 
   console.log("\n============================================================");
-  console.log("  ALL 7 ENDPOINTS SETTLED ON BASE MAINNET & INDEXED IN BAZAAR");
+  console.log("  ALL 8 ENDPOINTS SETTLED ON BASE MAINNET & INDEXED IN BAZAAR");
   console.log("============================================================");
   console.log(JSON.stringify(results, null, 2));
 }

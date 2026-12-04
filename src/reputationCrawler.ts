@@ -47,8 +47,8 @@ const PAYAI_FEED_BASE = "https://facilitator.payai.network/discovery/resources";
 const SEARCH_ROTATION_TERMS = ["api", "search", "crypto", "agent", "data", "trust", "token", "web"];
 
 const MAX_URL_KEY_LENGTH = 512;
-const MAX_STORED_ENDPOINTS = 500;
-const MAX_STORED_WALLETS = 500;
+export const MAX_STORED_ENDPOINTS = 2000;
+export const MAX_STORED_WALLETS = 1000;
 const MAX_OFFSET_WRAP = 4000;
 const FORBIDDEN_OBJECT_KEYS = new Set([
   "__proto__",
@@ -75,6 +75,9 @@ export interface KvNamespaceLike {
 export interface ReputationSweepOptions {
   foundryOrigin: string;
   prevSnapshot: ExtendedReputationSnapshot;
+  kv?: KvNamespaceLike;
+  maxStoredEndpoints?: number;
+  maxStoredWallets?: number;
   pageLimit?: number;
   maxProbes?: number;
   concurrency?: number;
@@ -82,6 +85,105 @@ export interface ReputationSweepOptions {
   icpOracleBaseUrl?: string;
   icpSharedSecret?: string;
   ssrfOptions?: SsrfCheckOptions;
+}
+
+export function endpointRetentionPriorityTier(ep: EndpointReputationRecord): number {
+  if ((ep.postPaymentFailureCount ?? 0) > 0 || (ep.verifiedPaidSuccessCount ?? 0) > 0) {
+    return 4; // Highest priority: real Base USDC settled/slashed on-chain evidence
+  }
+  if ((ep.baitAndSwitchCount ?? 0) > 0) {
+    return 3; // Price bait-and-switch offenders must never be forgotten at observations=1
+  }
+  if (ep.washTradeSuspected) {
+    return 2; // Suspected wash-trading bots
+  }
+  if ((ep.valid402Count ?? 0) > 0) {
+    return 1; // Healthy live 402 endpoints
+  }
+  return 0;
+}
+
+export function compareEndpointRetentionPriority(
+  a: EndpointReputationRecord,
+  b: EndpointReputationRecord,
+): number {
+  const tierDiff = endpointRetentionPriorityTier(b) - endpointRetentionPriorityTier(a);
+  if (tierDiff !== 0) return tierDiff;
+  const paidEvidenceB = (b.verifiedPaidSuccessCount ?? 0) + (b.postPaymentFailureCount ?? 0);
+  const paidEvidenceA = (a.verifiedPaidSuccessCount ?? 0) + (a.postPaymentFailureCount ?? 0);
+  if (paidEvidenceB !== paidEvidenceA) return paidEvidenceB - paidEvidenceA;
+  if ((b.baitAndSwitchCount ?? 0) !== (a.baitAndSwitchCount ?? 0)) {
+    return (b.baitAndSwitchCount ?? 0) - (a.baitAndSwitchCount ?? 0);
+  }
+  if (b.observations !== a.observations) return b.observations - a.observations;
+  return b.lastSeenUtc.localeCompare(a.lastSeenUtc);
+}
+
+function pruneAndRebuildLedgerAggregates(
+  endpointEntries: Iterable<[string, EndpointReputationRecord]>,
+  maxEndpoints = MAX_STORED_ENDPOINTS,
+  maxWallets = MAX_STORED_WALLETS,
+): {
+  boundedEndpoints: Record<string, EndpointReputationRecord>;
+  boundedWallets: Record<string, WalletReputationRecord>;
+  endpointCount: number;
+  walletCount: number;
+} {
+  const sortedEndpoints = Array.from(endpointEntries)
+    .filter(([k, v]) => isSafeDictionaryKey(k) && Boolean(v) && typeof v === "object")
+    .sort(([, a], [, b]) => compareEndpointRetentionPriority(a, b))
+    .slice(0, Math.max(1, maxEndpoints));
+
+  const boundedEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+  for (const [k, v] of sortedEndpoints) {
+    boundedEndpoints[k] = v;
+  }
+
+  const walletMap = new Map<string, WalletReputationRecord>();
+  for (const ep of Object.values(boundedEndpoints)) {
+    const cleanPayTo = sanitizePayToAddress(ep.payTo, ep.network);
+    if (!cleanPayTo) continue;
+    const wk = cleanPayTo.toLowerCase();
+    if (!isSafeDictionaryKey(wk)) continue;
+
+    const cur = walletMap.get(wk) ?? {
+      payTo: cleanPayTo,
+      endpointCount: 0,
+      totalObservations: 0,
+      healthyCount: 0,
+      baitAndSwitchCount: 0,
+      firstSeenUtc: ep.firstSeenUtc,
+      lastSeenUtc: ep.lastSeenUtc,
+    };
+    cur.endpointCount += 1;
+    cur.totalObservations += ep.observations;
+    cur.healthyCount += ep.valid402Count;
+    cur.baitAndSwitchCount += ep.baitAndSwitchCount;
+    if (ep.firstSeenUtc < cur.firstSeenUtc) cur.firstSeenUtc = ep.firstSeenUtc;
+    if (ep.lastSeenUtc > cur.lastSeenUtc) cur.lastSeenUtc = ep.lastSeenUtc;
+    walletMap.set(wk, cur);
+  }
+
+  const sortedWallets = Array.from(walletMap.entries())
+    .sort(
+      ([, a], [, b]) =>
+        b.baitAndSwitchCount - a.baitAndSwitchCount ||
+        b.totalObservations - a.totalObservations ||
+        b.lastSeenUtc.localeCompare(a.lastSeenUtc),
+    )
+    .slice(0, Math.max(1, maxWallets));
+
+  const boundedWallets: Record<string, WalletReputationRecord> = Object.create(null);
+  for (const [wk, wv] of sortedWallets) {
+    boundedWallets[wk] = wv;
+  }
+
+  return {
+    boundedEndpoints,
+    boundedWallets,
+    endpointCount: Object.keys(boundedEndpoints).length,
+    walletCount: Object.keys(boundedWallets).length,
+  };
 }
 
 let memoryCachedSnapshot: ExtendedReputationSnapshot | null = null;
@@ -580,63 +682,60 @@ export async function executeReputationSweep(
     });
   }
 
-  // Prune to MAX_STORED_ENDPOINTS (prioritizing healthy multi-observation records + recent sweeps)
-  const sortedEndpoints = Array.from(endpointMap.entries())
-    .sort(
-      ([, a], [, b]) =>
-        b.observations - a.observations || b.lastSeenUtc.localeCompare(a.lastSeenUtc),
-    )
-    .slice(0, MAX_STORED_ENDPOINTS);
-
-  const boundedEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
-  for (const [k, v] of sortedEndpoints) {
-    if (isSafeDictionaryKey(k)) {
-      boundedEndpoints[k] = v;
+  // Merge any concurrent KV delivery-feedback / scam flags BEFORE pruning & ICP anchoring
+  let concurrentMaxObsCum = prev.totalObservationsCum ?? 0;
+  if (opts.kv) {
+    try {
+      const latestRaw = await opts.kv.get(KV_LEDGER_KEY, "text");
+      if (latestRaw) {
+        const latest = JSON.parse(latestRaw) as ExtendedReputationSnapshot;
+        if (latest && latest.schemaVersion === 1 && latest.endpoints && typeof latest.endpoints === "object") {
+          concurrentMaxObsCum = Math.max(concurrentMaxObsCum, latest.totalObservationsCum ?? 0);
+          for (const [k, kvEp] of Object.entries(latest.endpoints)) {
+            if (!isSafeDictionaryKey(k) || !kvEp) continue;
+            const cur = endpointMap.get(k);
+            if (!cur) {
+              if (endpointRetentionPriorityTier(kvEp) >= 2) {
+                endpointMap.set(k, { ...kvEp, payTo: sanitizePayToAddress(kvEp.payTo, kvEp.network) });
+              }
+            } else {
+              cur.verifiedPaidSuccessCount = Math.max(
+                cur.verifiedPaidSuccessCount ?? 0,
+                kvEp.verifiedPaidSuccessCount ?? 0,
+              );
+              cur.postPaymentFailureCount = Math.max(
+                cur.postPaymentFailureCount ?? 0,
+                kvEp.postPaymentFailureCount ?? 0,
+              );
+              cur.baitAndSwitchCount = Math.max(
+                cur.baitAndSwitchCount ?? 0,
+                kvEp.baitAndSwitchCount ?? 0,
+              );
+              cur.washTradeSuspected = Boolean(cur.washTradeSuspected || kvEp.washTradeSuspected);
+            }
+          }
+        }
+      }
+    } catch {
+      // Proceed cleanly if KV pre-anchor read fails
     }
   }
 
-  // Deterministically recompute wallet aggregates
-  const walletMap = new Map<string, WalletReputationRecord>();
-  for (const ep of Object.values(boundedEndpoints)) {
-    const cleanPayTo = sanitizePayToAddress(ep.payTo, ep.network);
-    if (!cleanPayTo) continue;
-    const wk = cleanPayTo.toLowerCase();
-    if (!isSafeDictionaryKey(wk)) continue;
-
-    const cur = walletMap.get(wk) ?? {
-      payTo: cleanPayTo,
-      endpointCount: 0,
-      totalObservations: 0,
-      healthyCount: 0,
-      baitAndSwitchCount: 0,
-      firstSeenUtc: ep.firstSeenUtc,
-      lastSeenUtc: ep.lastSeenUtc,
-    };
-    cur.endpointCount += 1;
-    cur.totalObservations += ep.observations;
-    cur.healthyCount += ep.valid402Count;
-    cur.baitAndSwitchCount += ep.baitAndSwitchCount;
-    if (ep.firstSeenUtc < cur.firstSeenUtc) cur.firstSeenUtc = ep.firstSeenUtc;
-    if (ep.lastSeenUtc > cur.lastSeenUtc) cur.lastSeenUtc = ep.lastSeenUtc;
-    walletMap.set(wk, cur);
-  }
-
-  const boundedWallets: Record<string, WalletReputationRecord> = Object.create(null);
-  for (const [wk, wv] of Array.from(walletMap.entries()).slice(0, MAX_STORED_WALLETS)) {
-    if (isSafeDictionaryKey(wk)) {
-      boundedWallets[wk] = wv;
-    }
-  }
+  // Prune to MAX_STORED_ENDPOINTS with strict priority protection for slashed, paid-verified, bait-and-switch & wash records
+  const { boundedEndpoints, boundedWallets, endpointCount, walletCount } =
+    pruneAndRebuildLedgerAggregates(
+      endpointMap.entries(),
+      opts.maxStoredEndpoints ?? MAX_STORED_ENDPOINTS,
+      opts.maxStoredWallets ?? MAX_STORED_WALLETS,
+    );
 
   const feedCursors: ReputationFeedCursors = {
     cdpOffset: cdpPage.nextOffset,
     payaiOffset: payaiPage.nextOffset,
   };
 
-  const endpointCount = Object.keys(boundedEndpoints).length;
-  const walletCount = Object.keys(boundedWallets).length;
   const totalSweeps = (prev.totalSweeps ?? 0) + 1;
-  const totalObservationsCum = (prev.totalObservationsCum ?? 0) + newObsCount;
+  const totalObservationsCum = concurrentMaxObsCum + newObsCount;
 
   const { sha256: snapshotSha256 } = await canonicalHash({
     schemaVersion: 1,
@@ -737,6 +836,13 @@ export async function loadLiveReputationSnapshot(
 export async function saveLiveReputationSnapshot(
   kv: KvNamespaceLike | undefined,
   snapshot: ExtendedReputationSnapshot,
+  options?: {
+    maxStoredEndpoints?: number;
+    maxStoredWallets?: number;
+    icpOracleBaseUrl?: string;
+    icpSharedSecret?: string;
+    foundryOrigin?: string;
+  },
 ): Promise<void> {
   let mergedSnapshot = snapshot;
   if (kv) {
@@ -745,50 +851,105 @@ export async function saveLiveReputationSnapshot(
       if (latestRaw) {
         const latest = JSON.parse(latestRaw) as ExtendedReputationSnapshot;
         if (latest && latest.schemaVersion === 1 && latest.endpoints && typeof latest.endpoints === "object") {
-          const mergedEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+          const candidateMap = new Map<string, EndpointReputationRecord>();
           for (const [k, v] of Object.entries(snapshot.endpoints ?? {})) {
-            if (isSafeDictionaryKey(k)) mergedEndpoints[k] = { ...v };
+            if (isSafeDictionaryKey(k) && v) candidateMap.set(k, { ...v });
           }
           let changed = false;
           for (const [k, prevEp] of Object.entries(latest.endpoints)) {
             if (!isSafeDictionaryKey(k) || !prevEp) continue;
-            const curEp = mergedEndpoints[k];
+            const curEp = candidateMap.get(k);
             const prevSucc = prevEp.verifiedPaidSuccessCount ?? 0;
             const prevFail = prevEp.postPaymentFailureCount ?? 0;
-            if (!curEp && (prevSucc > 0 || prevFail > 0)) {
-              mergedEndpoints[k] = { ...prevEp };
+            const prevBait = prevEp.baitAndSwitchCount ?? 0;
+            if (!curEp && (prevSucc > 0 || prevFail > 0 || prevBait > 0)) {
+              candidateMap.set(k, { ...prevEp });
               changed = true;
             } else if (curEp) {
               const nextSucc = Math.max(curEp.verifiedPaidSuccessCount ?? 0, prevSucc);
               const nextFail = Math.max(curEp.postPaymentFailureCount ?? 0, prevFail);
+              const nextBait = Math.max(curEp.baitAndSwitchCount ?? 0, prevBait);
               if (
                 nextSucc !== (curEp.verifiedPaidSuccessCount ?? 0) ||
-                nextFail !== (curEp.postPaymentFailureCount ?? 0)
+                nextFail !== (curEp.postPaymentFailureCount ?? 0) ||
+                nextBait !== (curEp.baitAndSwitchCount ?? 0)
               ) {
                 curEp.verifiedPaidSuccessCount = nextSucc;
                 curEp.postPaymentFailureCount = nextFail;
+                curEp.baitAndSwitchCount = nextBait;
                 changed = true;
               }
             }
           }
           if (changed) {
-            const endpointCount = Object.keys(mergedEndpoints).length;
+            const { boundedEndpoints, boundedWallets, endpointCount, walletCount } =
+              pruneAndRebuildLedgerAggregates(
+                candidateMap.entries(),
+                options?.maxStoredEndpoints ?? MAX_STORED_ENDPOINTS,
+                options?.maxStoredWallets ?? MAX_STORED_WALLETS,
+              );
+            const totalObservationsCum = Math.max(
+              snapshot.totalObservationsCum,
+              latest.totalObservationsCum ?? 0,
+            );
             const { sha256: snapshotSha256 } = await canonicalHash({
               schemaVersion: 1,
               updatedAtUtc: snapshot.updatedAtUtc,
               totalSweeps: snapshot.totalSweeps,
-              totalObservationsCum: Math.max(snapshot.totalObservationsCum, latest.totalObservationsCum ?? 0),
+              totalObservationsCum,
               endpointCount,
-              walletCount: snapshot.walletCount,
-              endpoints: mergedEndpoints,
-              wallets: snapshot.wallets,
+              walletCount,
+              endpoints: boundedEndpoints,
+              wallets: boundedWallets,
             });
+
+            // Never preserve a stale icpAnchorReceiptId whose schemaSha256 != snapshotSha256!
+            let icpAnchorReceiptId: string | null =
+              snapshotSha256 === snapshot.snapshotSha256
+                ? snapshot.icpAnchorReceiptId
+                : snapshotSha256 === latest.snapshotSha256
+                  ? (latest.icpAnchorReceiptId ?? null)
+                  : null;
+            if (!icpAnchorReceiptId && options?.icpOracleBaseUrl?.trim() && options?.foundryOrigin) {
+              try {
+                const receipt = await attestArtifact(
+                  {
+                    agentId: "foundry-edge-reputation-merger",
+                    artifactType: "x402-reputation-ledger-v1",
+                    payload: {
+                      snapshotSha256,
+                      endpointCount,
+                      walletCount,
+                      totalObservationsCum,
+                      totalSweeps: snapshot.totalSweeps,
+                      updatedAtUtc: snapshot.updatedAtUtc,
+                    },
+                    policyVersion: "reputation-v1.2",
+                  },
+                  {
+                    icpOracleBaseUrl: options.icpOracleBaseUrl,
+                    icpSharedSecret: options.icpSharedSecret,
+                    publicOrigin: options.foundryOrigin,
+                    schemaSha256Override: snapshotSha256,
+                  },
+                );
+                if (receipt.anchoredOnChain && receipt.receiptId) {
+                  icpAnchorReceiptId = receipt.receiptId;
+                }
+              } catch {
+                icpAnchorReceiptId = null;
+              }
+            }
+
             mergedSnapshot = {
               ...snapshot,
-              totalObservationsCum: Math.max(snapshot.totalObservationsCum, latest.totalObservationsCum ?? 0),
+              totalObservationsCum,
               endpointCount,
+              walletCount,
               snapshotSha256,
-              endpoints: mergedEndpoints,
+              icpAnchorReceiptId,
+              endpoints: boundedEndpoints,
+              wallets: boundedWallets,
             };
           }
         }
@@ -920,6 +1081,9 @@ export async function recordVerifiedDeliveryOutcome(
     kv?: KvNamespaceLike;
     rpcUrls?: string[];
     ssrfOptions?: SsrfCheckOptions;
+    icpOracleBaseUrl?: string;
+    icpSharedSecret?: string;
+    maxStoredEndpoints?: number;
   },
 ): Promise<DeliveryFeedbackResult> {
   const txHash = (req.txHash ?? "").trim().toLowerCase();
@@ -1132,12 +1296,12 @@ export async function recordVerifiedDeliveryOutcome(
 
     const ledger = await loadLiveReputationSnapshot(opts.kv, { bypassCache: true });
     const nowUtc = new Date().toISOString();
-    const nextEndpoints: Record<string, EndpointReputationRecord> = Object.create(null);
+    const candidateMap = new Map<string, EndpointReputationRecord>();
     for (const [k, v] of Object.entries(ledger.endpoints ?? {})) {
-      if (isSafeDictionaryKey(k)) nextEndpoints[k] = { ...v };
+      if (isSafeDictionaryKey(k) && v) candidateMap.set(k, { ...v });
     }
 
-    const cur = nextEndpoints[norm.key] ?? {
+    const cur = candidateMap.get(norm.key) ?? {
       url: norm.key,
       origin: norm.origin,
       method: "POST",
@@ -1162,30 +1326,78 @@ export async function recordVerifiedDeliveryOutcome(
     cur.postPaymentFailureCount =
       (cur.postPaymentFailureCount ?? 0) + (req.outcome === "POST_PAYMENT_FAILURE" ? 1 : 0);
     cur.lastSeenUtc = nowUtc;
-    nextEndpoints[norm.key] = cur;
+    candidateMap.set(norm.key, cur);
 
-    const endpointCount = Object.keys(nextEndpoints).length;
+    const { boundedEndpoints, boundedWallets, endpointCount, walletCount } =
+      pruneAndRebuildLedgerAggregates(
+        candidateMap.entries(),
+        opts.maxStoredEndpoints ?? MAX_STORED_ENDPOINTS,
+        MAX_STORED_WALLETS,
+      );
+    const totalObservationsCum = ledger.totalObservationsCum + 1;
     const { sha256: snapshotSha256 } = await canonicalHash({
       schemaVersion: 1,
       updatedAtUtc: nowUtc,
       totalSweeps: ledger.totalSweeps,
-      totalObservationsCum: ledger.totalObservationsCum + 1,
+      totalObservationsCum,
       endpointCount,
-      walletCount: ledger.walletCount,
-      endpoints: nextEndpoints,
-      wallets: ledger.wallets,
+      walletCount,
+      endpoints: boundedEndpoints,
+      wallets: boundedWallets,
     });
+
+    // Anchor updated slashing/delivery snapshot on IC Mainnet when configured; otherwise clear stale receiptId
+    // so snapshotSha256 never diverges from the on-chain receipt's attested digest.
+    let icpAnchorReceiptId: string | null = null;
+    if (opts.icpOracleBaseUrl?.trim()) {
+      try {
+        const receipt = await attestArtifact(
+          {
+            agentId: "foundry-delivery-feedback-oracle",
+            artifactType: "x402-reputation-ledger-v1",
+            payload: {
+              snapshotSha256,
+              endpointCount,
+              walletCount,
+              totalObservationsCum,
+              totalSweeps: ledger.totalSweeps,
+              updatedAtUtc: nowUtc,
+            },
+            policyVersion: "reputation-v1.2",
+          },
+          {
+            icpOracleBaseUrl: opts.icpOracleBaseUrl,
+            icpSharedSecret: opts.icpSharedSecret,
+            publicOrigin: opts.foundryOrigin,
+            schemaSha256Override: snapshotSha256,
+          },
+        );
+        if (receipt.anchoredOnChain && receipt.receiptId) {
+          icpAnchorReceiptId = receipt.receiptId;
+        }
+      } catch {
+        icpAnchorReceiptId = null;
+      }
+    }
 
     const updated: ExtendedReputationSnapshot = {
       ...ledger,
       updatedAtUtc: nowUtc,
-      totalObservationsCum: ledger.totalObservationsCum + 1,
+      totalObservationsCum,
       endpointCount,
+      walletCount,
       snapshotSha256,
-      endpoints: nextEndpoints,
+      icpAnchorReceiptId,
+      endpoints: boundedEndpoints,
+      wallets: boundedWallets,
     };
 
-    await saveLiveReputationSnapshot(opts.kv, updated);
+    await saveLiveReputationSnapshot(opts.kv, updated, {
+      maxStoredEndpoints: opts.maxStoredEndpoints,
+      icpOracleBaseUrl: opts.icpOracleBaseUrl,
+      icpSharedSecret: opts.icpSharedSecret,
+      foundryOrigin: opts.foundryOrigin,
+    });
     if (opts.kv) {
       await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
     }

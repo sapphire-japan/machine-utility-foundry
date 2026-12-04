@@ -1,16 +1,14 @@
-# `foundry-x402`
+# `foundry-x402` (`v0.4.4`)
 
-Pre-settlement **x402** safety gate, parallel failover client, and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with offline Ed25519 verdict verification & automatic on-chain slashing.
+Pre-settlement **x402** safety gate, parallel failover client, crash-safe write-ahead payment log, and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with offline Ed25519 verdict verification & automatic on-chain slashing.
 
-## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.0+`)
+## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.4`)
 
-Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Run one command to generate an isolated micro-wallet (`$1–$3` USDC, **0 ETH gas needed**):
+Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Generate an isolated micro-wallet in memory (not written to disk), fund it with `$1–$3` Base Mainnet USDC (**0 ETH gas needed**), and paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
 
 ```bash
 npx -y foundry-x402 new-wallet
 ```
-
-Paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
 
 ```json
 {
@@ -28,11 +26,19 @@ Paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
 }
 ```
 
-Unlocks **all 12 Machine Utility Foundry MCP tools** plus two local tools:
-- `foundry_wallet_status`: Live Base USDC balance & remaining session budget
-- `safe_x402_request`: Universal safe x402 client to call & pay **any external `https://` x402 API** with Foundry honeypot screening & auto-slashing
+Optional environment variables for `mcp` mode:
+- `EVM_PRIVATE_KEY` — Isolated low-balance Base Mainnet USDC wallet private key (`0x...`)
+- `MAX_PAYMENT_USD` — Max USD allowed per single call (default: `0.05`; raise if calling `$0.15–$1.00` endpoints)
+- `SESSION_BUDGET_USD` — Max cumulative USD spend per session (default: `1.00`)
+- `FOUNDRY_WAL_PATH` — JSONL pre-send `fsync` WAL path (default resolves via `LOCALAPPDATA` on Windows, `XDG_STATE_HOME` on Linux, or `~/.foundry-x402/wal.jsonl`; set `'off'` or `'none'` to disable)
+- `FOUNDRY_BASE_URL` — Custom Machine Utility Foundry origin override (default: `https://machine-utility-foundry.meritoriousmatrix00.workers.dev`)
+- `FOUNDRY_TRUSTED_ORIGINS` — Optional comma-separated additional trusted Foundry JWKS origins for custom-domain dual operation
 
-## 2. SDK Install (3-Line Standalone Setup — No `viem` Required)
+Unlocks **all 12 Machine Utility Foundry MCP tools** plus two local tools:
+- `foundry_wallet_status`: Live Base USDC balance, remaining session budget, & unresolved WAL count
+- `safe_x402_request`: Universal safe x402 client to call & pay **any external `https://` x402 API** with Foundry honeypot screening, crash-safe WAL, & auto-slashing
+
+## 2. SDK Install (Standalone Setup — No `viem` Required)
 
 ```bash
 npm install foundry-x402
@@ -50,14 +56,74 @@ const safeFetch = createSafeX402Fetch({
 ## What It Protects Against
 
 1. **402 Honeypots & Scam Contracts**: Intercepts `HTTP 402` challenges *before* your wallet signs EIP-3009 authorizations. Rejects fake USDC contracts, zero/invalid `payTo` wallets, and price spikes above `maxAcceptableUsd` in `0ms` using exact `BigInt` fixed-point math.
-2. **Offline-Verified Ed25519 Trust Verdicts**: Queries [Machine Utility Foundry](https://machine-utility-foundry.meritoriousmatrix00.workers.dev) (`/v1/oracle/x402-counterparty`), verifies both the RFC-8785 canonical SHA-256 digest and Ed25519 signature offline against `/.well-known/jwks.json`, and caches verified verdicts locally to amortize oracle costs below `$0.0001/call`.
+2. **Offline-Verified Ed25519 Trust Verdicts**: Queries [Machine Utility Foundry](https://machine-utility-foundry.meritoriousmatrix00.workers.dev) (`/v1/oracle/x402-counterparty`, `$0.005` on cache miss unless skipped via `paidProbeThresholdUsd`), verifies both the RFC-8785 canonical SHA-256 digest and Ed25519 signature offline against `/.well-known/jwks.json`, and caches verified verdicts locally (10-minute TTL).
 3. **Split-Horizon Bait-and-Switch**: Compares the live `402` `payTo`, `asset`, and `amount` served to your agent against Foundry's signed `paymentTerms`, defeating IP-cloaking scammers that serve honest challenges to crawlers and inflated prices to buyers.
-4. **Automatic Post-Payment Slashing**: If an endpoint settles your USDC on Base Mainnet and then returns `5xx`, `402`, or fails your `validateDelivery` check, `foundry-x402` automatically signs an EIP-191 payer proof over the `txHash` from `PAYMENT-RESPONSE` and submits it to Foundry's free `/v1/oracle/delivery-feedback` endpoint to slash the merchant on-chain.
+4. **Crash & Ambiguous-Settlement Double-Pay Prevention (`v0.4.4`)**: `createSafeX402Fetch` enables `InMemoryPaymentAttemptStore` by default to block duplicate in-process retries after post-sign drops, supports `FileWriteAheadPaymentStore` (`fsync` JSONL) across restarts, halts `fetchWithSafeFailover` fail-closed with `X402OutcomeUnknownError` (`OUTCOME_UNKNOWN`) on any post-sign drop or non-2xx response, and provides gasless Base L2 block-pinned `USDC.authorizationState` reconciliation before retrying.
+5. **Automatic Post-Payment Slashing**: If an endpoint settles your USDC on Base Mainnet and then returns `5xx`, `402`, or fails your `validateDelivery` check, `foundry-x402` automatically signs an EIP-191 payer proof over the `txHash` from `PAYMENT-RESPONSE` and submits it to Foundry's free `/v1/oracle/delivery-feedback` endpoint to slash the merchant on-chain.
 
-## Quick Start (1-Line Drop-In)
+## 3. Crash-Safe Settlement, WAL & L2 Reconciliation (`v0.4.4`)
+
+- **Pre-send `fsync` WAL & default in-memory guard**: `createSafeX402Fetch` activates `InMemoryPaymentAttemptStore` by default; pass `new FileWriteAheadPaymentStore(path)` in Node/MCP environments to survive process crashes/restarts (enabled automatically by `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH`).
+- **Per-endpoint dynamic POST price tolerance**: Configure `maxDynamicPriceMultiplier` (default `5`) and `maxDynamicPriceMultiplierByEndpoint` (matches exact normalized URL first, then lowercase hostname; still bounded by `maxAcceptableUsd`).
+- **Fail-closed failover**: `fetchWithSafeFailover` stops immediately when an endpoint drops or returns HTTP non-2xx post-sign (`OUTCOME_UNKNOWN`, even if `PAYMENT-RESPONSE` is present), throwing `X402OutcomeUnknownError` instead of double-paying a fallback provider.
+- **Gasless Base L2 reconciliation**: Call `reconcileBaseUsdcAuthorization({ authorizer, nonce, validBefore })` to query `eth_getBlockByNumber("latest")` and `USDC.authorizationState(authorizer, nonce)` pinned to the same block and RPC node (with a 6s L2 sequencer buffer). Possible `status` values: `"SETTLED"` | `"PENDING_WINDOW"` | `"CONFIRMED_NOT_SETTLED"` | `"RPC_UNAVAILABLE"` | `"INVALID_PARAMS"`. Retry only when `result.safeToRetry === true` (`"CONFIRMED_NOT_SETTLED"`).
 
 ```ts
-import { wrapFetchWithSafeX402 } from "foundry-x402";
+import {
+  FileWriteAheadPaymentStore,
+  X402OutcomeUnknownError,
+  createBaseUsdcPaymentAdapter,
+  createSafeX402Fetch,
+  fetchWithSafeFailover,
+  reconcileBaseUsdcAuthorization,
+} from "foundry-x402";
+
+const attemptStore = new FileWriteAheadPaymentStore("./.foundry-x402/wal.jsonl");
+
+const safeFetch = createSafeX402Fetch({
+  paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!),
+  maxAcceptableUsd: 0.05,
+  maxDynamicPriceMultiplier: 5,
+  maxDynamicPriceMultiplierByEndpoint: {
+    "https://api.example.com/v1/llm": 10,
+    "strict-quote.example.com": 1,
+  },
+  attemptStore,
+});
+
+try {
+  const { response, selectedUrl } = await fetchWithSafeFailover({
+    safeFetch,
+    need: "weather forecast",
+    maxPriceUsd: 0.01,
+  });
+  console.log(selectedUrl, response.status);
+} catch (err) {
+  if (err instanceof X402OutcomeUnknownError) {
+    const { authorizer, nonce, validBefore } = err.attempt;
+    if (authorizer && nonce && validBefore) {
+      const check = await reconcileBaseUsdcAuthorization({
+        authorizer,
+        nonce,
+        validBefore,
+      });
+      if (check.safeToRetry) {
+        // Status is CONFIRMED_NOT_SETTLED past L2 validBefore + 6s buffer: safe to retry
+      }
+    }
+  }
+  throw err;
+}
+```
+
+For Cloudflare Workers or edge runtimes without local filesystem access, `createSafeX402Fetch` already uses `InMemoryPaymentAttemptStore` out of the box (or pass `new InMemoryPaymentAttemptStore()` explicitly).
+
+## 4. Wrapping an Existing `paidFetch`
+
+```ts
+import { wrapFetchWithSafeX402, type FetchLike } from "foundry-x402";
+
+declare const paidFetch: FetchLike;
 
 const safeFetch = wrapFetchWithSafeX402(paidFetch, {
   maxAcceptableUsd: 0.05,
@@ -71,9 +137,10 @@ const res = await safeFetch("https://example-x402-api.com/v1/search", {
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ query: "autonomous agents" }),
 });
+void res;
 ```
 
-## Zero-Extra-Roundtrip Mode (`@x402/core`)
+## 5. Zero-Extra-Roundtrip Mode (`@x402/core`)
 
 Pass `createX402HttpClientAdapter(httpClient)` to sign directly from the inspected `402` response without a duplicate unpaid roundtrip:
 
@@ -82,6 +149,8 @@ import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { registerExactEvmScheme } from "@x402/evm/exact/client";
 import { createSafeX402Fetch, createX402HttpClientAdapter } from "foundry-x402";
 
+declare const account: Parameters<typeof registerExactEvmScheme>[1]["signer"];
+
 const client = new x402Client();
 registerExactEvmScheme(client, { signer: account });
 
@@ -89,21 +158,65 @@ const safeFetch = createSafeX402Fetch({
   paymentAdapter: createX402HttpClientAdapter(new x402HTTPClient(client)),
   maxAcceptableUsd: 0.05,
 });
+void safeFetch;
 ```
 
-## Parallel-Quarantined Autonomous Failover (`v0.2.0+`)
+## 6. Parallel-Quarantined Autonomous Failover
 
-Fetch an Ed25519-signed execution plan (`POST /v1/x402/route-plan`, `$0.015`; `$0` if 0 matches) where Foundry probes top candidates in parallel to quarantine dead/bait-and-switch endpoints upfront, pre-seeding your local verdict cache so `primary` + `fallback` calls incur **$0 extra oracle cost**:
+Fetch an Ed25519-signed execution plan (`POST /v1/x402/route-plan`, `$0.015`; `$0` if 0 matches) where Foundry probes top candidates in parallel to quarantine dead/bait-and-switch endpoints upfront, pre-seeding your local verdict cache so `primary` + `fallback` calls incur **$0 extra oracle cost** (and halts fail-closed on `OUTCOME_UNKNOWN`):
 
 ```ts
-import { fetchWithSafeFailover, wrapFetchWithSafeX402 } from "foundry-x402";
+import {
+  createBaseUsdcPaymentAdapter,
+  createSafeX402Fetch,
+  fetchWithSafeFailover,
+} from "foundry-x402";
 
-const safeFetch = wrapFetchWithSafeX402(paidFetch, { maxAcceptableUsd: 0.02 });
+const safeFetch = createSafeX402Fetch({
+  paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!),
+  maxAcceptableUsd: 0.02,
+});
 
 const { response, selectedUrl, routePlan } = await fetchWithSafeFailover({
   safeFetch,
   need: "weather forecast",
   maxPriceUsd: 0.01,
 });
+void response;
+void selectedUrl;
+void routePlan;
 ```
 
+## 7. For x402 API Providers: Docs Integration Snippets
+
+Drop these into your API documentation so AI assistants (Claude Desktop, Cursor, Windsurf) and TypeScript agents can pay your x402 endpoint with spend caps, honeypot screening, and duplicate-retry protection (requires Base Mainnet `eip155:8453` USDC in the buyer wallet; 0 ETH gas needed):
+
+**Call with Claude Desktop / Cursor (fund `$1–$3` Base USDC & paste printed JSON into MCP config):**
+```bash
+npx -y foundry-x402 new-wallet
+```
+> Then ask your AI assistant to call your endpoint via `safe_x402_request` (adjust `MAX_PAYMENT_USD` if your endpoint costs above `$0.05`).
+
+**Call safely from TypeScript / Node:**
+```ts
+import {
+  FileWriteAheadPaymentStore,
+  createBaseUsdcPaymentAdapter,
+  createSafeX402Fetch,
+} from "foundry-x402";
+
+const safeFetch = createSafeX402Fetch({
+  paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!),
+  maxAcceptableUsd: 0.10, // Adjust to >= your endpoint's USD price
+  paidProbeThresholdUsd: 0.01, // Optional: skip the $0.005 Foundry Oracle fee on sub-cent ($0.001) micro-calls
+  attemptStore: new FileWriteAheadPaymentStore("./.foundry-x402/wal.jsonl"), // Optional: durable WAL across restarts
+});
+void safeFetch;
+```
+
+## 8. Machine-Readable Discovery Endpoints
+
+- [`/llms.txt`](https://machine-utility-foundry.meritoriousmatrix00.workers.dev/llms.txt) — LLM-readable integration & endpoint index
+- [`/.well-known/mcp.json`](https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/mcp.json) — MCP Server Card (`2025-12-11` schema)
+- [`/.well-known/jwks.json`](https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/jwks.json) — Ed25519 verdict verification public JWKS
+- [`/.well-known/x402`](https://machine-utility-foundry.meritoriousmatrix00.workers.dev/.well-known/x402) — x402 payment & service manifest

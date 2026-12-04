@@ -397,6 +397,11 @@ export function buildSignedX402HeaderFromDecodedChallenge(
 export function createBaseUsdcPaymentAdapter(
   privateKeyHex: string,
 ): X402PaymentAdapter & { readonly address: `0x${string}` } {
+  if (typeof privateKeyHex !== "string" || !privateKeyHex.trim()) {
+    throw new Error(
+      "EVM private key is required (set EVM_PRIVATE_KEY=0x...; generate an isolated micro-wallet with `npx -y foundry-x402 new-wallet`)",
+    );
+  }
   const normalizedKey = privateKeyHex.trim().startsWith("0x")
     ? privateKeyHex.trim()
     : `0x${privateKeyHex.trim()}`;

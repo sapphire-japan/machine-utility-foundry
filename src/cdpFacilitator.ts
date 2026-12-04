@@ -105,7 +105,24 @@ function hasEd25519Oid(der: Uint8Array): boolean {
 async function importCdpSigningKeyUncached(
   rawSecret: string,
 ): Promise<{ key: CryptoKey; alg: "EdDSA" | "ES256" }> {
-  const normalized = rawSecret
+  let extracted = rawSecret.trim();
+  // Auto-unwrap Coinbase Portal JSON key export (`{ "name": "...", "privateKey": "..." }`)
+  if (extracted.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(extracted) as { privateKey?: unknown; secret?: unknown };
+      if (typeof parsed.privateKey === "string" && parsed.privateKey.trim()) {
+        extracted = parsed.privateKey.trim();
+      } else if (typeof parsed.secret === "string" && parsed.secret.trim()) {
+        extracted = parsed.secret.trim();
+      }
+    } catch {
+      throw new Error(
+        "Malformed JSON in CDP_API_KEY_SECRET; expected PEM/Base64 private key or Coinbase JSON with 'privateKey'.",
+      );
+    }
+  }
+
+  const normalized = extracted
     .replace(/\\n/g, "\n")
     .replace(/-----BEGIN EC PARAMETERS-----[\s\S]*?-----END EC PARAMETERS-----/g, "")
     .trim();
@@ -221,6 +238,39 @@ export async function generateCdpJwt(params: {
   );
 
   return `${signingInput}.${toBase64Url(sigBytes)}`;
+}
+
+export async function validateCdpCredentials(opts: {
+  cdpApiKeyId?: string;
+  cdpApiKeySecret?: string;
+}): Promise<{
+  configured: boolean;
+  valid: boolean;
+  alg?: "EdDSA" | "ES256";
+  error?: string;
+}> {
+  const keyId = opts.cdpApiKeyId?.trim();
+  const keySecret = opts.cdpApiKeySecret?.trim();
+  if (!keyId && !keySecret) {
+    return { configured: false, valid: true };
+  }
+  if (!keyId || !keySecret) {
+    return {
+      configured: true,
+      valid: false,
+      error: "Both CDP_API_KEY_ID and CDP_API_KEY_SECRET must be set together",
+    };
+  }
+  try {
+    const imported = await importCdpSigningKey(keySecret);
+    return { configured: true, valid: true, alg: imported.alg };
+  } catch (err) {
+    return {
+      configured: true,
+      valid: false,
+      error: err instanceof Error ? err.message : "Invalid CDP_API_KEY_SECRET",
+    };
+  }
 }
 
 export function buildFacilitatorConfig(opts: {

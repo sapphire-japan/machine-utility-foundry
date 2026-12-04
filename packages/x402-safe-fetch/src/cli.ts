@@ -53,6 +53,9 @@ function printNewWalletGuide(): void {
     "     or Cursor (`.cursor/mcp.json`):",
     "",
     configSnippet,
+    "----------------------------------------------------------------------",
+    "  Pre-send fsync WAL is enabled automatically on `foundry-x402 mcp`",
+    "  (override path via FOUNDRY_WAL_PATH; set 'off' or 'none' to disable).",
     "======================================================================",
     "",
   ];
@@ -71,8 +74,9 @@ function printHelp(): void {
     "  EVM_PRIVATE_KEY      0x... private key of isolated low-balance Base Mainnet USDC wallet",
     "  MAX_PAYMENT_USD      Max USD allowed per tool call (default: 0.05)",
     "  SESSION_BUDGET_USD   Max cumulative USD spend per session (default: 1.00)",
-    `  FOUNDRY_BASE_URL     Foundry origin (default: ${DEFAULT_FOUNDRY_ORIGIN})`,
-    "  FOUNDRY_WAL_PATH     JSONL fsync WAL path (default: user profile ~/.foundry-x402/wal.jsonl; 'off' disables)",
+    `  FOUNDRY_BASE_URL        Foundry origin (default: ${DEFAULT_FOUNDRY_ORIGIN})`,
+    "  FOUNDRY_TRUSTED_ORIGINS Optional comma-separated additional trusted Foundry JWKS origins",
+    "  FOUNDRY_WAL_PATH        JSONL fsync WAL path (default: LOCALAPPDATA / XDG_STATE_HOME / ~/.foundry-x402/wal.jsonl; 'off' or 'none' disables)",
     "",
   ];
   proc.stdout.write(lines.join("\n") + "\n");
@@ -101,11 +105,17 @@ function runMcpStdioServer(): void {
   const maxPerCallUsd = Number(proc.env.MAX_PAYMENT_USD || "0.05");
   const sessionBudgetUsd = Number(proc.env.SESSION_BUDGET_USD || "1.00");
   const foundryOrigin = proc.env.FOUNDRY_BASE_URL || DEFAULT_FOUNDRY_ORIGIN;
+  const trustedFoundryOrigins = proc.env.FOUNDRY_TRUSTED_ORIGINS
+    ? proc.env.FOUNDRY_TRUSTED_ORIGINS.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
   const walFilePath = resolveDefaultWalPath();
 
   const bridge = new FoundryLocalMcpBridge({
     privateKeyHex,
     foundryOrigin,
+    trustedFoundryOrigins,
     walFilePath,
     maxPerCallUsd: Number.isFinite(maxPerCallUsd) && maxPerCallUsd > 0 ? maxPerCallUsd : 0.05,
     sessionBudgetUsd:

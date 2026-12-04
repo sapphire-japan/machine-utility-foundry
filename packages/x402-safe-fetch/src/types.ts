@@ -1,6 +1,10 @@
 export const DEFAULT_FOUNDRY_ORIGIN =
   "https://machine-utility-foundry.meritoriousmatrix00.workers.dev";
 
+export const LEGACY_FOUNDRY_ORIGINS = [
+  "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
+] as const;
+
 export const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 export const OFFICIAL_POLYGON_JPYC = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 
@@ -274,8 +278,10 @@ export interface SafeX402FetchOptions {
   /**
    * Optional write-ahead attempt store that durably persists `SIGNED_IN_FLIGHT` BEFORE outbound
    * socket I/O and tracks `OUTCOME_UNKNOWN` / `SETTLED_CONFIRMED` state transitions.
+   * Note: `createSafeX402Fetch` enables `new InMemoryPaymentAttemptStore()` by default when omitted;
+   * pass `new FileWriteAheadPaymentStore(path)` to persist across process crashes/restarts, or `false` to disable.
    */
-  attemptStore?: PaymentAttemptStore;
+  attemptStore?: PaymentAttemptStore | false;
   /**
    * When `"x402-only-empty-probe"`, non-GET unpaid 402 discovery probes send `{}` instead of the caller's
    * body and throw if the target is not an HTTP 402 endpoint—preventing state mutation on non-x402 POST APIs.

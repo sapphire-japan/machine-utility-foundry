@@ -692,9 +692,11 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     mcp: `${cfg.origin}/mcp`,
     clientSdk: {
       npm: "foundry-x402",
+      version: "0.4.4",
       mcpStdioBridge: "npx -y foundry-x402 mcp",
+      walletGenerator: "npx -y foundry-x402 new-wallet",
       description:
-        "Fetch wrapper + Claude Desktop / Cursor local auto-paying MCP wallet bridge with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing telemetry.",
+        "Crash-safe fetch wrapper (default in-memory duplicate-pay guard + optional fsync WAL + Base L2 reconciliation) + Claude Desktop / Cursor local auto-paying MCP wallet bridge with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing.",
     },
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
@@ -702,6 +704,8 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
       `GET ${cfg.origin}/v1/verify/{receiptId}`,
       `POST ${cfg.origin}/v1/oracle/delivery-feedback`,
       `GET ${cfg.origin}/.well-known/jwks.json`,
+      `GET ${cfg.origin}/.well-known/mcp.json`,
+      `GET ${cfg.origin}/llms.txt`,
     ],
     resources: services.map((s) => `${s.method} ${s.path}`),
     services,
@@ -746,8 +750,8 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.2.1 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.2.1",
+      title: "Machine Utility Foundry v1.2.2 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.2.2",
       description:
         "8 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
@@ -1142,41 +1146,95 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
   return {
     $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     name: "io.github.sapphire-japan/machine-utility-foundry",
-    title: "Machine Utility Foundry v1.2.1 (x402 + ICP Trust & Stateful Oracles)",
-    version: "1.2.1",
+    title: "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
     description:
-      "4 free discovery/verification/feedback tools + 8 pre-settled x402 services: parallel-quarantined failover route planner, wash-filtered x402 API recommender, ICP shared budget guard, counterparty reputation oracle, Base EVM preflight gate, IC Mainnet attestations, compliance bundle, and OpenAPI diff auditor.",
+      "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
+    version: "1.2.2",
     websiteUrl: cfg.origin,
-    iconUrl: `${cfg.origin}/favicon.ico`,
-    authentication: { required: false },
+    repository: {
+      url: "https://github.com/sapphire-japan/machine-utility-foundry",
+      source: "github",
+    },
+    icons: [
+      {
+        src: `${cfg.origin}/favicon.svg`,
+        mimeType: "image/svg+xml",
+        sizes: ["any"],
+      },
+    ],
     packages: [
       {
         registryType: "npm",
+        registryBaseUrl: "https://registry.npmjs.org",
         identifier: "foundry-x402",
-        version: "0.4.1",
-        transport: { type: "stdio" },
+        version: "0.4.4",
+        runtimeHint: "npx",
+        packageArguments: [
+          {
+            type: "positional",
+            value: "mcp",
+          },
+        ],
+        environmentVariables: [
+          {
+            name: "EVM_PRIVATE_KEY",
+            description:
+              "Optional isolated Base Mainnet USDC micro-wallet private key (0x...) from `npx -y foundry-x402 new-wallet` for automatic EIP-3009 payment.",
+            isRequired: false,
+            isSecret: true,
+          },
+          {
+            name: "MAX_PAYMENT_USD",
+            description: "Maximum USD allowed on any single paid x402 call.",
+            default: "0.05",
+            isRequired: false,
+          },
+          {
+            name: "SESSION_BUDGET_USD",
+            description: "Maximum cumulative USD spend allowed per MCP session.",
+            default: "1.00",
+            isRequired: false,
+          },
+          {
+            name: "FOUNDRY_WAL_PATH",
+            description:
+              "Optional path for the pre-send fsync JSONL payment WAL (default resolves via LOCALAPPDATA, XDG_STATE_HOME, or ~/.foundry-x402/wal.jsonl; set to 'off' or 'none' to disable).",
+            isRequired: false,
+          },
+          {
+            name: "FOUNDRY_BASE_URL",
+            description: "Optional Machine Utility Foundry origin URL override.",
+            default: cfg.origin,
+            isRequired: false,
+          },
+        ],
+        transport: {
+          type: "stdio",
+        },
       },
     ],
     remotes: [
       {
-        transport: "http",
         type: "streamable-http",
         url: `${cfg.origin}/mcp`,
       },
     ],
-    extensions: {
-      x402Manifest: `${cfg.origin}/.well-known/x402`,
-      jwks: `${cfg.origin}/.well-known/jwks.json`,
-      openapi: `${cfg.origin}/openapi.json`,
-      reputationStats: `${cfg.origin}/v1/oracle/reputation-stats`,
-      recommendPreview: `${cfg.origin}/v1/x402/recommend-preview?need=web+search`,
+    _meta: {
+      "io.modelcontextprotocol.registry/publisher-provided": {
+        x402Manifest: `${cfg.origin}/.well-known/x402`,
+        jwks: `${cfg.origin}/.well-known/jwks.json`,
+        openapi: `${cfg.origin}/openapi.json`,
+        llmsTxt: `${cfg.origin}/llms.txt`,
+        reputationStats: `${cfg.origin}/v1/oracle/reputation-stats`,
+        recommendPreview: `${cfg.origin}/v1/x402/recommend-preview?need=web+search`,
+      },
     },
   };
 }
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.2.1)",
+    "# Machine Utility Foundry (v1.2.2)",
     "",
     "> 4 free discovery/verification/feedback endpoints + 8 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
@@ -1184,6 +1242,7 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- OpenAPI 3.1 Spec (full input/output schemas): ${cfg.origin}/openapi.json`,
     `- Public Ed25519 Verdict JWKS: ${cfg.origin}/.well-known/jwks.json`,
     `- x402 Manifest: ${cfg.origin}/.well-known/x402`,
+    `- MCP Server Card: ${cfg.origin}/.well-known/mcp.json`,
     `- MCP Streamable HTTP Hub & Paid Bridge: POST ${cfg.origin}/mcp (4 free tools + 8 paid x402 tools; supports official @x402/mcp _meta['x402/payment'])`,
     "",
     "## Free Endpoints (No Payment Required — Test Immediately)",
@@ -1192,9 +1251,17 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
     `- POST ${cfg.origin}/v1/oracle/delivery-feedback - Free Base Mainnet tx-receipt verified post-payment delivery & 402-honeypot slashing oracle`,
     "",
-    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (OSS)",
+    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (`foundry-x402@0.4.4`)",
     "- Package: `foundry-x402` (`npm install foundry-x402` or local MCP bridge `npx -y foundry-x402 mcp`)",
-    "- Wallet Generator: `npx -y foundry-x402 new-wallet` (prints ready-to-paste Claude Desktop / Cursor `mcpServers` JSON with per-call & session spend caps)",
+    "- Wallet Generator: `npx -y foundry-x402 new-wallet` (generates an isolated Base Mainnet USDC wallet in memory and prints ready-to-paste Claude Desktop / Cursor `mcpServers` JSON with `EVM_PRIVATE_KEY`, `MAX_PAYMENT_USD`, and `SESSION_BUDGET_USD`; fund $1-$3 Base USDC with 0 ETH gas needed)",
+    "- Fail-Closed Ambiguous Settlement (`OUTCOME_UNKNOWN`): `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before touching any fallback endpoint whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` enables `InMemoryPaymentAttemptStore` by default to block duplicate in-process retries.",
+    "- Gasless Base L2 Reconciliation: call `reconcileBaseUsdcAuthorization({ authorizer, nonce, validBefore })` to verify block-pinned `eth_getBlockByNumber` + `USDC.authorizationState` (with 6s sequencer buffer) before retrying.",
+    "- Crash-Safe Pre-Send WAL: `FileWriteAheadPaymentStore` (Node/MCP `fsync` JSONL; enabled automatically in `foundry-x402 mcp` via `FOUNDRY_WAL_PATH` resolving `LOCALAPPDATA` / `XDG_STATE_HOME` / `~/.foundry-x402/wal.jsonl`, `'off'` or `'none'` disables) and `InMemoryPaymentAttemptStore` (default in `createSafeX402Fetch` / Workers) persist `SIGNED_IN_FLIGHT` before outbound socket I/O.",
+    "- Per-Endpoint Dynamic Price Tolerance: configure `maxDynamicPriceMultiplierByEndpoint` (exact normalized URL first, then lowercase hostname; still bounded by `maxAcceptableUsd`) alongside `maxDynamicPriceMultiplier` (default `5`).",
+    "",
+    "## For x402 API Providers (Docs Integration Snippets)",
+    "- Claude Desktop / Cursor wallet setup (fund $1-$3 Base USDC, 0 ETH gas, then paste printed JSON into MCP config): `npx -y foundry-x402 new-wallet` -> invoke any `https://` x402 endpoint via `safe_x402_request`.",
+    "- TypeScript safe client (adjust `maxAcceptableUsd` to your endpoint price; set `paidProbeThresholdUsd: 0.01` to skip the $0.005 Foundry Oracle check on sub-cent micro-calls): `import { createBaseUsdcPaymentAdapter, createSafeX402Fetch } from \"foundry-x402\"; const safeFetch = createSafeX402Fetch({ paymentAdapter: createBaseUsdcPaymentAdapter(process.env.EVM_PRIVATE_KEY!), maxAcceptableUsd: 0.10, paidProbeThresholdUsd: 0.01 });`",
     "",
     "## Paid Endpoints (HTTP 402 -> Settle Base USDC -> 200 OK)",
     `- GET|POST ${cfg.origin}/v1/x402/recommend (${cfg.prices.x402Recommend}) - Neutral wash-filtered x402 API recommender (ZERO charge if 0 verified endpoints match)`,
