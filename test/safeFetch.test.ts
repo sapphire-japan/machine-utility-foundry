@@ -1708,8 +1708,10 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(notSettledRec.settled).toBe(false);
     expect(notSettledRec.safeToRetry).toBe(true);
 
-    // 5. FileWriteAheadPaymentStore survives simulated MCP bridge restart with exact nonce/digest/validBefore
+    // 5. Crash-injection test: kill/drop MCP bridge between signed egress and settlement, then prove
+    //    restarted bridge with the same `walFilePath` refuses to double-pay and reconciles via Base USDC RPC
     const walPath = join(tmpdir(), `foundry-wal-test-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`);
+    let signedEgressCount = 0;
     try {
       const writerStore = new FileWriteAheadPaymentStore(walPath);
       const bridgeWriter = new FoundryLocalMcpBridge({
@@ -1733,6 +1735,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
               },
             });
           }
+          signedEgressCount += 1;
           throw new Error("Simulated abrupt TCP drop after MCP signed egress");
         },
       });
@@ -1745,8 +1748,9 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
           params: { name: "diff_breaking_openapi", arguments: {} },
         }),
       ).resolves.toMatchObject({ result: { isError: true } });
+      expect(signedEgressCount).toBe(1);
 
-      // Simulate brand-new process reading the WAL file
+      // Simulate brand-new restarted MCP bridge process reading the same WAL file
       const readerStore = new FileWriteAheadPaymentStore(walPath);
       const recovered = await readerStore.listUnresolved();
       expect(recovered).toHaveLength(1);
@@ -1755,6 +1759,76 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       expect(recovered[0]?.nonce).toMatch(/^0x[0-9a-f]{64}$/);
       expect(recovered[0]?.validBefore).toMatch(/^[0-9]+$/);
       expect(recovered[0]?.requestDigest).toMatch(/^[0-9a-f]{64}$/);
+
+      const bridgeRestarted = new FoundryLocalMcpBridge({
+        privateKeyHex: pk,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        maxPerCallUsd: 0.05,
+        sessionBudgetUsd: 0.5,
+        walFilePath: walPath,
+        rawFetch: async (_url, init) => {
+          const hdrs = new Headers(init?.headers);
+          if (!hdrs.has("PAYMENT-SIGNATURE")) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                isError: true,
+                structuredContent: {
+                  paymentRequired: true,
+                  paymentRequiredHeaderBase64: makePaymentRequiredHeader({ amount: "5000" }),
+                },
+              },
+            });
+          }
+          signedEgressCount += 1;
+          return Response.json({ jsonrpc: "2.0", id: 99, result: { breakingCount: 0 } });
+        },
+      });
+
+      const restartedResp = (await bridgeRestarted.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "diff_breaking_openapi", arguments: {} },
+      })) as {
+        result: {
+          isError: boolean;
+          structuredContent: { outcomeState: string; doNotRetryUntilReconciled: boolean };
+        };
+      };
+      expect(restartedResp.result.isError).toBe(true);
+      expect(restartedResp.result.structuredContent.outcomeState).toBe("OUTCOME_UNKNOWN");
+      expect(restartedResp.result.structuredContent.doNotRetryUntilReconciled).toBe(true);
+      expect(signedEgressCount).toBe(1); // Restarted process NEVER signed or paid twice!
+
+      // Reconcile the recovered attempt on-chain (e.g. Base L2 confirms tx actually settled)
+      const recOnChain = await reconcileBaseUsdcAuthorization({
+        authorizer: recovered[0]!.authorizer!,
+        nonce: recovered[0]!.nonce!,
+        validBefore: recovered[0]!.validBefore!,
+        rpcUrls: ["https://rpc.test"],
+        rawFetch: async (_u, init) => {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                number: "0x200",
+                timestamp: "0x" + (Math.floor(Date.now() / 1000)).toString(16),
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: "0x" + "0".repeat(63) + "1",
+          });
+        },
+      });
+      expect(recOnChain.status).toBe("SETTLED");
+      expect(recOnChain.safeToRetry).toBe(false);
     } finally {
       await unlink(walPath).catch(() => {});
     }
