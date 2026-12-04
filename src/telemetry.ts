@@ -49,14 +49,6 @@ const KNOWN_DISCOVERY_SURFACES = [
   "/v1/oracle/reputation-stats",
 ] as const;
 
-const DISCOVERY_KV_KEY_PREFIX = "telemetry:discovery:daily:";
-const MIN_DISCOVERY_FLUSH_INTERVAL_MS = 60_000;
-
-export interface DiscoveryKvLike {
-  get(key: string, type?: "text"): Promise<string | null>;
-  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
-}
-
 export function parseUsdPrice(priceStr: string): number {
   const cleaned = priceStr.replace(/[^0-9.]/g, "");
   const num = Number.parseFloat(cleaned);
@@ -74,10 +66,6 @@ export class StructuredTelemetryLogger {
   private readonly isolateStartedAtUtc = new Date().toISOString();
   private readonly counters = new Map<string, EndpointCounter>();
   private readonly discoveryHits = new Map<string, number>();
-  private readonly pendingDiscoveryDeltas = new Map<string, number>();
-  private lastDiscoveryFlushMs = 0;
-  private discoveryFlushInFlight = false;
-
   constructor() {
     for (const ep of KNOWN_ENDPOINTS) {
       this.counters.set(ep, {
@@ -98,88 +86,24 @@ export class StructuredTelemetryLogger {
 
   /**
    * Records a hit on a machine-readable discovery surface (`/llms.txt`, `/.well-known/mcp.json`, etc.)
-   * and coalesces non-sampled daily totals into `REPUTATION_KV` (immune to `head_sampling_rate: 0.02`).
+   * strictly in isolate memory + sampled structured logs (zero KV reads/writes, preventing unauthenticated
+   * KV write-quota exhaustion DoS against `REPUTATION_KV`).
    */
-  recordDiscoveryHit(
-    surface: string,
-    opts?: {
-      kv?: DiscoveryKvLike;
-      waitUntil?: (promise: Promise<unknown>) => void;
-      forceFlush?: boolean;
-    },
-  ): void {
-    this.discoveryHits.set(surface, (this.discoveryHits.get(surface) ?? 0) + 1);
-    this.pendingDiscoveryDeltas.set(surface, (this.pendingDiscoveryDeltas.get(surface) ?? 0) + 1);
+  recordDiscoveryHit(surface: string, userAgent?: string): void {
+    const nextCount = (this.discoveryHits.get(surface) ?? 0) + 1;
+    this.discoveryHits.set(surface, nextCount);
 
-    if (!opts?.kv || this.discoveryFlushInFlight) return;
-    const nowMs = Date.now();
-    if (!opts.forceFlush && nowMs - this.lastDiscoveryFlushMs < MIN_DISCOVERY_FLUSH_INTERVAL_MS) {
-      return;
-    }
-    this.lastDiscoveryFlushMs = nowMs;
-    this.discoveryFlushInFlight = true;
-    const flushTask = this.flushPendingDiscoveryHits(opts.kv).finally(() => {
-      this.discoveryFlushInFlight = false;
-    });
-    if (opts.waitUntil) {
-      try {
-        opts.waitUntil(flushTask);
-      } catch {
-        // test environment without ExecutionContext
-      }
-    }
-  }
-
-  async flushPendingDiscoveryHits(kv: DiscoveryKvLike): Promise<void> {
-    if (this.pendingDiscoveryDeltas.size === 0) return;
-    const snapshotDeltas = new Map(this.pendingDiscoveryDeltas);
-    this.pendingDiscoveryDeltas.clear();
-
-    const dayIso = new Date().toISOString().slice(0, 10);
-    const kvKey = `${DISCOVERY_KV_KEY_PREFIX}${dayIso}`;
-    try {
-      const existingRaw = await kv.get(kvKey, "text");
-      const existing =
-        existingRaw && existingRaw.startsWith("{")
-          ? (JSON.parse(existingRaw) as {
-              dayUtc?: string;
-              updatedAtUtc?: string;
-              surfaces?: Record<string, number>;
-            })
-          : {};
-      const mergedSurfaces: Record<string, number> = { ...(existing.surfaces ?? {}) };
-      for (const [surf, delta] of snapshotDeltas.entries()) {
-        mergedSurfaces[surf] = (mergedSurfaces[surf] ?? 0) + delta;
-      }
-      await kv.put(
-        kvKey,
+    // Log-Quota DoS shield: emit first hit per isolate/surface + 2% sample (every 50th hit).
+    if (nextCount === 1 || nextCount % 50 === 0) {
+      console.log(
         JSON.stringify({
-          dayUtc: dayIso,
-          updatedAtUtc: new Date().toISOString(),
-          surfaces: mergedSurfaces,
+          event: "foundry_discovery",
+          surface,
+          totalSurfaceRequestsIsolate: nextCount,
+          userAgent: (userAgent ?? "").slice(0, 120),
+          ts: new Date().toISOString(),
         }),
-        { expirationTtl: 86400 * 45 },
       );
-    } catch {
-      // Restore deltas on transient KV failure
-      for (const [surf, delta] of snapshotDeltas.entries()) {
-        this.pendingDiscoveryDeltas.set(surf, (this.pendingDiscoveryDeltas.get(surf) ?? 0) + delta);
-      }
-    }
-  }
-
-  async readDailyDiscoverySummary(
-    kv?: DiscoveryKvLike,
-    dayIso = new Date().toISOString().slice(0, 10),
-  ): Promise<Record<string, number> | null> {
-    if (!kv) return null;
-    try {
-      const raw = await kv.get(`${DISCOVERY_KV_KEY_PREFIX}${dayIso}`, "text");
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as { surfaces?: Record<string, number> };
-      return parsed?.surfaces ?? {};
-    } catch {
-      return null;
     }
   }
 
@@ -251,7 +175,7 @@ export class StructuredTelemetryLogger {
 
   getIsolateDiagnosticSummary() {
     return {
-      note: "Ephemeral per-isolate diagnostics + non-sampled daily discovery KV counters. Use Base Mainnet on-chain USDC logs (foundry-pulse.mjs) for authoritative external paid traction.",
+      note: "Ephemeral per-isolate diagnostics + sampled Workers Observability logs (zero KV writes on discovery/telemetry). Use Base Mainnet on-chain USDC logs (foundry-pulse.mjs) for authoritative external paid traction.",
       isolateStartedAtUtc: this.isolateStartedAtUtc,
       generatedAtUtc: new Date().toISOString(),
       discoverySurfacesIsolate: Object.fromEntries(this.discoveryHits.entries()),

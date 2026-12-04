@@ -2094,7 +2094,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     }
   });
 
-  it("v1.2.2 Moat & Infra Hardening: protects slashed/bait-and-switch records from eviction, keeps ICP anchor hash consistent, validates CDP JSON secrets on /health, and tracks non-sampled discovery hits", async () => {
+  it("v1.2.2 Moat & Infra Hardening: protects slashed/bait-and-switch records from eviction, keeps ICP anchor hash consistent, validates CDP JSON secrets on /health, and enforces zero KV writes on discovery traffic", async () => {
     // 1. Priority eviction protection + ICP anchor hash consistency under tight cap (maxStoredEndpoints = 3)
     const memKv = new Map<string, string>();
     const kvMock = {
@@ -2299,9 +2299,21 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       cdpCredentialsValid: false,
     });
 
-    // 3. Non-sampled discovery counters persisted to REPUTATION_KV & admin ledger export
+    // 3. Discovery surfaces & /admin/metrics enforce ZERO KV writes (1,000/day Free KV quota DoS shield) & admin ledger export
+    const putSpy = vi.spyOn(kvMock, "put");
     await app.request("https://foundry.test/llms.txt", { method: "GET" }, { REPUTATION_KV: kvMock });
     await app.request("https://foundry.test/.well-known/mcp.json", { method: "GET" }, { REPUTATION_KV: kvMock });
+    await app.request("https://foundry.test/openapi.json", { method: "GET" }, { REPUTATION_KV: kvMock });
+    await app.request("https://foundry.test/v1/oracle/reputation-stats", { method: "GET" }, { REPUTATION_KV: kvMock });
+    await app.request(
+      "https://foundry.test/mcp",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
 
     const metricsRes = await app.request(
       "https://foundry.test/admin/metrics",
@@ -2309,11 +2321,18 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       { ADMIN_METRICS_SECRET: "adm-sec-1", REPUTATION_KV: kvMock },
     );
     expect(metricsRes.status).toBe(200);
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(Array.from(memKv.keys()).some((k) => k.startsWith("telemetry:"))).toBe(false);
     const metricsJson = (await metricsRes.json()) as {
-      persistedTodayDiscoveryUtc: Record<string, number>;
+      discoverySurfacesIsolate: Record<string, number>;
+      persistedTodayDiscoveryUtc: null;
     };
-    expect(metricsJson.persistedTodayDiscoveryUtc["/llms.txt"]).toBeGreaterThanOrEqual(1);
-    expect(metricsJson.persistedTodayDiscoveryUtc["/.well-known/mcp.json"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.persistedTodayDiscoveryUtc).toBeNull();
+    expect(metricsJson.discoverySurfacesIsolate["/llms.txt"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.discoverySurfacesIsolate["/.well-known/mcp.json"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.discoverySurfacesIsolate["/openapi.json"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.discoverySurfacesIsolate["/v1/oracle/reputation-stats"]).toBeGreaterThanOrEqual(1);
+    expect(metricsJson.discoverySurfacesIsolate["/mcp"]).toBeGreaterThanOrEqual(1);
 
     const adminLedgerUnauth = await app.request(
       "https://foundry.test/admin/reputation-ledger",

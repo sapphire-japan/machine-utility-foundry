@@ -1160,19 +1160,10 @@ function buildApp() {
   });
 
   const trackDiscovery = (
-    c: { env?: Bindings; executionCtx?: { waitUntil(promise: Promise<unknown>): void } },
+    c: { req: { header: (name: string) => string | undefined } },
     surface: string,
   ) => {
-    telemetry.recordDiscoveryHit(surface, {
-      kv: c.env?.REPUTATION_KV,
-      waitUntil: (p) => {
-        try {
-          c.executionCtx?.waitUntil(p);
-        } catch {
-          // test runtime without ExecutionContext
-        }
-      },
-    });
+    telemetry.recordDiscoveryHit(surface, c.req.header("user-agent"));
   };
 
   app.get("/.well-known/x402", (c) => {
@@ -1625,7 +1616,7 @@ function buildApp() {
     );
   });
 
-  // Isolated Admin Diagnostics
+  // Isolated Admin Diagnostics (zero KV reads/writes)
   app.get("/admin/metrics", async (c) => {
     const expected = c.env?.ADMIN_METRICS_SECRET?.trim();
     if (!expected) {
@@ -1637,13 +1628,9 @@ function buildApp() {
     if (!supplied || !(await sha256TimingSafeEqual(supplied, expected))) {
       return c.json({ error: "Unauthorized" }, 401);
     }
-    if (c.env?.REPUTATION_KV) {
-      await telemetry.flushPendingDiscoveryHits(c.env.REPUTATION_KV);
-    }
-    const persistedTodayDiscovery = await telemetry.readDailyDiscoverySummary(c.env?.REPUTATION_KV);
     return c.json({
       ...telemetry.getIsolateDiagnosticSummary(),
-      persistedTodayDiscoveryUtc: persistedTodayDiscovery,
+      persistedTodayDiscoveryUtc: null,
     });
   });
 

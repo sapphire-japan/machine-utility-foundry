@@ -1405,15 +1405,16 @@ export async function recordVerifiedDeliveryOutcome(
       wallets: boundedWallets,
     };
 
+    // Persist 1-txHash=1-report replay lock BEFORE mutating the reputation ledger (fail-closed on transient KV error)
+    if (opts.kv) {
+      await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
+    }
     await saveLiveReputationSnapshot(opts.kv, updated, {
       maxStoredEndpoints: opts.maxStoredEndpoints,
       icpOracleBaseUrl: opts.icpOracleBaseUrl,
       icpSharedSecret: opts.icpSharedSecret,
       foundryOrigin: opts.foundryOrigin,
     });
-    if (opts.kv) {
-      await opts.kv.put(txReplayKey, req.outcome, { expirationTtl: 86400 * 30 });
-    }
 
     return {
       recorded: true,
