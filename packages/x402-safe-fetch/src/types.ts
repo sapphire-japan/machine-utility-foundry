@@ -266,6 +266,17 @@ export interface SafeX402FetchOptions {
    */
   maxDynamicPriceMultiplier?: number;
   /**
+   * Optional per-endpoint or per-host overrides for `maxDynamicPriceMultiplier`.
+   * Matches exact normalized URL first (e.g. `"https://api.example.com/v1/llm"`), then lowercase hostname
+   * (e.g. `"api.example.com"`). Falls back to `maxDynamicPriceMultiplier`.
+   */
+  maxDynamicPriceMultiplierByEndpoint?: Record<string, number>;
+  /**
+   * Optional write-ahead attempt store that durably persists `SIGNED_IN_FLIGHT` BEFORE outbound
+   * socket I/O and tracks `OUTCOME_UNKNOWN` / `SETTLED_CONFIRMED` state transitions.
+   */
+  attemptStore?: PaymentAttemptStore;
+  /**
    * When `"x402-only-empty-probe"`, non-GET unpaid 402 discovery probes send `{}` instead of the caller's
    * body and throw if the target is not an HTTP 402 endpoint—preventing state mutation on non-x402 POST APIs.
    * Default `"standard"` preserves transparent pass-through for regular non-402 URLs.
@@ -341,5 +352,74 @@ export class X402BlockedError extends Error {
     this.targetUrl = params.targetUrl;
     this.challenge = params.challenge ?? null;
     this.oracleResult = params.oracleResult ?? null;
+  }
+}
+
+export type PaymentAttemptState =
+  | "SIGNED_IN_FLIGHT"
+  | "SETTLED_CONFIRMED"
+  | "OUTCOME_UNKNOWN"
+  | "RECONCILED_NOT_SETTLED"
+  | "RECONCILED_SETTLED";
+
+export interface PaymentAttemptRecord {
+  attemptId: string;
+  requestDigest: string;
+  targetUrl: string;
+  method: string;
+  authorizer: string | null;
+  payTo: string | null;
+  asset: string | null;
+  amountAtomic: string | null;
+  nonce: string | null;
+  validBefore: string | null;
+  state: PaymentAttemptState;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  httpStatus?: number;
+  txHash?: string;
+  error?: string;
+}
+
+export interface PaymentAttemptStore {
+  recordSignedInFlight(record: PaymentAttemptRecord): Promise<void> | void;
+  updateAttemptState(
+    attemptId: string,
+    patch: Partial<
+      Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">
+    >,
+  ): Promise<void> | void;
+  listUnresolved?(): Promise<PaymentAttemptRecord[]> | PaymentAttemptRecord[];
+}
+
+export type BaseUsdcReconciliationStatus =
+  | "PENDING_WINDOW"
+  | "CONFIRMED_NOT_SETTLED"
+  | "SETTLED"
+  | "RPC_UNAVAILABLE";
+
+export interface BaseUsdcReconciliationResult {
+  status: BaseUsdcReconciliationStatus;
+  safeToRetry: boolean;
+  settled: boolean | null;
+  latestBlockTimestampSec: number | null;
+  unlockAtTimestampSec: number;
+}
+
+export class X402OutcomeUnknownError extends Error {
+  public readonly code = "OUTCOME_UNKNOWN" as const;
+  public readonly targetUrl: string;
+  public readonly attempt: PaymentAttemptRecord;
+
+  constructor(params: {
+    message: string;
+    targetUrl: string;
+    attempt: PaymentAttemptRecord;
+    cause?: unknown;
+  }) {
+    super(params.message, params.cause !== undefined ? { cause: params.cause } : undefined);
+    this.name = "X402OutcomeUnknownError";
+    this.targetUrl = params.targetUrl;
+    this.attempt = params.attempt;
   }
 }

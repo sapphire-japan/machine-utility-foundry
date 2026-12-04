@@ -1,3 +1,4 @@
+import { sha256Hex } from "./crypto.js";
 import {
   buildSignedX402HeaderFromDecodedChallenge,
   createBaseUsdcPaymentAdapter,
@@ -5,8 +6,9 @@ import {
   readBaseUsdcBalanceMicro,
 } from "./evmSigner.js";
 import { createSafeX402Fetch } from "./safeFetch.js";
-import type { FetchLike } from "./types.js";
+import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC } from "./types.js";
+import { FileWriteAheadPaymentStore } from "./walStore.js";
 import { isValidEvmPayTo, parseX402Challenge, usdToMicroUsdc } from "./x402Headers.js";
 
 export interface JsonRpcMessage {
@@ -31,6 +33,10 @@ export interface LocalMcpBridgeOptions {
   rpcUrls?: string[];
   /** Optional custom DNS resolver override for deterministic DNS-rebinding tests */
   dnsLookup?: (hostname: string) => Promise<string[]>;
+  /** Optional write-ahead payment store (`SIGNED_IN_FLIGHT` -> `OUTCOME_UNKNOWN`) */
+  attemptStore?: PaymentAttemptStore;
+  /** Optional local JSONL WAL file path (creates `FileWriteAheadPaymentStore` with fsync) */
+  walFilePath?: string;
 }
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
@@ -314,6 +320,7 @@ export class FoundryLocalMcpBridge {
   private readonly sessionBudgetMicro: bigint;
   private readonly rpcUrls?: string[];
   private readonly dnsLookup?: (hostname: string) => Promise<string[]>;
+  private readonly attemptStore?: PaymentAttemptStore;
   private sessionSpentMicro = 0n;
   private cachedRemoteTools: Array<Record<string, unknown>> | null = null;
 
@@ -324,6 +331,9 @@ export class FoundryLocalMcpBridge {
     this.sessionBudgetMicro = usdToMicroUsdc(options?.sessionBudgetUsd ?? 1.0);
     this.rpcUrls = options?.rpcUrls;
     this.dnsLookup = options?.dnsLookup;
+    this.attemptStore =
+      options?.attemptStore ??
+      (options?.walFilePath ? new FileWriteAheadPaymentStore(options.walFilePath) : undefined);
 
     const rawKey = (options?.privateKeyHex ?? "").trim();
     if (rawKey) {
@@ -396,6 +406,10 @@ export class FoundryLocalMcpBridge {
         ? this.sessionBudgetMicro - this.sessionSpentMicro
         : 0n;
 
+    const unresolvedCount = this.attemptStore?.listUnresolved
+      ? (await this.attemptStore.listUnresolved()).length
+      : undefined;
+
     return toolResultPayload({
       walletConfigured: true,
       address: this.walletAddress,
@@ -406,6 +420,7 @@ export class FoundryLocalMcpBridge {
       sessionBudgetUsd: Number(this.sessionBudgetMicro) / 1e6,
       sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
       sessionRemainingUsd: Number(remainingMicro) / 1e6,
+      ...(unresolvedCount !== undefined ? { unresolvedOutcomeUnknownCount: unresolvedCount } : {}),
     });
   }
 
@@ -490,6 +505,7 @@ export class FoundryLocalMcpBridge {
       rawFetch: this.rawFetch,
       foundryOrigin: this.foundryOrigin,
       paymentAdapter: meteredAdapter,
+      attemptStore: this.attemptStore,
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
       maxOracleFeeUsd: maxPerCallUsdNum,
       paidProbeThresholdUsd: skipBelowUsd,
@@ -711,30 +727,96 @@ export class FoundryLocalMcpBridge {
     // response is an error, non-JSON, or times out.
     this.sessionSpentMicro += costMicro;
 
-    const paidRes = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [signed.headerName]: signed.headerValue,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: id ?? 1,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }),
-      redirect: "manual",
-      signal: AbortSignal.timeout(25_000),
+    const paidBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: id ?? 1,
+      method: "tools/call",
+      params: { name, arguments: args },
     });
+    const mcpEndpoint = `${this.foundryOrigin}/mcp`;
+    const attemptId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const requestDigest = await sha256Hex(`POST\n${mcpEndpoint}\n${paidBody}`);
+    const attemptRecord: PaymentAttemptRecord = {
+      attemptId,
+      requestDigest,
+      targetUrl: mcpEndpoint,
+      method: "POST",
+      authorizer: signed.authorization.from,
+      payTo: parsedChallenge.payTo,
+      asset: parsedChallenge.asset,
+      amountAtomic: parsedChallenge.amountAtomic,
+      nonce: signed.authorization.nonce,
+      validBefore: signed.authorization.validBefore,
+      state: "SIGNED_IN_FLIGHT",
+      createdAtUtc: nowIso,
+      updatedAtUtc: nowIso,
+    };
+    if (this.attemptStore) {
+      await this.attemptStore.recordSignedInFlight(attemptRecord);
+    }
+
+    let paidRes: Response;
+    try {
+      paidRes = await this.rawFetch(mcpEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [signed.headerName]: signed.headerValue,
+        },
+        body: paidBody,
+        redirect: "manual",
+        signal: AbortSignal.timeout(25_000),
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.attemptStore) {
+        try {
+          await this.attemptStore.updateAttemptState(attemptId, {
+            state: "OUTCOME_UNKNOWN",
+            updatedAtUtc: new Date().toISOString(),
+            error: errMsg,
+          });
+        } catch {
+          // preserve original network error
+        }
+      }
+      throw err;
+    }
 
     const paidParsed = await this.parseRemoteRpcResponse<{
       result?: { isError?: boolean; [key: string]: unknown };
       error?: { code: number; message: string };
     }>(paidRes, "settlement");
+    const doneIso = new Date().toISOString();
     if (!paidParsed.ok) {
+      if (this.attemptStore) {
+        try {
+          await this.attemptStore.updateAttemptState(attemptId, {
+            state: "OUTCOME_UNKNOWN",
+            updatedAtUtc: doneIso,
+            httpStatus: paidRes.status,
+          });
+        } catch {
+          // ignore
+        }
+      }
       return rpcOk(id, paidParsed.payload);
     }
     const paidJson = paidParsed.json;
+
+    if (this.attemptStore) {
+      try {
+        await this.attemptStore.updateAttemptState(attemptId, {
+          state: paidJson.error ? "OUTCOME_UNKNOWN" : "SETTLED_CONFIRMED",
+          updatedAtUtc: doneIso,
+          httpStatus: paidRes.status,
+          ...(paidJson.error ? { error: paidJson.error.message } : {}),
+        });
+      } catch {
+        // ignore
+      }
+    }
 
     if (paidJson.error) {
       return rpcErr(id, paidJson.error.code, paidJson.error.message);
@@ -763,7 +845,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.2",
+            version: "0.4.3",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`

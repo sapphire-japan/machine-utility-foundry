@@ -72,6 +72,7 @@ function printHelp(): void {
     "  MAX_PAYMENT_USD      Max USD allowed per tool call (default: 0.05)",
     "  SESSION_BUDGET_USD   Max cumulative USD spend per session (default: 1.00)",
     `  FOUNDRY_BASE_URL     Foundry origin (default: ${DEFAULT_FOUNDRY_ORIGIN})`,
+    "  FOUNDRY_WAL_PATH     Optional JSONL fsync WAL path for SIGNED_IN_FLIGHT / OUTCOME_UNKNOWN recovery",
     "",
   ];
   proc.stdout.write(lines.join("\n") + "\n");
@@ -83,10 +84,12 @@ function runMcpStdioServer(): void {
   const maxPerCallUsd = Number(proc.env.MAX_PAYMENT_USD || "0.05");
   const sessionBudgetUsd = Number(proc.env.SESSION_BUDGET_USD || "1.00");
   const foundryOrigin = proc.env.FOUNDRY_BASE_URL || DEFAULT_FOUNDRY_ORIGIN;
+  const walFilePath = proc.env.FOUNDRY_WAL_PATH?.trim() || undefined;
 
   const bridge = new FoundryLocalMcpBridge({
     privateKeyHex,
     foundryOrigin,
+    walFilePath,
     maxPerCallUsd: Number.isFinite(maxPerCallUsd) && maxPerCallUsd > 0 ? maxPerCallUsd : 0.05,
     sessionBudgetUsd:
       Number.isFinite(sessionBudgetUsd) && sessionBudgetUsd > 0 ? sessionBudgetUsd : 1.0,

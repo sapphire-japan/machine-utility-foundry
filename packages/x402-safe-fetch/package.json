@@ -1,6 +1,6 @@
 {
   "name": "foundry-x402",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "mcpName": "io.github.sapphire-japan/machine-utility-foundry",
   "description": "Pre-settlement x402 safety gate, parallel failover client, and local MCP auto-payment wallet bridge (Claude Desktop / Cursor) with offline Ed25519 verdict verification & on-chain slashing",
   "license": "MIT",

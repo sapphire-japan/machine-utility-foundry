@@ -3,6 +3,9 @@ export {
   OFFICIAL_BASE_USDC,
   OFFICIAL_POLYGON_JPYC,
   X402BlockedError,
+  X402OutcomeUnknownError,
+  type BaseUsdcReconciliationResult,
+  type BaseUsdcReconciliationStatus,
   type CounterpartyFinding,
   type CounterpartyPaymentTerms,
   type CounterpartyProbeResult,
@@ -19,6 +22,9 @@ export {
   type FoundryPublicJwk,
   type ParsedX402Challenge,
   type ParsedX402SettleReceipt,
+  type PaymentAttemptRecord,
+  type PaymentAttemptState,
+  type PaymentAttemptStore,
   type QuarantinedCandidateSummary,
   type RecommendPick,
   type RecommendX402Result,
@@ -56,7 +62,9 @@ export {
 export {
   createSafeX402Fetch,
   fetchWithSafeFailover,
+  getPaymentAttemptForResponse,
   wrapFetchWithSafeX402,
+  type FailoverAttemptOutcomeState,
   type SafeFailoverAttempt,
   type SafeFailoverResult,
 } from "./safeFetch.js";
@@ -69,13 +77,18 @@ export {
   createBaseUsdcPaymentAdapter,
   deriveEvmAddressFromPrivateKey,
   generateRandomEvmWallet,
+  readBaseLatestBlockTimestampSec,
+  readBaseUsdcAuthorizationState,
   readBaseUsdcBalanceMicro,
+  reconcileBaseUsdcAuthorization,
   signEip191PersonalMessage,
   signEip3009TransferWithAuthorization,
   toChecksumEvmAddress,
   type Eip3009SignParams,
   type SignedEip3009Authorization,
 } from "./evmSigner.js";
+
+export { FileWriteAheadPaymentStore, InMemoryPaymentAttemptStore } from "./walStore.js";
 
 export {
   FoundryLocalMcpBridge,

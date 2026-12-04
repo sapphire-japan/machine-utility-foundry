@@ -1,4 +1,4 @@
-import { JwksVerdictVerifier } from "./crypto.js";
+import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
 import type {
   CounterpartyProbeResult,
   DeliveryFeedbackRequest,
@@ -6,12 +6,13 @@ import type {
   DeliveryOutcome,
   FetchLike,
   ParsedX402Challenge,
+  PaymentAttemptRecord,
   RecommendX402Result,
   RoutePlanResult,
   SafeX402Fetch,
   SafeX402FetchOptions,
 } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
   buildDeliveryFeedbackSigningMessage,
   extractSettlementReceipt,
@@ -96,6 +97,105 @@ function challengeMatchesVerdictTerms(
   } catch {
     return false;
   }
+}
+
+const responseAttemptMap = new WeakMap<Response, PaymentAttemptRecord>();
+
+/**
+ * Retrieves the post-signing `PaymentAttemptRecord` associated with a `Response` returned by
+ * `wrapFetchWithSafeX402` / `createSafeX402Fetch` (when an HTTP 402 settlement occurred).
+ */
+export function getPaymentAttemptForResponse(res: Response): PaymentAttemptRecord | undefined {
+  return responseAttemptMap.get(res);
+}
+
+function resolveDynamicPriceMultiplier(
+  targetUrl: string,
+  defaultMultiplier: bigint,
+  byEndpoint?: Record<string, number>,
+): bigint {
+  if (!byEndpoint) return defaultMultiplier;
+  const normTarget = normalizeEndpointKey(targetUrl);
+  let targetHost = "";
+  try {
+    targetHost = new URL(targetUrl).hostname.toLowerCase();
+  } catch {
+    // keep empty
+  }
+
+  let matchedVal: number | undefined;
+  let matchedByUrl = false;
+  for (const [rawKey, rawMult] of Object.entries(byEndpoint)) {
+    if (typeof rawMult !== "number" || !Number.isFinite(rawMult) || rawMult <= 0) continue;
+    const keyTrimmed = rawKey.trim();
+    if (!keyTrimmed) continue;
+    if (keyTrimmed.includes("://")) {
+      if (normalizeEndpointKey(keyTrimmed) === normTarget) {
+        matchedVal = rawMult;
+        matchedByUrl = true;
+        break;
+      }
+    } else if (!matchedByUrl && targetHost && keyTrimmed.toLowerCase() === targetHost) {
+      matchedVal = rawMult;
+    }
+  }
+
+  if (matchedVal === undefined) return defaultMultiplier;
+  return BigInt(Math.max(1, Math.round(matchedVal)));
+}
+
+function decodeSignedAuthorizationFromHeaders(headers: Record<string, string>): {
+  authorizer: string | null;
+  nonce: string | null;
+  validBefore: string | null;
+} {
+  let rawB64: string | null = null;
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if ((lk === "payment-signature" || lk === "x-payment") && typeof v === "string" && v.trim()) {
+      rawB64 = v.trim();
+      break;
+    }
+  }
+  if (!rawB64) return { authorizer: null, nonce: null, validBefore: null };
+
+  try {
+    const bin = atob(rawB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const json = JSON.parse(new TextDecoder().decode(bytes)) as {
+      payload?: {
+        authorization?: { from?: unknown; nonce?: unknown; validBefore?: unknown };
+      };
+    };
+    const auth = json?.payload?.authorization;
+    return {
+      authorizer: typeof auth?.from === "string" ? auth.from : null,
+      nonce: typeof auth?.nonce === "string" ? auth.nonce : null,
+      validBefore:
+        auth?.validBefore !== undefined && auth?.validBefore !== null
+          ? String(auth.validBefore)
+          : null,
+    };
+  } catch {
+    return { authorizer: null, nonce: null, validBefore: null };
+  }
+}
+
+async function computeRequestDigest(
+  method: string,
+  url: string,
+  body: BodyInit | null | undefined,
+): Promise<string> {
+  let bodyStr = "";
+  if (typeof body === "string") {
+    bodyStr = body;
+  } else if (body instanceof Uint8Array) {
+    bodyStr = new TextDecoder().decode(body);
+  }
+  return sha256Hex(`${method.toUpperCase()}\n${url}\n${bodyStr}`);
 }
 
 async function prepareReplayableRequest(
@@ -283,6 +383,8 @@ export function wrapFetchWithSafeX402(
   const maxDynamicMultiplier = BigInt(
     Math.max(1, Math.round(options?.maxDynamicPriceMultiplier ?? 5)),
   );
+  const maxDynamicMultiplierByEndpoint = options?.maxDynamicPriceMultiplierByEndpoint;
+  const attemptStore = options?.attemptStore;
   const probeMode = options?.probeMode ?? "standard";
   const verifier =
     options?.verifier ??
@@ -483,18 +585,112 @@ export function wrapFetchWithSafeX402(
       }
     }
 
-    // Foundry's own endpoints: skip the Oracle (no self-probe) and go straight to settlement.
-    if (isFoundryTarget) {
+    const executeSignedSettlement = async (
+      preparedReq: Awaited<ReturnType<typeof prepareReplayableRequest>>,
+      challengeRes: Response,
+      parsedChallenge: ParsedX402Challenge,
+      methodName: string,
+      requestBody: BodyInit | null | undefined,
+    ): Promise<Response> => {
+      const requestDigest = await computeRequestDigest(methodName, preparedReq.url, requestBody);
+      let paymentHeaders: Record<string, string> | null = null;
       if (options?.paymentAdapter) {
-        const foundryPayHeaders = await options.paymentAdapter.createPaymentHeaders(
+        paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
           challengeRes,
-          challenge,
+          parsedChallenge,
         );
-        await challengeRes.body?.cancel().catch(() => {});
-        return rawFetch(prepared.url, prepared.buildInit(foundryPayHeaders));
+      }
+
+      const authMeta = paymentHeaders
+        ? decodeSignedAuthorizationFromHeaders(paymentHeaders)
+        : { authorizer: null, nonce: null, validBefore: null };
+      const nowIso = new Date().toISOString();
+      const attemptId = crypto.randomUUID();
+      const inFlightRecord: PaymentAttemptRecord = {
+        attemptId,
+        requestDigest,
+        targetUrl: preparedReq.url,
+        method: methodName.toUpperCase(),
+        authorizer: authMeta.authorizer,
+        payTo: parsedChallenge.payTo,
+        asset: parsedChallenge.asset,
+        amountAtomic: parsedChallenge.amountAtomic,
+        nonce: authMeta.nonce,
+        validBefore: authMeta.validBefore,
+        state: "SIGNED_IN_FLIGHT",
+        createdAtUtc: nowIso,
+        updatedAtUtc: nowIso,
+      };
+
+      // Durable write-ahead log (e.g. fsync) MUST succeed strictly before signed headers touch the socket.
+      if (attemptStore) {
+        await attemptStore.recordSignedInFlight(inFlightRecord);
       }
       await challengeRes.body?.cancel().catch(() => {});
-      return paidFetch(prepared.url, prepared.buildInit());
+
+      let res: Response;
+      try {
+        res = paymentHeaders
+          ? await rawFetch(preparedReq.url, preparedReq.buildInit(paymentHeaders))
+          : await paidFetch(preparedReq.url, preparedReq.buildInit());
+      } catch (err) {
+        const errIso = new Date().toISOString();
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const unknownRecord: PaymentAttemptRecord = {
+          ...inFlightRecord,
+          state: "OUTCOME_UNKNOWN",
+          updatedAtUtc: errIso,
+          error: errMsg,
+        };
+        if (attemptStore) {
+          try {
+            await attemptStore.updateAttemptState(attemptId, {
+              state: "OUTCOME_UNKNOWN",
+              updatedAtUtc: errIso,
+              error: errMsg,
+            });
+          } catch {
+            // preserve original OUTCOME_UNKNOWN error
+          }
+        }
+        throw new X402OutcomeUnknownError({
+          targetUrl: preparedReq.url,
+          attempt: unknownRecord,
+          message: `Signed x402 payment attempt to ${preparedReq.url} dropped before confirming outcome (nonce=${String(unknownRecord.nonce ?? "unknown")})`,
+          cause: err,
+        });
+      }
+
+      const doneIso = new Date().toISOString();
+      const settleReceipt = extractSettlementReceipt(res);
+      const isSettled = res.ok || Boolean(settleReceipt?.txHash);
+      const nextState = isSettled ? "SETTLED_CONFIRMED" : "OUTCOME_UNKNOWN";
+      const updatedRecord: PaymentAttemptRecord = {
+        ...inFlightRecord,
+        state: nextState,
+        updatedAtUtc: doneIso,
+        httpStatus: res.status,
+        ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+      };
+      if (attemptStore) {
+        try {
+          await attemptStore.updateAttemptState(attemptId, {
+            state: nextState,
+            updatedAtUtc: doneIso,
+            httpStatus: res.status,
+            ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+          });
+        } catch {
+          // keep post-settlement response intact
+        }
+      }
+      responseAttemptMap.set(res, updatedRecord);
+      return res;
+    };
+
+    // Foundry's own endpoints: skip the Oracle (no self-probe) and go straight to settlement.
+    if (isFoundryTarget) {
+      return executeSignedSettlement(prepared, challengeRes, challenge, methodUpper, baseInit.body);
     }
 
     // [3] Foundry Signed Verdict lookup (LRU cache + live Bait-and-Switch diff + Ed25519 verification)
@@ -546,7 +742,7 @@ export function wrapFetchWithSafeX402(
       }
 
       // Split-Horizon Bait-and-Switch check: payTo & asset MUST match identically;
-      // on non-empty POST/PUT bodies, allow dynamic payload pricing up to `maxDynamicPriceMultiplier` (still <= maxAcceptableUsd)
+      // on non-empty POST/PUT bodies, allow dynamic payload pricing up to effective endpoint multiplier (still <= maxAcceptableUsd)
       const hasDynamicPayload =
         methodUpper !== "GET" &&
         methodUpper !== "HEAD" &&
@@ -554,13 +750,18 @@ export function wrapFetchWithSafeX402(
         baseInit.body !== null &&
         baseInit.body !== "" &&
         baseInit.body !== "{}";
+      const effectiveDynamicMultiplier = resolveDynamicPriceMultiplier(
+        prepared.url,
+        maxDynamicMultiplier,
+        maxDynamicMultiplierByEndpoint,
+      );
       if (
         freshVerdict.verdict !== "DO_NOT_PAY" &&
         // If Foundry's probe did NOT see a 402 while we do, the merchant is serving different
         // responses to the Oracle and to us: treat as split-horizon instead of skipping the comparison.
         (freshVerdict.httpStatus !== 402 ||
           !challengeMatchesVerdictTerms(challenge, freshVerdict, {
-            allowDynamicPayloadMultiplier: hasDynamicPayload ? maxDynamicMultiplier : 1n,
+            allowDynamicPayloadMultiplier: hasDynamicPayload ? effectiveDynamicMultiplier : 1n,
           }))
       ) {
         await challengeRes.body?.cancel().catch(() => {});
@@ -605,19 +806,14 @@ export function wrapFetchWithSafeX402(
       }
     }
 
-    // [5] Execute real x402 settlement
-    let paidRes: Response;
-    if (options?.paymentAdapter) {
-      const paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
-        challengeRes,
-        challenge,
-      );
-      await challengeRes.body?.cancel().catch(() => {});
-      paidRes = await rawFetch(prepared.url, prepared.buildInit(paymentHeaders));
-    } else {
-      await challengeRes.body?.cancel().catch(() => {});
-      paidRes = await paidFetch(prepared.url, prepared.buildInit());
-    }
+    // [5] Execute real x402 settlement (persisting SIGNED_IN_FLIGHT before socket egress)
+    const paidRes = await executeSignedSettlement(
+      prepared,
+      challengeRes,
+      challenge,
+      methodUpper,
+      baseInit.body,
+    );
 
     // [6] Asynchronous Post-Payment Delivery Validation & Slashing Telemetry
     if (telemetryCfg.enabled) {
@@ -737,11 +933,18 @@ export function createSafeX402Fetch(
   return wrapFetchWithSafeX402(directAdapterFetch, options);
 }
 
+export type FailoverAttemptOutcomeState =
+  | "PRE_SIGN_FAILED"
+  | "SETTLED_CONFIRMED"
+  | "OUTCOME_UNKNOWN";
+
 export interface SafeFailoverAttempt {
   url: string;
   ok: boolean;
   status?: number;
   error?: string;
+  outcomeState?: FailoverAttemptOutcomeState;
+  attemptRecord?: PaymentAttemptRecord;
 }
 
 export interface SafeFailoverResult {
@@ -757,7 +960,11 @@ export interface SafeFailoverResult {
  *    `POST /v1/x402/route-plan` (1 roundtrip for parallel live quarantine of up to 4 candidates),
  *    verifies Ed25519 `routePlanSha256` + embedded `counterpartyProbe` proofs offline, and
  *    pre-seeds `safeFetch`'s verdict cache so executing `primary` / `fallback_1` costs $0 extra Oracle fee!
- *  - Also supports explicit `candidates: string[]` or `strategy: "recommend"`.
+ *  - Fail-closed on post-signing ambiguity: if an attempt signed an EIP-3009 authorization and ended
+ *    in `OUTCOME_UNKNOWN` (e.g. network drop/timeout or HTTP 5xx after signing), failover halts by
+ *    default (`failoverOnUnknownOutcome = false`) and throws `X402OutcomeUnknownError` to prevent
+ *    settling twice for one logical call. Pre-sign failures (`X402BlockedError`, unpaid 402/5xx)
+ *    still fail over safely to the next candidate.
  */
 export async function fetchWithSafeFailover(params: {
   safeFetch: FetchLike | SafeX402Fetch;
@@ -766,6 +973,11 @@ export async function fetchWithSafeFailover(params: {
   maxPriceUsd?: number;
   limit?: number;
   strategy?: "route-plan" | "recommend";
+  /**
+   * Default `false` (fail-closed): halt automatic paid failover once a signed EIP-3009 attempt enters
+   * `OUTCOME_UNKNOWN`. Set `true` only if you explicitly accept paying twice under the cap.
+   */
+  failoverOnUnknownOutcome?: boolean;
   requestInit?: RequestInit;
   foundryOrigin?: string;
   rawFetch?: FetchLike;
@@ -843,6 +1055,7 @@ export async function fetchWithSafeFailover(params: {
 
   const attempts: SafeFailoverAttempt[] = [];
   let lastError: unknown = null;
+  const allowFailoverOnUnknown = params.failoverOnUnknownOutcome === true;
 
   for (const target of targets) {
     const chosenMethod = (params.requestInit?.method ?? target.defaultMethod ?? "GET").toUpperCase();
@@ -858,8 +1071,20 @@ export async function fetchWithSafeFailover(params: {
 
     try {
       const res = await params.safeFetch(target.url, effectiveInit);
+      const tracked = getPaymentAttemptForResponse(res);
       if (res.ok) {
-        attempts.push({ url: target.url, ok: true, status: res.status });
+        attempts.push({
+          url: target.url,
+          ok: true,
+          status: res.status,
+          ...(tracked
+            ? {
+                outcomeState:
+                  tracked.state === "SETTLED_CONFIRMED" ? "SETTLED_CONFIRMED" : undefined,
+                attemptRecord: tracked,
+              }
+            : {}),
+        });
         return {
           response: res,
           selectedUrl: target.url,
@@ -867,14 +1092,57 @@ export async function fetchWithSafeFailover(params: {
           ...(routePlan ? { routePlan } : {}),
         };
       }
-      attempts.push({ url: target.url, ok: false, status: res.status, error: `HTTP ${res.status}` });
+
       await res.body?.cancel().catch(() => {});
+      if (tracked && tracked.state === "OUTCOME_UNKNOWN") {
+        attempts.push({
+          url: target.url,
+          ok: false,
+          status: res.status,
+          error: `HTTP ${res.status}`,
+          outcomeState: "OUTCOME_UNKNOWN",
+          attemptRecord: tracked,
+        });
+        const unknownErr = new X402OutcomeUnknownError({
+          targetUrl: target.url,
+          attempt: tracked,
+          message: `Halted failover after signed payment to ${target.url} returned ambiguous HTTP ${res.status} (nonce=${String(tracked.nonce ?? "unknown")})`,
+        });
+        lastError = unknownErr;
+        if (!allowFailoverOnUnknown) {
+          throw unknownErr;
+        }
+        continue;
+      }
+
+      attempts.push({
+        url: target.url,
+        ok: false,
+        status: res.status,
+        error: `HTTP ${res.status}`,
+        outcomeState: "PRE_SIGN_FAILED",
+      });
     } catch (err) {
+      if (err instanceof X402OutcomeUnknownError) {
+        lastError = err;
+        attempts.push({
+          url: target.url,
+          ok: false,
+          error: err.message,
+          outcomeState: "OUTCOME_UNKNOWN",
+          attemptRecord: err.attempt,
+        });
+        if (!allowFailoverOnUnknown) {
+          throw err;
+        }
+        continue;
+      }
       lastError = err;
       attempts.push({
         url: target.url,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
+        outcomeState: "PRE_SIGN_FAILED",
       });
     }
   }

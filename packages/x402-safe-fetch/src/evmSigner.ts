@@ -1,6 +1,11 @@
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
-import type { ParsedX402Challenge, X402PaymentAdapter } from "./types.js";
+import type {
+  BaseUsdcReconciliationResult,
+  FetchLike,
+  ParsedX402Challenge,
+  X402PaymentAdapter,
+} from "./types.js";
 import { OFFICIAL_BASE_USDC } from "./types.js";
 
 const DEFAULT_BASE_RPC_URLS = [
@@ -135,6 +140,10 @@ const EIP3009_TRANSFER_WITH_AUTH_TYPEHASH = keccak_256(
   utf8ToBytes(
     "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)",
   ),
+);
+
+const AUTHORIZATION_STATE_SELECTOR = bytesToHex(
+  keccak_256(utf8ToBytes("authorizationState(address,bytes32)")).subarray(0, 4),
 );
 
 export const MIN_AUTHORIZATION_TIMEOUT_SECONDS = 30;
@@ -287,7 +296,12 @@ export function buildSignedX402HeaderFromDecodedChallenge(
     "x402Version" | "network" | "asset" | "payTo" | "amountAtomic"
   >,
   privateKeyHex: string,
-): { headerName: "PAYMENT-SIGNATURE" | "X-PAYMENT"; headerValue: string; payerAddress: `0x${string}` } {
+): {
+  headerName: "PAYMENT-SIGNATURE" | "X-PAYMENT";
+  headerValue: string;
+  payerAddress: `0x${string}`;
+  authorization: SignedEip3009Authorization["authorization"];
+} {
   if (!parsedChallenge.network || !parsedChallenge.asset || !parsedChallenge.payTo || !parsedChallenge.amountAtomic) {
     throw new Error("Incomplete x402 challenge parameters for EIP-3009 signing");
   }
@@ -351,6 +365,7 @@ export function buildSignedX402HeaderFromDecodedChallenge(
       headerName: "X-PAYMENT",
       headerValue: encodeUtf8Base64(JSON.stringify(v1Payload)),
       payerAddress: signed.authorization.from,
+      authorization: signed.authorization,
     };
   }
 
@@ -370,6 +385,7 @@ export function buildSignedX402HeaderFromDecodedChallenge(
     headerName: "PAYMENT-SIGNATURE",
     headerValue: encodeUtf8Base64(JSON.stringify(v2Payload)),
     payerAddress: signed.authorization.from,
+    authorization: signed.authorization,
   };
 }
 
@@ -449,4 +465,176 @@ export async function readBaseUsdcBalanceMicro(
     }
   }
   return null;
+}
+
+/**
+ * Reads Base L2's `latest` block timestamp (in whole seconds).
+ * Used to gate EIP-3009 expiry reconciliation against the L2 sequencer clock instead of local `Date.now()`.
+ */
+export async function readBaseLatestBlockTimestampSec(options?: {
+  rpcUrls?: string[];
+  rawFetch?: FetchLike;
+}): Promise<number | null> {
+  const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+
+  for (const rpcUrl of rpcs) {
+    try {
+      const res = await f(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_getBlockByNumber",
+          params: ["latest", false],
+        }),
+        signal: AbortSignal.timeout(3500),
+      });
+      const json = (await res.json()) as { result?: { timestamp?: string } | null };
+      const tsHex = json?.result?.timestamp;
+      if (typeof tsHex === "string" && /^0x[0-9a-fA-F]+$/.test(tsHex)) {
+        const tsNum = Number(BigInt(tsHex));
+        if (Number.isSafeInteger(tsNum) && tsNum > 0) return tsNum;
+      }
+    } catch {
+      // try next RPC
+    }
+  }
+  return null;
+}
+
+/**
+ * Queries `USDC.authorizationState(address authorizer, bytes32 nonce)` on Base Mainnet.
+ * Returns `true` if already used/settled or canceled on-chain, `false` if unused, or `null` if RPC fails.
+ */
+export async function readBaseUsdcAuthorizationState(
+  authorizer: string,
+  nonceHex: string,
+  options?: { rpcUrls?: string[]; rawFetch?: FetchLike },
+): Promise<boolean | null> {
+  const cleanAddr = authorizer.trim().toLowerCase().replace(/^0x/, "");
+  const cleanNonce = nonceHex.trim().toLowerCase().replace(/^0x/, "");
+  if (!/^[0-9a-f]{40}$/.test(cleanAddr) || !/^[0-9a-f]{64}$/.test(cleanNonce)) {
+    return null;
+  }
+
+  const data = `${AUTHORIZATION_STATE_SELECTOR}${cleanAddr.padStart(64, "0")}${cleanNonce}`;
+  const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+
+  for (const rpcUrl of rpcs) {
+    try {
+      const res = await f(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_call",
+          params: [{ to: OFFICIAL_BASE_USDC, data }, "latest"],
+        }),
+        signal: AbortSignal.timeout(3500),
+      });
+      const json = (await res.json()) as { result?: string };
+      if (json.result && json.result !== "0x" && /^0x[0-9a-fA-F]+$/.test(json.result)) {
+        return BigInt(json.result) !== 0n;
+      }
+    } catch {
+      // try next RPC
+    }
+  }
+  return null;
+}
+
+/**
+ * Gasless reconciliation for an `OUTCOME_UNKNOWN` Base USDC EIP-3009 authorization:
+ *  1. Checks Base L2 `latestBlock.timestamp >= validBefore + sequencerBufferSec` (default `6s` = ~3 Base L2 blocks),
+ *     NEVER trusting client wall-clock `Date.now()`.
+ *  2. Once past the expiry + buffer window, queries `authorizationState(authorizer, nonce)` on Base USDC.
+ *  3. Only a proven `false` (not settled) past the L2 clock gate yields `safeToRetry: true`.
+ */
+export async function reconcileBaseUsdcAuthorization(params: {
+  authorizer: string;
+  nonce: string;
+  validBefore: number | string;
+  sequencerBufferSec?: number;
+  rpcUrls?: string[];
+  rawFetch?: FetchLike;
+}): Promise<BaseUsdcReconciliationResult> {
+  const validBeforeNum =
+    typeof params.validBefore === "number" ? params.validBefore : Number(params.validBefore);
+  const bufferSec =
+    typeof params.sequencerBufferSec === "number" && Number.isFinite(params.sequencerBufferSec)
+      ? Math.max(0, Math.floor(params.sequencerBufferSec))
+      : 6;
+
+  if (!Number.isFinite(validBeforeNum) || validBeforeNum <= 0) {
+    return {
+      status: "RPC_UNAVAILABLE",
+      safeToRetry: false,
+      settled: null,
+      latestBlockTimestampSec: null,
+      unlockAtTimestampSec: 0,
+    };
+  }
+
+  const unlockAtTimestampSec = Math.floor(validBeforeNum) + bufferSec;
+  const latestBlockTimestampSec = await readBaseLatestBlockTimestampSec({
+    rpcUrls: params.rpcUrls,
+    rawFetch: params.rawFetch,
+  });
+
+  if (latestBlockTimestampSec === null) {
+    return {
+      status: "RPC_UNAVAILABLE",
+      safeToRetry: false,
+      settled: null,
+      latestBlockTimestampSec: null,
+      unlockAtTimestampSec,
+    };
+  }
+
+  if (latestBlockTimestampSec < unlockAtTimestampSec) {
+    return {
+      status: "PENDING_WINDOW",
+      safeToRetry: false,
+      settled: null,
+      latestBlockTimestampSec,
+      unlockAtTimestampSec,
+    };
+  }
+
+  const authState = await readBaseUsdcAuthorizationState(params.authorizer, params.nonce, {
+    rpcUrls: params.rpcUrls,
+    rawFetch: params.rawFetch,
+  });
+
+  if (authState === null) {
+    return {
+      status: "RPC_UNAVAILABLE",
+      safeToRetry: false,
+      settled: null,
+      latestBlockTimestampSec,
+      unlockAtTimestampSec,
+    };
+  }
+
+  if (authState) {
+    return {
+      status: "SETTLED",
+      safeToRetry: false,
+      settled: true,
+      latestBlockTimestampSec,
+      unlockAtTimestampSec,
+    };
+  }
+
+  return {
+    status: "CONFIRMED_NOT_SETTLED",
+    safeToRetry: true,
+    settled: false,
+    latestBlockTimestampSec,
+    unlockAtTimestampSec,
+  };
 }

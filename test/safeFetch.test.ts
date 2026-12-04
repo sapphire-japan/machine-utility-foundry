@@ -1,3 +1,6 @@
+import { unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { recoverMessageAddress, verifyTypedData } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -7,13 +10,18 @@ import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
 import { recommendX402Endpoints } from "../src/engines/x402Recommend";
 import { planSafeFailoverRoute } from "../src/engines/x402RoutePlan";
 import {
+  FileWriteAheadPaymentStore,
   FoundryLocalMcpBridge,
+  InMemoryPaymentAttemptStore,
   JwksVerdictVerifier,
   OFFICIAL_BASE_USDC,
   X402BlockedError,
+  X402OutcomeUnknownError,
+  createBaseUsdcPaymentAdapter,
   createSafeX402Fetch,
   deriveEvmAddressFromPrivateKey,
   fetchWithSafeFailover,
+  reconcileBaseUsdcAuthorization,
   recoverRecentBaseUsdcTransferTxHash,
   signEip191PersonalMessage,
   signEip3009TransferWithAuthorization,
@@ -655,7 +663,8 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
 
     // Now wire `fetchWithSafeFailover` in default `route-plan` mode and prove:
     //  - `/v1/oracle/x402-counterparty` is called ZERO times (cache pre-seeded by route-plan!)
-    //  - If primary returns 502 post-settlement, fallback_1 automatically succeeds (when >=2 routes exist)
+    //  - If primary returns 502 post-settlement, default fail-closed halts with X402OutcomeUnknownError;
+    //    when `failoverOnUnknownOutcome: true` is set, fallback_1 automatically succeeds (when >=2 routes exist)
     let perEndpointOracleCalls = 0;
     const primaryUrl = plan.executableRoutes[0]!.url;
     const fallbackUrl = plan.executableRoutes[1]?.url;
@@ -696,6 +705,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     const execOut = await fetchWithSafeFailover({
       safeFetch,
       need: "weather forecast",
+      failoverOnUnknownOutcome: Boolean(fallbackUrl),
       foundryOrigin: TEST_FOUNDRY_ORIGIN,
       verifier,
     });
@@ -1383,5 +1393,404 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       params: { name: "safe_x402_request", arguments: { url: "https://ok.example/api", maxUsd: 1e30 } },
     })) as { result: { isError: boolean } };
     expect(hugeUsdResp.result.isError).toBe(true);
+  });
+
+  it("closes Issue #1 (v0.4.3): fail-closed OUTCOME_UNKNOWN failover, Base L2 sequencer reconciliation, fsync WAL durability, & per-endpoint dynamic multiplier", async () => {
+    const pk = ("0x" + "88".repeat(32)) as `0x${string}`;
+    const buyerAddress = deriveEvmAddressFromPrivateKey(pk);
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+
+    const primaryUrl = "https://primary.example/v1/infer";
+    const fallbackUrl = "https://fallback.example/v1/infer";
+
+    const vPrimary = await buildSignedCounterpartyVerdict({
+      targetUrl: primaryUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const vFallback = await buildSignedCounterpartyVerdict({
+      targetUrl: fallbackUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+
+    // 1. Pre-sign block on primary safely fails over to fallback_1
+    let fallbackPreSignPaid = false;
+    const preSignFailoverFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.01,
+      paymentAdapter: createBaseUsdcPaymentAdapter(pk),
+      telemetry: { enabled: false },
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const hdrs = new Headers(init?.headers);
+        if (u === primaryUrl) {
+          // Exceeds maxAcceptableUsd ($0.05 > $0.01) => blocked BEFORE signing
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "50000" }) },
+          });
+        }
+        if (u === fallbackUrl) {
+          if (!hdrs.has("PAYMENT-SIGNATURE")) {
+            return new Response(null, {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+            });
+          }
+          fallbackPreSignPaid = true;
+          return Response.json({ ok: true }, { headers: { "PAYMENT-RESPONSE": makePaymentResponseHeader() } });
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+    });
+    await preSignFailoverFetch.seedVerifiedVerdict(vPrimary);
+    await preSignFailoverFetch.seedVerifiedVerdict(vFallback);
+
+    const preSignRes = await fetchWithSafeFailover({
+      safeFetch: preSignFailoverFetch,
+      candidates: [primaryUrl, fallbackUrl],
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+    });
+    expect(fallbackPreSignPaid).toBe(true);
+    expect(preSignRes.selectedUrl).toBe(fallbackUrl);
+    expect(preSignRes.attempts[0]?.outcomeState).toBe("PRE_SIGN_FAILED");
+    expect(preSignRes.attempts[1]?.outcomeState).toBe("SETTLED_CONFIRMED");
+
+    // 2. Post-sign network drop writes SIGNED_IN_FLIGHT -> OUTCOME_UNKNOWN BEFORE throwing and halts failover fail-closed
+    const walMem = new InMemoryPaymentAttemptStore();
+    const events: string[] = [];
+    const spyingStore = {
+      recordSignedInFlight: async (r: Parameters<typeof walMem.recordSignedInFlight>[0]) => {
+        events.push(`wal:in_flight:${r.nonce}`);
+        walMem.recordSignedInFlight(r);
+      },
+      updateAttemptState: async (
+        id: string,
+        patch: Parameters<typeof walMem.updateAttemptState>[1],
+      ) => {
+        events.push(`wal:update:${patch.state}`);
+        walMem.updateAttemptState(id, patch);
+      },
+    };
+    let signCountDrop = 0;
+    let fallbackHitOnDrop = false;
+    const baseAdapter = createBaseUsdcPaymentAdapter(pk);
+    const trackingAdapter = {
+      signMessage: baseAdapter.signMessage,
+      createPaymentHeaders: async (
+        res: Response,
+        parsed: Parameters<typeof baseAdapter.createPaymentHeaders>[1],
+      ) => {
+        signCountDrop += 1;
+        return baseAdapter.createPaymentHeaders(res, parsed);
+      },
+    };
+
+    const dropFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: spyingStore,
+      paymentAdapter: trackingAdapter,
+      telemetry: { enabled: false },
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const hdrs = new Headers(init?.headers);
+        if (u === primaryUrl) {
+          if (!hdrs.has("PAYMENT-SIGNATURE")) {
+            return new Response(null, {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+            });
+          }
+          events.push("socket:egress");
+          throw new Error("ECONNRESET socket dropped after signed egress");
+        }
+        if (u === fallbackUrl) {
+          fallbackHitOnDrop = true;
+          return Response.json({ ok: true });
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+    });
+    await dropFetch.seedVerifiedVerdict(vPrimary);
+    await dropFetch.seedVerifiedVerdict(vFallback);
+
+    await expect(
+      fetchWithSafeFailover({
+        safeFetch: dropFetch,
+        candidates: [primaryUrl, fallbackUrl],
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        verifier,
+      }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+
+    expect(signCountDrop).toBe(1);
+    expect(fallbackHitOnDrop).toBe(false);
+    expect(events[0]).toMatch(/^wal:in_flight:0x/);
+    expect(events[1]).toBe("socket:egress");
+    expect(events[2]).toBe("wal:update:OUTCOME_UNKNOWN");
+    const unresolved = walMem.listUnresolved();
+    expect(unresolved).toHaveLength(1);
+    expect(unresolved[0]?.authorizer).toBe(buyerAddress);
+    expect(unresolved[0]?.nonce).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(unresolved[0]?.validBefore).toMatch(/^[0-9]+$/);
+
+    // 3. Post-sign HTTP 502 halts fail-closed by default, and proceeds ONLY when failoverOnUnknownOutcome: true
+    let fallbackHit502Default = false;
+    let fallbackHit502OptIn = false;
+    const make502Fetch = (onFallback: () => void) => {
+      const f = createSafeX402Fetch({
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        verifier,
+        maxAcceptableUsd: 0.05,
+        paymentAdapter: createBaseUsdcPaymentAdapter(pk),
+        telemetry: { enabled: false },
+        rawFetch: async (url, init) => {
+          const u = url.toString();
+          const hdrs = new Headers(init?.headers);
+          if (u === primaryUrl) {
+            if (!hdrs.has("PAYMENT-SIGNATURE")) {
+              return new Response(null, {
+                status: 402,
+                headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+              });
+            }
+            return new Response("Bad Gateway", { status: 502 });
+          }
+          if (u === fallbackUrl) {
+            onFallback();
+            if (!hdrs.has("PAYMENT-SIGNATURE")) {
+              return new Response(null, {
+                status: 402,
+                headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+              });
+            }
+            return Response.json({ recovered: true });
+          }
+          throw new Error(`Unexpected URL: ${u}`);
+        },
+      });
+      return f;
+    };
+
+    const f502Default = make502Fetch(() => {
+      fallbackHit502Default = true;
+    });
+    await f502Default.seedVerifiedVerdict(vPrimary);
+    await f502Default.seedVerifiedVerdict(vFallback);
+    await expect(
+      fetchWithSafeFailover({
+        safeFetch: f502Default,
+        candidates: [primaryUrl, fallbackUrl],
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        verifier,
+      }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(fallbackHit502Default).toBe(false);
+
+    const f502OptIn = make502Fetch(() => {
+      fallbackHit502OptIn = true;
+    });
+    await f502OptIn.seedVerifiedVerdict(vPrimary);
+    await f502OptIn.seedVerifiedVerdict(vFallback);
+    const optInRes = await fetchWithSafeFailover({
+      safeFetch: f502OptIn,
+      candidates: [primaryUrl, fallbackUrl],
+      failoverOnUnknownOutcome: true,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+    });
+    expect(fallbackHit502OptIn).toBe(true);
+    expect(optInRes.selectedUrl).toBe(fallbackUrl);
+    expect(optInRes.attempts[0]?.outcomeState).toBe("OUTCOME_UNKNOWN");
+
+    // 4. reconcileBaseUsdcAuthorization gates strictly on Base L2 latestBlock.timestamp >= validBefore + 6s
+    const validBeforepastLocal = 1_700_000_000;
+    const nonceSample = "0x" + "12".repeat(32);
+
+    // Case A: Base L2 clock is still at validBefore + 2 (< +6s buffer), even though local Date.now() is years ahead!
+    const pendingRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: nonceSample,
+      validBefore: validBeforepastLocal,
+      sequencerBufferSec: 6,
+      rpcUrls: ["https://rpc.test"],
+      rawFetch: async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { timestamp: "0x" + (validBeforepastLocal + 2).toString(16) },
+        }),
+    });
+    expect(pendingRec.status).toBe("PENDING_WINDOW");
+    expect(pendingRec.safeToRetry).toBe(false);
+
+    // Case B: Past L2 clock + buffer, and authorizationState == 1 => SETTLED (must NOT retry)
+    const settledRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: nonceSample,
+      validBefore: validBeforepastLocal,
+      sequencerBufferSec: 6,
+      rpcUrls: ["https://rpc.test"],
+      rawFetch: async (_u, init) => {
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { timestamp: "0x" + (validBeforepastLocal + 10).toString(16) },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: "0x" + "0".repeat(63) + "1",
+        });
+      },
+    });
+    expect(settledRec.status).toBe("SETTLED");
+    expect(settledRec.settled).toBe(true);
+    expect(settledRec.safeToRetry).toBe(false);
+
+    // Case C: Past L2 clock + buffer, and authorizationState == 0 => CONFIRMED_NOT_SETTLED (safeToRetry: true)
+    const notSettledRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: nonceSample,
+      validBefore: validBeforepastLocal,
+      sequencerBufferSec: 6,
+      rpcUrls: ["https://rpc.test"],
+      rawFetch: async (_u, init) => {
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { timestamp: "0x" + (validBeforepastLocal + 10).toString(16) },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: "0x" + "0".repeat(64),
+        });
+      },
+    });
+    expect(notSettledRec.status).toBe("CONFIRMED_NOT_SETTLED");
+    expect(notSettledRec.settled).toBe(false);
+    expect(notSettledRec.safeToRetry).toBe(true);
+
+    // 5. FileWriteAheadPaymentStore survives simulated MCP bridge restart with exact nonce/digest/validBefore
+    const walPath = join(tmpdir(), `foundry-wal-test-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`);
+    try {
+      const writerStore = new FileWriteAheadPaymentStore(walPath);
+      const bridgeWriter = new FoundryLocalMcpBridge({
+        privateKeyHex: pk,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        maxPerCallUsd: 0.05,
+        sessionBudgetUsd: 0.5,
+        attemptStore: writerStore,
+        rawFetch: async (_url, init) => {
+          const hdrs = new Headers(init?.headers);
+          if (!hdrs.has("PAYMENT-SIGNATURE")) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                isError: true,
+                structuredContent: {
+                  paymentRequired: true,
+                  paymentRequiredHeaderBase64: makePaymentRequiredHeader({ amount: "5000" }),
+                },
+              },
+            });
+          }
+          throw new Error("Simulated abrupt TCP drop after MCP signed egress");
+        },
+      });
+
+      await expect(
+        bridgeWriter.handleRpcMessage({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name: "diff_breaking_openapi", arguments: {} },
+        }),
+      ).resolves.toMatchObject({ result: { isError: true } });
+
+      // Simulate brand-new process reading the WAL file
+      const readerStore = new FileWriteAheadPaymentStore(walPath);
+      const recovered = await readerStore.listUnresolved();
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.state).toBe("OUTCOME_UNKNOWN");
+      expect(recovered[0]?.authorizer).toBe(buyerAddress);
+      expect(recovered[0]?.nonce).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(recovered[0]?.validBefore).toMatch(/^[0-9]+$/);
+      expect(recovered[0]?.requestDigest).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await unlink(walPath).catch(() => {});
+    }
+
+    // 6. Per-endpoint dynamic multiplier overrides (strict 1x for data API, 5x for LLM API)
+    const fixedDataUrl = "https://fixed-data.example/v1/query";
+    const tokenLlmUrl = "https://token-llm.example/v1/chat";
+    const fixedVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: fixedDataUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const llmVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: tokenLlmUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+
+    const perEndpointFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      maxDynamicPriceMultiplier: 1,
+      maxDynamicPriceMultiplierByEndpoint: {
+        "fixed-data.example": 1,
+        [tokenLlmUrl]: 5,
+      },
+      paymentAdapter: createBaseUsdcPaymentAdapter(pk),
+      telemetry: { enabled: false },
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        if (u === `${TEST_FOUNDRY_ORIGIN}/v1/oracle/x402-counterparty`) {
+          const reqBody = JSON.parse(String(init?.body ?? "{}")) as { targetUrl?: string };
+          return Response.json(reqBody.targetUrl === tokenLlmUrl ? llmVerdict : fixedVerdict);
+        }
+        const hdrs = new Headers(init?.headers);
+        if (!hdrs.has("PAYMENT-SIGNATURE")) {
+          // Both ask 6000 (3x) on non-empty POST
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "6000" }) },
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    await perEndpointFetch.seedVerifiedVerdict(fixedVerdict);
+    await perEndpointFetch.seedVerifiedVerdict(llmVerdict);
+
+    await expect(
+      perEndpointFetch(fixedDataUrl, { method: "POST", body: JSON.stringify({ q: "x" }) }),
+    ).rejects.toMatchObject({ reasonCode: "SPLIT_HORIZON_BAIT_AND_SWITCH" });
+
+    const llmOkRes = await perEndpointFetch(tokenLlmUrl, {
+      method: "POST",
+      body: JSON.stringify({ prompt: "long prompt" }),
+    });
+    expect(llmOkRes.status).toBe(200);
   });
 });
