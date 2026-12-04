@@ -72,6 +72,7 @@ export {
 } from "./safeFetch.js";
 
 export {
+  DEFAULT_MAX_BLOCK_AGE_SECONDS,
   MAX_AUTHORIZATION_TIMEOUT_SECONDS,
   MIN_AUTHORIZATION_TIMEOUT_SECONDS,
   buildSignedX402HeaderFromDecodedChallenge,

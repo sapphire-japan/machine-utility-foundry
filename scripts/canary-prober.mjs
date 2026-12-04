@@ -21,7 +21,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { lookup } from "node:dns/promises";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { registerExactEvmScheme } from "@x402/evm/exact/client";
@@ -29,6 +28,7 @@ import {
   FileWriteAheadPaymentStore,
   OFFICIAL_BASE_USDC,
   X402OutcomeUnknownError,
+  assertSafeExternalHttpsUrlAsync,
   createSafeX402Fetch,
   createX402HttpClientAdapter,
   getPaymentAttemptForResponse,
@@ -158,43 +158,11 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-function isPrivateOrReservedIp(raw) {
-  const ip = raw.replace(/^\[|\]$/g, "").trim().toLowerCase();
-  if (!ip) return true;
-  const parts = ip.split(".");
-  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
-    const [a, b] = parts.map(Number);
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      a >= 224
-    ) {
-      return true;
-    }
-    return false;
-  }
-  if (ip === "::1" || ip === "::" || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80")) {
-    return true;
-  }
-  return false;
-}
-
 async function assertSafeCanaryUrl(rawUrl, foundryHost) {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== "https:") throw new Error("Only https:// endpoints allowed");
-  if (parsed.port && parsed.port !== "443") throw new Error("Non-443 port blocked");
-  const host = parsed.hostname.toLowerCase();
-  if (host === foundryHost || host === "localhost" || !host.includes(".")) {
-    throw new Error(`Disallowed host: ${host}`);
-  }
-  const records = await lookup(host, { all: true });
-  if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
-    throw new Error(`DNS resolved to private/reserved IP for ${host}`);
+  const parsed = await assertSafeExternalHttpsUrlAsync(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host === foundryHost) {
+    throw new Error(`Disallowed self host: ${host}`);
   }
   return parsed.toString();
 }
@@ -802,6 +770,7 @@ async function main() {
         method: target.method,
         headers: target.method === "POST" ? { "Content-Type": "application/json" } : {},
         body: target.method === "POST" ? (target.body ?? "{}") : undefined,
+        redirect: "manual",
       });
       const attemptRec = getPaymentAttemptForResponse(res);
       if (attemptRec) {

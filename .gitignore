@@ -1,5 +1,8 @@
 node_modules/
 .wrangler/
 .dev.vars
+.foundry-x402/
 dist/
 *.log
+*.jsonl
+pulse-report.json

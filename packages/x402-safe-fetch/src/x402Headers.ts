@@ -306,8 +306,9 @@ export async function recoverRecentBaseUsdcTransferTxHash(params: {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
         signal: AbortSignal.timeout(3000),
       });
-      const bnJson = (await bnRes.json()) as { result?: string };
-      if (!bnJson.result || !/^0x[0-9a-fA-F]+$/.test(bnJson.result)) continue;
+      if (!bnRes.ok) continue;
+      const bnJson = (await bnRes.json()) as { error?: unknown; result?: string };
+      if (bnJson?.error || !bnJson.result || !/^0x[0-9a-fA-F]+$/.test(bnJson.result)) continue;
 
       const latestBlock = BigInt(bnJson.result);
       const fromBlock = latestBlock > lookback ? latestBlock - lookback : 0n;
@@ -330,10 +331,12 @@ export async function recoverRecentBaseUsdcTransferTxHash(params: {
         }),
         signal: AbortSignal.timeout(3500),
       });
+      if (!logsRes.ok) continue;
       const logsJson = (await logsRes.json()) as {
+        error?: unknown;
         result?: Array<{ transactionHash?: string; data?: string }>;
       };
-      if (!Array.isArray(logsJson.result) || logsJson.result.length === 0) continue;
+      if (logsJson?.error || !Array.isArray(logsJson.result) || logsJson.result.length === 0) continue;
 
       // Check newest logs first
       for (let i = logsJson.result.length - 1; i >= 0; i--) {

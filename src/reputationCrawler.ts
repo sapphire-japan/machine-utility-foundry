@@ -1161,9 +1161,43 @@ export async function recordVerifiedDeliveryOutcome(
     };
   }
 
+  // Cryptographic Payer Ownership Verification FIRST: recover signer before scanning multi-transfer logs
+  // so neither a 1-unit dust transfer nor a router fee-rebate log in the same tx can overwrite `matchedFrom`.
+  const canonicalMessage = buildDeliveryFeedbackSigningMessage({
+    targetUrl: norm.key,
+    txHash,
+    outcome: req.outcome,
+  });
+  let recoveredSigner = "";
+  try {
+    recoveredSigner = (
+      await recoverMessageAddress({
+        message: canonicalMessage,
+        signature: payerSignature as `0x${string}`,
+      })
+    ).toLowerCase();
+  } catch {
+    return {
+      recorded: false,
+      verifiedOnChain: false,
+      targetUrl: norm.key,
+      txHash,
+      payerAddress: null,
+      merchantPayTo: expectedPayTo,
+      settledUsdc: null,
+      outcome: req.outcome,
+      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+      snapshotSha256: preLedger.snapshotSha256,
+      reason: "Invalid ECDSA payerSignature",
+    };
+  }
+
   const targetPayToLower = expectedPayTo.toLowerCase();
-  let matchedFrom: string | null = null;
-  let matchedAtomic = 0n;
+  let signerMatchedAtomic = 0n;
+  let otherPayerAddr: string | null = null;
+  let otherPayerAtomic = 0n;
+  let sawSelfLoopAddr: string | null = null;
 
   for (const log of receipt.logs) {
     if ((log.address ?? "").toLowerCase() !== OFFICIAL_BASE_USDC) continue;
@@ -1173,12 +1207,28 @@ export async function recordVerifiedDeliveryOutcome(
     const toAddr = "0x" + topics[2]!.slice(-40).toLowerCase();
     if (toAddr !== targetPayToLower) continue;
     if (fromAddr === toAddr || fromAddr === ZERO_ADDRESS) {
+      sawSelfLoopAddr = fromAddr;
+      continue;
+    }
+    const val = log.data && /^0x[0-9a-fA-F]+$/.test(log.data) ? BigInt(log.data) : 0n;
+    if (val <= 0n) continue;
+
+    if (fromAddr === recoveredSigner) {
+      signerMatchedAtomic += val;
+    } else {
+      otherPayerAddr = fromAddr;
+      otherPayerAtomic += val;
+    }
+  }
+
+  if (signerMatchedAtomic <= 0n) {
+    if (sawSelfLoopAddr && otherPayerAtomic <= 0n) {
       return {
         recorded: false,
         verifiedOnChain: false,
         targetUrl: norm.key,
         txHash,
-        payerAddress: fromAddr,
+        payerAddress: sawSelfLoopAddr,
         merchantPayTo: expectedPayTo,
         settledUsdc: 0,
         outcome: req.outcome,
@@ -1188,14 +1238,22 @@ export async function recordVerifiedDeliveryOutcome(
         reason: "Self-loop transfer (payer === payTo) rejected by anti-wash policy",
       };
     }
-    const val = log.data && /^0x[0-9a-fA-F]+$/.test(log.data) ? BigInt(log.data) : 0n;
-    if (val > 0n) {
-      matchedFrom = fromAddr;
-      matchedAtomic += val;
+    if (otherPayerAddr && otherPayerAtomic > 0n) {
+      return {
+        recorded: false,
+        verifiedOnChain: true,
+        targetUrl: norm.key,
+        txHash,
+        payerAddress: otherPayerAddr,
+        merchantPayTo: expectedPayTo,
+        settledUsdc: Number((Number(otherPayerAtomic) / 1_000_000).toFixed(6)),
+        outcome: req.outcome,
+        endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
+        endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
+        snapshotSha256: preLedger.snapshotSha256,
+        reason: "payerSignature signer does not match on-chain USDC payer address",
+      };
     }
-  }
-
-  if (!matchedFrom || matchedAtomic <= 0n) {
     return {
       recorded: false,
       verifiedOnChain: false,
@@ -1211,6 +1269,9 @@ export async function recordVerifiedDeliveryOutcome(
       reason: "No Base Mainnet USDC Transfer to target endpoint payTo wallet found in transaction",
     };
   }
+
+  const matchedFrom = recoveredSigner;
+  const matchedAtomic = signerMatchedAtomic;
 
   // Anti-dust floor: reject 1-unit ($0.000001) griefing transfers & require >=80% of known endpoint price
   const expectedPriceUsd = preExisting?.lastLiveUsd ?? preExisting?.catalogUsd ?? probedLiveUsd;
@@ -1233,54 +1294,6 @@ export async function recordVerifiedDeliveryOutcome(
       endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
       snapshotSha256: preLedger.snapshotSha256,
       reason: `Settled transfer (${matchedAtomic.toString()} atomic USDC) is below minimum endpoint price floor (${requiredMinAtomic.toString()} atomic USDC)`,
-    };
-  }
-
-  // Cryptographic Payer Ownership Verification: defeat $0 BaseScan txHash scraping & competitor assassination!
-  const canonicalMessage = buildDeliveryFeedbackSigningMessage({
-    targetUrl: norm.key,
-    txHash,
-    outcome: req.outcome,
-  });
-  let recoveredSigner = "";
-  try {
-    recoveredSigner = (
-      await recoverMessageAddress({
-        message: canonicalMessage,
-        signature: payerSignature as `0x${string}`,
-      })
-    ).toLowerCase();
-  } catch {
-    return {
-      recorded: false,
-      verifiedOnChain: true,
-      targetUrl: norm.key,
-      txHash,
-      payerAddress: matchedFrom,
-      merchantPayTo: expectedPayTo,
-      settledUsdc: Number((Number(matchedAtomic) / 1_000_000).toFixed(6)),
-      outcome: req.outcome,
-      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
-      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
-      snapshotSha256: preLedger.snapshotSha256,
-      reason: "Invalid ECDSA payerSignature",
-    };
-  }
-
-  if (recoveredSigner !== matchedFrom.toLowerCase()) {
-    return {
-      recorded: false,
-      verifiedOnChain: true,
-      targetUrl: norm.key,
-      txHash,
-      payerAddress: matchedFrom,
-      merchantPayTo: expectedPayTo,
-      settledUsdc: Number((Number(matchedAtomic) / 1_000_000).toFixed(6)),
-      outcome: req.outcome,
-      endpointPostPaymentFailures: preExisting?.postPaymentFailureCount ?? 0,
-      endpointVerifiedDeliveries: preExisting?.verifiedPaidSuccessCount ?? 0,
-      snapshotSha256: preLedger.snapshotSha256,
-      reason: "payerSignature signer does not match on-chain USDC payer address",
     };
   }
 

@@ -692,11 +692,11 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     mcp: `${cfg.origin}/mcp`,
     clientSdk: {
       npm: "foundry-x402",
-      version: "0.4.4",
+      version: "0.4.5",
       mcpStdioBridge: "npx -y foundry-x402 mcp",
       walletGenerator: "npx -y foundry-x402 new-wallet",
       description:
-        "Crash-safe fetch wrapper (default in-memory duplicate-pay guard + optional fsync WAL + Base L2 reconciliation) + Claude Desktop / Cursor local auto-paying MCP wallet bridge with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing.",
+        "Crash-safe fetch wrapper (default in-memory duplicate-pay guard + optional fsync WAL + stale-RPC-resilient Base L2 auto-reconciliation) + Claude Desktop / Cursor local auto-paying MCP wallet bridge with pre-settlement Ed25519 verdict verification, split-horizon bait-and-switch protection, and automatic post-payment on-chain slashing.",
     },
     freeDiscoveryEndpoints: [
       `GET ${cfg.origin}/v1/oracle/reputation-stats`,
@@ -750,8 +750,8 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.2.2 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.2.2",
+      title: "Machine Utility Foundry v1.2.3 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.2.3",
       description:
         "8 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
@@ -1149,7 +1149,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
     title: "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
     description:
       "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
-    version: "1.2.2",
+    version: "1.2.3",
     websiteUrl: cfg.origin,
     repository: {
       url: "https://github.com/sapphire-japan/machine-utility-foundry",
@@ -1167,7 +1167,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
         registryType: "npm",
         registryBaseUrl: "https://registry.npmjs.org",
         identifier: "foundry-x402",
-        version: "0.4.4",
+        version: "0.4.5",
         runtimeHint: "npx",
         packageArguments: [
           {
@@ -1234,7 +1234,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.2.2)",
+    "# Machine Utility Foundry (v1.2.3)",
     "",
     "> 4 free discovery/verification/feedback endpoints + 8 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
@@ -1251,11 +1251,11 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
     `- POST ${cfg.origin}/v1/oracle/delivery-feedback - Free Base Mainnet tx-receipt verified post-payment delivery & 402-honeypot slashing oracle`,
     "",
-    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (`foundry-x402@0.4.4`)",
+    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (`foundry-x402@0.4.5`)",
     "- Package: `foundry-x402` (`npm install foundry-x402` or local MCP bridge `npx -y foundry-x402 mcp`)",
     "- Wallet Generator: `npx -y foundry-x402 new-wallet` (generates an isolated Base Mainnet USDC wallet in memory and prints ready-to-paste Claude Desktop / Cursor `mcpServers` JSON with `EVM_PRIVATE_KEY`, `MAX_PAYMENT_USD`, and `SESSION_BUDGET_USD`; fund $1-$3 Base USDC with 0 ETH gas needed)",
-    "- Fail-Closed Ambiguous Settlement (`OUTCOME_UNKNOWN`): `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before touching any fallback endpoint whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` enables `InMemoryPaymentAttemptStore` by default to block duplicate in-process retries.",
-    "- Gasless Base L2 Reconciliation: call `reconcileBaseUsdcAuthorization({ authorizer, nonce, validBefore })` to verify block-pinned `eth_getBlockByNumber` + `USDC.authorizationState` (with 6s sequencer buffer) before retrying.",
+    "- Fail-Closed Ambiguous Settlement (`OUTCOME_UNKNOWN`): `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before touching any fallback endpoint whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default to block duplicate retries.",
+    "- Stale-RPC-Resilient Base L2 Auto-Reconciliation: `reconcileBaseUsdcAuthorization({ authorizer, nonce, validBefore, maxBlockAgeSec })` pins `eth_getBlockByNumber` + `USDC.authorizationState` to the same block & node (skipping stale replicas >120s old, 120s future-drift cap, 6s sequencer buffer), and both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries before retrying (with a 120s cooldown when `RECONCILED_SETTLED`).",
     "- Crash-Safe Pre-Send WAL: `FileWriteAheadPaymentStore` (Node/MCP `fsync` JSONL; enabled automatically in `foundry-x402 mcp` via `FOUNDRY_WAL_PATH` resolving `LOCALAPPDATA` / `XDG_STATE_HOME` / `~/.foundry-x402/wal.jsonl`, `'off'` or `'none'` disables) and `InMemoryPaymentAttemptStore` (default in `createSafeX402Fetch` / Workers) persist `SIGNED_IN_FLIGHT` before outbound socket I/O.",
     "- Per-Endpoint Dynamic Price Tolerance: configure `maxDynamicPriceMultiplierByEndpoint` (exact normalized URL first, then lowercase hostname; still bounded by `maxAcceptableUsd`) alongside `maxDynamicPriceMultiplier` (default `5`).",
     "",

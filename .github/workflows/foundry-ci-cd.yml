@@ -5,6 +5,10 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: foundry-ci-cd-${{ github.ref }}
@@ -24,7 +28,7 @@ jobs:
       - run: npm test
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -52,7 +56,7 @@ jobs:
         run: npm run pulse
 
   publish-mcp-registry:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: deploy
     runs-on: ubuntu-latest
     # Strictly isolated runner with ZERO Cloudflare secrets; uses GitHub OIDC + official SHA256 checksums.txt verification
@@ -75,22 +79,30 @@ jobs:
           echo "${EXPECTED_SHA}  /tmp/mcp-pub.tar.gz" | sha256sum -c -
           tar -xzf /tmp/mcp-pub.tar.gz -C /tmp
           chmod +x /tmp/mcp-publisher
+          /tmp/mcp-publisher validate server.json
+          rm -f /tmp/skip-mcp-publish
           node -e '
             const fs = require("node:fs");
             const doc = JSON.parse(fs.readFileSync("server.json", "utf8"));
             (async () => {
               if (Array.isArray(doc.packages) && doc.packages[0]?.identifier && doc.packages[0]?.version) {
                 const pkg = doc.packages[0];
-                const r = await fetch(`https://registry.npmjs.org/${pkg.identifier}/${pkg.version}`);
+                const r = await fetch(`https://registry.npmjs.org/${pkg.identifier}/${pkg.version}`, {
+                  signal: AbortSignal.timeout(8000),
+                });
                 if (!r.ok) {
-                  console.log(`::notice::${pkg.identifier}@${pkg.version} not yet on npm (pending 2FA); publishing remotes-only to MCP Registry.`);
-                  delete doc.packages;
-                  fs.writeFileSync("server.json", JSON.stringify(doc, null, 2));
+                  console.log(`::warning::${pkg.identifier}@${pkg.version} is not yet live on npm (HTTP ${r.status}, pending 2FA); skipping Official MCP Registry publish so immutable server.json v${doc.version} never loses packages. Re-run workflow after npm publish.`);
+                  fs.writeFileSync("/tmp/skip-mcp-publish", "1");
                 }
               }
-            })();
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
           '
-          /tmp/mcp-publisher validate server.json
+          if [ -f /tmp/skip-mcp-publish ]; then
+            exit 0
+          fi
           /tmp/mcp-publisher login github-oidc
           set +e
           PUB_OUT=$(/tmp/mcp-publisher publish server.json 2>&1)

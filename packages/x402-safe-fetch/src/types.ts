@@ -277,11 +277,20 @@ export interface SafeX402FetchOptions {
   maxDynamicPriceMultiplierByEndpoint?: Record<string, number>;
   /**
    * Optional write-ahead attempt store that durably persists `SIGNED_IN_FLIGHT` BEFORE outbound
-   * socket I/O and tracks `OUTCOME_UNKNOWN` / `SETTLED_CONFIRMED` state transitions.
+   * socket I/O and tracks `OUTCOME_UNKNOWN` / `SETTLED_CONFIRMED` / `RECONCILED_*` state transitions.
    * Note: `createSafeX402Fetch` enables `new InMemoryPaymentAttemptStore()` by default when omitted;
    * pass `new FileWriteAheadPaymentStore(path)` to persist across process crashes/restarts, or `false` to disable.
    */
   attemptStore?: PaymentAttemptStore | false;
+  /** Custom Base Mainnet JSON-RPC URLs used for automatic `OUTCOME_UNKNOWN` L2 reconciliation */
+  rpcUrls?: string[];
+  /** Maximum acceptable Base L2 `latest` block age in seconds during RPC reconciliation (default: `120`) */
+  maxBlockAgeSec?: number;
+  /**
+   * Cooldown window in milliseconds after an `OUTCOME_UNKNOWN` attempt is reconciled as `SETTLED` on-chain
+   * during which reflexive duplicate retries for the same `requestDigest` remain blocked (default: `120_000`).
+   */
+  settledRetryCooldownMs?: number;
   /**
    * When `"x402-only-empty-probe"`, non-GET unpaid 402 discovery probes send `{}` instead of the caller's
    * body and throw if the target is not an HTTP 402 endpoint—preventing state mutation on non-x402 POST APIs.
@@ -396,6 +405,11 @@ export interface PaymentAttemptStore {
     >,
   ): Promise<void> | void;
   listUnresolved?(): Promise<PaymentAttemptRecord[]> | PaymentAttemptRecord[];
+  findRecentReconciledSettled?(
+    requestDigest: string,
+    withinMs: number,
+    nowMs?: number,
+  ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
 }
 
 export type BaseUsdcReconciliationStatus =

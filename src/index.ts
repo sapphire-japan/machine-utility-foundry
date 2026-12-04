@@ -1562,7 +1562,7 @@ function buildApp() {
     c.header("Cache-Control", PUBLIC_CACHE);
     return c.json({
       service: "machine-utility-foundry",
-      version: "1.2.2",
+      version: "1.2.3",
       protocol: "x402",
       preSettled: true,
       network: c.env?.X402_NETWORK || "eip155:8453",
@@ -1603,7 +1603,7 @@ function buildApp() {
     return c.json(
       {
         status: healthy ? "ok" : "degraded",
-        version: "1.2.2",
+        version: "1.2.3",
         endpointCount: 8,
         freeDiscoveryCount: 4,
         preSettled: true,

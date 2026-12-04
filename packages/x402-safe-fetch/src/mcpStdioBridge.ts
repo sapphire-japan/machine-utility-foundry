@@ -1,14 +1,15 @@
-import { sha256Hex } from "./crypto.js";
+import { canonicalizeJson, sha256Hex } from "./crypto.js";
 import {
   buildSignedX402HeaderFromDecodedChallenge,
   createBaseUsdcPaymentAdapter,
   deriveEvmAddressFromPrivateKey,
   readBaseUsdcBalanceMicro,
+  reconcileBaseUsdcAuthorization,
 } from "./evmSigner.js";
 import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
-import { FileWriteAheadPaymentStore } from "./walStore.js";
+import { FileWriteAheadPaymentStore, InMemoryPaymentAttemptStore } from "./walStore.js";
 import {
   extractSettlementReceipt,
   isValidEvmPayTo,
@@ -36,12 +37,16 @@ export interface LocalMcpBridgeOptions {
   sessionBudgetUsd?: number;
   /** Custom fetch override for deterministic testing */
   rawFetch?: FetchLike;
-  /** Custom Base RPC URLs for balance lookup */
+  /** Custom Base RPC URLs for balance lookup & L2 authorization reconciliation */
   rpcUrls?: string[];
+  /** Maximum acceptable Base L2 `latest` block age in seconds during RPC reconciliation (default: `120`) */
+  maxBlockAgeSec?: number;
+  /** Cooldown window in ms blocking reflexive retries after an attempt reconciles as `SETTLED` (default: `120_000`) */
+  settledRetryCooldownMs?: number;
   /** Optional custom DNS resolver override for deterministic DNS-rebinding tests */
   dnsLookup?: (hostname: string) => Promise<string[]>;
-  /** Optional write-ahead payment store (`SIGNED_IN_FLIGHT` -> `OUTCOME_UNKNOWN`) */
-  attemptStore?: PaymentAttemptStore;
+  /** Optional write-ahead payment store (`SIGNED_IN_FLIGHT` -> `OUTCOME_UNKNOWN`; pass `false` to disable) */
+  attemptStore?: PaymentAttemptStore | false;
   /** Optional local JSONL WAL file path (creates `FileWriteAheadPaymentStore` with fsync) */
   walFilePath?: string;
 }
@@ -264,7 +269,13 @@ const LOCAL_EXTRA_TOOLS = [
     },
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        reconcile: {
+          type: "boolean",
+          description:
+            "Optional: when true, queries Base Mainnet L2 block-pinned `USDC.authorizationState` to reconcile any unresolved `OUTCOME_UNKNOWN` WAL entries.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -324,11 +335,18 @@ export class FoundryLocalMcpBridge {
   private readonly rawFetch: FetchLike;
   private readonly privateKeyHex: string | null;
   private readonly walletAddress: `0x${string}` | null;
+  private readonly privateKeyConfigError: string | null;
   private readonly maxPerCallMicro: bigint;
   private readonly sessionBudgetMicro: bigint;
   private readonly rpcUrls?: string[];
+  private readonly maxBlockAgeSec?: number;
+  private readonly settledRetryCooldownMs: number;
   private readonly dnsLookup?: (hostname: string) => Promise<string[]>;
   private readonly attemptStore?: PaymentAttemptStore;
+  private readonly localSettledCooldowns = new Map<
+    string,
+    { atMs: number; record: PaymentAttemptRecord }
+  >();
   private sessionSpentMicro = 0n;
   private cachedRemoteTools: Array<Record<string, unknown>> | null = null;
 
@@ -339,19 +357,39 @@ export class FoundryLocalMcpBridge {
     this.maxPerCallMicro = usdToMicroUsdc(options?.maxPerCallUsd ?? 0.05);
     this.sessionBudgetMicro = usdToMicroUsdc(options?.sessionBudgetUsd ?? 1.0);
     this.rpcUrls = options?.rpcUrls;
+    this.maxBlockAgeSec = options?.maxBlockAgeSec;
+    this.settledRetryCooldownMs =
+      typeof options?.settledRetryCooldownMs === "number" &&
+      Number.isFinite(options.settledRetryCooldownMs) &&
+      options.settledRetryCooldownMs >= 0
+        ? Math.floor(options.settledRetryCooldownMs)
+        : 120_000;
     this.dnsLookup = options?.dnsLookup;
     this.attemptStore =
-      options?.attemptStore ??
-      (options?.walFilePath ? new FileWriteAheadPaymentStore(options.walFilePath) : undefined);
+      options?.attemptStore === false
+        ? undefined
+        : (options?.attemptStore ??
+          (options?.walFilePath
+            ? new FileWriteAheadPaymentStore(options.walFilePath)
+            : new InMemoryPaymentAttemptStore()));
 
     const rawKey = (options?.privateKeyHex ?? "").trim();
     if (rawKey) {
       const normalized = rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`;
-      this.walletAddress = deriveEvmAddressFromPrivateKey(normalized);
-      this.privateKeyHex = normalized;
+      try {
+        this.walletAddress = deriveEvmAddressFromPrivateKey(normalized);
+        this.privateKeyHex = normalized;
+        this.privateKeyConfigError = null;
+      } catch (err) {
+        this.privateKeyHex = null;
+        this.walletAddress = null;
+        this.privateKeyConfigError =
+          err instanceof Error ? err.message : "Invalid EVM_PRIVATE_KEY format";
+      }
     } else {
       this.privateKeyHex = null;
       this.walletAddress = null;
+      this.privateKeyConfigError = null;
     }
   }
 
@@ -384,21 +422,24 @@ export class FoundryLocalMcpBridge {
   private buildMissingWalletError() {
     return toolResultPayload(
       {
-        error: "Local x402 wallet private key (`EVM_PRIVATE_KEY`) is not configured.",
+        error: this.privateKeyConfigError
+          ? `Local x402 wallet private key (\`EVM_PRIVATE_KEY\`) is invalid (${this.privateKeyConfigError}).`
+          : "Local x402 wallet private key (`EVM_PRIVATE_KEY`) is not configured.",
         howToFix: [
           "1. Run `npx -y foundry-x402 new-wallet` in your terminal to generate an isolated micro-wallet.",
           "2. Fund it with $1.00 - $3.00 USDC on Base Mainnet (0 ETH gas required via EIP-3009).",
-          "3. Add `\"env\": { \"EVM_PRIVATE_KEY\": \"0x...\" }` to your Claude Desktop / Cursor MCP config.",
+          "3. Add `\"env\": { \"EVM_PRIVATE_KEY\": \"0x<64-hex-chars>\" }` to your Claude Desktop / Cursor MCP config.",
         ],
       },
       true,
     );
   }
 
-  private async handleWalletStatusTool() {
+  private async handleWalletStatusTool(args?: Record<string, unknown>) {
     if (!this.walletAddress) {
       return toolResultPayload({
         walletConfigured: false,
+        ...(this.privateKeyConfigError ? { walletKeyError: this.privateKeyConfigError } : {}),
         network: "eip155:8453 (Base Mainnet USDC)",
         maxPerCallUsd: Number(this.maxPerCallMicro) / 1e6,
         sessionBudgetUsd: Number(this.sessionBudgetMicro) / 1e6,
@@ -417,9 +458,71 @@ export class FoundryLocalMcpBridge {
 
     let unresolvedCount: number | undefined;
     let walError: string | undefined;
+    let reconciledAttempts:
+      | Array<{
+          attemptId: string;
+          targetUrl: string;
+          status: string;
+          safeToRetry: boolean;
+          settled: boolean | null;
+        }>
+      | undefined;
+
     if (this.attemptStore?.listUnresolved) {
       try {
-        unresolvedCount = (await this.attemptStore.listUnresolved()).length;
+        let unresolved = await this.attemptStore.listUnresolved();
+        if (args?.reconcile === true && unresolved.length > 0) {
+          reconciledAttempts = [];
+          for (const u of unresolved) {
+            if (
+              u.authorizer &&
+              u.nonce &&
+              u.validBefore &&
+              (!u.asset || u.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase())
+            ) {
+              const recon = await reconcileBaseUsdcAuthorization({
+                authorizer: u.authorizer,
+                nonce: u.nonce,
+                validBefore: u.validBefore,
+                rpcUrls: this.rpcUrls,
+                maxBlockAgeSec: this.maxBlockAgeSec,
+                rawFetch: this.rawFetch,
+              });
+              const reconIso = new Date().toISOString();
+              if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
+                await this.attemptStore.updateAttemptState(u.attemptId, {
+                  state: "RECONCILED_NOT_SETTLED",
+                  updatedAtUtc: reconIso,
+                });
+              } else if (recon.status === "SETTLED") {
+                const settledRec: PaymentAttemptRecord = {
+                  ...u,
+                  state: "RECONCILED_SETTLED",
+                  updatedAtUtc: reconIso,
+                };
+                await this.attemptStore.updateAttemptState(u.attemptId, {
+                  state: "RECONCILED_SETTLED",
+                  updatedAtUtc: reconIso,
+                });
+                if (this.settledRetryCooldownMs > 0) {
+                  this.localSettledCooldowns.set(u.requestDigest, {
+                    atMs: Date.now(),
+                    record: settledRec,
+                  });
+                }
+              }
+              reconciledAttempts.push({
+                attemptId: u.attemptId,
+                targetUrl: u.targetUrl,
+                status: recon.status,
+                safeToRetry: recon.safeToRetry,
+                settled: recon.settled,
+              });
+            }
+          }
+          unresolved = await this.attemptStore.listUnresolved();
+        }
+        unresolvedCount = unresolved.length;
       } catch (err) {
         walError = err instanceof Error ? err.message : String(err);
       }
@@ -436,6 +539,7 @@ export class FoundryLocalMcpBridge {
       sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
       sessionRemainingUsd: Number(remainingMicro) / 1e6,
       ...(unresolvedCount !== undefined ? { unresolvedOutcomeUnknownCount: unresolvedCount } : {}),
+      ...(reconciledAttempts !== undefined ? { reconciledAttempts } : {}),
       ...(walError ? { walError } : {}),
     });
   }
@@ -522,7 +626,10 @@ export class FoundryLocalMcpBridge {
       foundryOrigin: this.foundryOrigin,
       trustedFoundryOrigins: this.trustedFoundryOrigins,
       paymentAdapter: meteredAdapter,
-      attemptStore: this.attemptStore,
+      attemptStore: this.attemptStore ?? false,
+      rpcUrls: this.rpcUrls,
+      maxBlockAgeSec: this.maxBlockAgeSec,
+      settledRetryCooldownMs: this.settledRetryCooldownMs,
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
       maxOracleFeeUsd: maxPerCallUsdNum,
       paidProbeThresholdUsd: skipBelowUsd,
@@ -626,13 +733,16 @@ export class FoundryLocalMcpBridge {
       );
     } catch (err) {
       if (err instanceof X402OutcomeUnknownError) {
+        const isReconciledSettled = err.attempt.state === "RECONCILED_SETTLED";
         return toolResultPayload(
           {
             url: safeUrl.toString(),
             blockedOrFailed: true,
-            code: err.code,
-            outcomeState: "OUTCOME_UNKNOWN",
-            doNotRetryUntilReconciled: true,
+            code: isReconciledSettled ? "RECONCILED_SETTLED" : err.code,
+            outcomeState: isReconciledSettled ? "RECONCILED_SETTLED" : "OUTCOME_UNKNOWN",
+            ...(isReconciledSettled
+              ? { settledOnChain: true, doNotRetry: true }
+              : { doNotRetryUntilReconciled: true }),
             attempt: err.attempt,
             error: err.message,
             signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
@@ -787,16 +897,109 @@ export class FoundryLocalMcpBridge {
       params: { name, arguments: args },
     });
     const mcpEndpoint = `${this.foundryOrigin}/mcp`;
-    const requestDigest = await sha256Hex(`POST\n${mcpEndpoint}\n${paidBody}`);
+    // Hash semantic tool name + RFC-8785 canonical arguments (excluding transient JSON-RPC `id`)
+    // so retries with incremented JSON-RPC IDs (`id: 2 -> id: 3`) or reordered keys never bypass WAL dedup.
+    const requestDigest = await sha256Hex(
+      `POST\n${mcpEndpoint}\ntools/call\n${name}\n${canonicalizeJson(args)}`,
+    );
+
+    if (this.settledRetryCooldownMs > 0) {
+      const nowMs = Date.now();
+      let recentSettled = this.attemptStore?.findRecentReconciledSettled
+        ? await this.attemptStore.findRecentReconciledSettled(
+            requestDigest,
+            this.settledRetryCooldownMs,
+            nowMs,
+          )
+        : null;
+      if (!recentSettled) {
+        const memHit = this.localSettledCooldowns.get(requestDigest);
+        if (memHit && nowMs - memHit.atMs < this.settledRetryCooldownMs) {
+          recentSettled = memHit.record;
+        } else if (memHit) {
+          this.localSettledCooldowns.delete(requestDigest);
+        }
+      }
+      if (recentSettled) {
+        return rpcOk(
+          id,
+          toolResultPayload(
+            {
+              code: "RECONCILED_SETTLED",
+              outcomeState: "RECONCILED_SETTLED",
+              settledOnChain: true,
+              doNotRetry: true,
+              attempt: recentSettled,
+              error: `Blocked duplicate paid MCP retry: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain; automatic retry paused during cooldown to prevent double payment`,
+            },
+            true,
+          ),
+        );
+      }
+    }
 
     if (this.attemptStore?.listUnresolved) {
       const unresolved = await this.attemptStore.listUnresolved();
-      const dup = unresolved.find(
+      const matching = unresolved.filter(
         (u) =>
           u.requestDigest === requestDigest &&
           (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
       );
-      if (dup) {
+      for (const dup of matching) {
+        const canReconcileBaseUsdc =
+          Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
+          (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
+
+        if (canReconcileBaseUsdc) {
+          const recon = await reconcileBaseUsdcAuthorization({
+            authorizer: dup.authorizer!,
+            nonce: dup.nonce!,
+            validBefore: dup.validBefore!,
+            rpcUrls: this.rpcUrls,
+            maxBlockAgeSec: this.maxBlockAgeSec,
+            rawFetch: this.rawFetch,
+          });
+          const reconIso = new Date().toISOString();
+          if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
+            await this.attemptStore.updateAttemptState(dup.attemptId, {
+              state: "RECONCILED_NOT_SETTLED",
+              updatedAtUtc: reconIso,
+            });
+            continue;
+          }
+          if (recon.status === "SETTLED") {
+            const settledRecord: PaymentAttemptRecord = {
+              ...dup,
+              state: "RECONCILED_SETTLED",
+              updatedAtUtc: reconIso,
+            };
+            await this.attemptStore.updateAttemptState(dup.attemptId, {
+              state: "RECONCILED_SETTLED",
+              updatedAtUtc: reconIso,
+            });
+            if (this.settledRetryCooldownMs > 0) {
+              this.localSettledCooldowns.set(requestDigest, {
+                atMs: Date.now(),
+                record: settledRecord,
+              });
+            }
+            return rpcOk(
+              id,
+              toolResultPayload(
+                {
+                  code: "RECONCILED_SETTLED",
+                  outcomeState: "RECONCILED_SETTLED",
+                  settledOnChain: true,
+                  doNotRetry: true,
+                  attempt: settledRecord,
+                  error: `Blocked duplicate paid MCP retry: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+                },
+                true,
+              ),
+            );
+          }
+        }
+
         return rpcOk(
           id,
           toolResultPayload(
@@ -1048,7 +1251,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.4",
+            version: "0.4.5",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`
@@ -1077,7 +1280,7 @@ export class FoundryLocalMcpBridge {
           return rpcErr(msg.id, -32602, "Missing tool name");
         }
         if (name === "foundry_wallet_status") {
-          return rpcOk(msg.id, await this.handleWalletStatusTool());
+          return rpcOk(msg.id, await this.handleWalletStatusTool(args));
         }
         if (name === "safe_x402_request") {
           try {

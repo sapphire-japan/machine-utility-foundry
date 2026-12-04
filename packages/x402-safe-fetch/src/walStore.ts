@@ -31,6 +31,25 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     return out;
   }
 
+  public findRecentReconciledSettled(
+    requestDigest: string,
+    withinMs: number,
+    nowMs = Date.now(),
+  ): PaymentAttemptRecord | null {
+    if (!Number.isFinite(withinMs) || withinMs <= 0) return null;
+    let latest: PaymentAttemptRecord | null = null;
+    let latestMs = -1;
+    for (const r of this.records.values()) {
+      if (r.state !== "RECONCILED_SETTLED" || r.requestDigest !== requestDigest) continue;
+      const ts = Date.parse(r.updatedAtUtc);
+      if (Number.isFinite(ts) && nowMs - ts < withinMs && ts > latestMs) {
+        latest = { ...r };
+        latestMs = ts;
+      }
+    }
+    return latest;
+  }
+
   public getAll(): PaymentAttemptRecord[] {
     return Array.from(this.records.values(), (r) => ({ ...r }));
   }
@@ -78,6 +97,7 @@ export interface FileWriteAheadStoreOptions {
 }
 
 const DEFAULT_MAX_WAL_BYTES = 512 * 1024;
+const COMPACT_RETAIN_SETTLED_MS = 10 * 60 * 1000;
 
 async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): Promise<void> {
   const bytes = new TextEncoder().encode(utf8Text);
@@ -92,7 +112,7 @@ async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): P
   await handle.sync();
 }
 
-function replayUnresolvedFromRaw(raw: string): PaymentAttemptRecord[] {
+function replayRecordsFromRaw(raw: string): Map<string, PaymentAttemptRecord> {
   const lines = raw.split(/\r?\n/);
   const endsWithNewline = raw.endsWith("\n");
   let lastNonEmptyIdx = -1;
@@ -135,6 +155,11 @@ function replayUnresolvedFromRaw(raw: string): PaymentAttemptRecord[] {
     }
   }
 
+  return byId;
+}
+
+function replayUnresolvedFromRaw(raw: string): PaymentAttemptRecord[] {
+  const byId = replayRecordsFromRaw(raw);
   const unresolved: PaymentAttemptRecord[] = [];
   for (const rec of byId.values()) {
     if (rec.state === "SIGNED_IN_FLIGHT" || rec.state === "OUTCOME_UNKNOWN") {
@@ -231,14 +256,40 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return replayUnresolvedFromRaw(raw);
   }
 
+  private async readAllRecordsUnlocked(
+    fs: StructuralFsPromises,
+  ): Promise<Map<string, PaymentAttemptRecord>> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.filePath, "utf8");
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "ENOENT") return new Map();
+      throw err;
+    }
+    return replayRecordsFromRaw(raw);
+  }
+
   private async compactUnlocked(fs: StructuralFsPromises, path: StructuralPathMod): Promise<void> {
     if (!this.dirEnsured) {
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       this.dirEnsured = true;
     }
-    const unresolved = await this.readUnresolvedUnlocked(fs);
+    const allById = await this.readAllRecordsUnlocked(fs);
+    const nowMs = Date.now();
+    const retained: PaymentAttemptRecord[] = [];
+    for (const rec of allById.values()) {
+      if (rec.state === "SIGNED_IN_FLIGHT" || rec.state === "OUTCOME_UNKNOWN") {
+        retained.push({ ...rec });
+      } else if (rec.state === "RECONCILED_SETTLED") {
+        const updatedMs = Date.parse(rec.updatedAtUtc);
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs < COMPACT_RETAIN_SETTLED_MS) {
+          retained.push({ ...rec });
+        }
+      }
+    }
     const tmpPath = `${this.filePath}.compact.tmp`;
-    const body = unresolved.map((record) => JSON.stringify({ op: "insert", record })).join("\n");
+    const body = retained.map((record) => JSON.stringify({ op: "insert", record })).join("\n");
     const tmpHandle = await fs.open(tmpPath, "w", 0o600);
     try {
       if (body.length > 0) {
@@ -274,7 +325,11 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       }
 
       if (fileSize >= this.maxBytesBeforeCompact && entry.op === "patch") {
-        await this.compactUnlocked(fs, path);
+        try {
+          await this.compactUnlocked(fs, path);
+        } catch {
+          // Best-effort compaction: never fail a patch that was already durably fsynced (e.g. transient Windows AV lock)
+        }
       }
     });
   }
@@ -296,6 +351,29 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
       return this.readUnresolvedUnlocked(fs);
+    });
+  }
+
+  public findRecentReconciledSettled(
+    requestDigest: string,
+    withinMs: number,
+    nowMs = Date.now(),
+  ): Promise<PaymentAttemptRecord | null> {
+    return this.enqueueOp(async () => {
+      if (!Number.isFinite(withinMs) || withinMs <= 0) return null;
+      const { fs } = await this.loadNodeModules();
+      const allById = await this.readAllRecordsUnlocked(fs);
+      let latest: PaymentAttemptRecord | null = null;
+      let latestMs = -1;
+      for (const r of allById.values()) {
+        if (r.state !== "RECONCILED_SETTLED" || r.requestDigest !== requestDigest) continue;
+        const ts = Date.parse(r.updatedAtUtc);
+        if (Number.isFinite(ts) && nowMs - ts < withinMs && ts > latestMs) {
+          latest = { ...r };
+          latestMs = ts;
+        }
+      }
+      return latest;
     });
   }
 

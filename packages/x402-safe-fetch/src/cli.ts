@@ -100,8 +100,7 @@ function resolveDefaultWalPath(): string | undefined {
 }
 
 function runMcpStdioServer(): void {
-  const privateKeyHex =
-    proc.env.EVM_PRIVATE_KEY || proc.env.FOUNDRY_PRIVATE_KEY || proc.env.CANARY_PRIVATE_KEY || "";
+  const privateKeyHex = proc.env.EVM_PRIVATE_KEY ?? "";
   const maxPerCallUsd = Number(proc.env.MAX_PAYMENT_USD || "0.05");
   const sessionBudgetUsd = Number(proc.env.SESSION_BUDGET_USD || "1.00");
   const foundryOrigin = proc.env.FOUNDRY_BASE_URL || DEFAULT_FOUNDRY_ORIGIN;

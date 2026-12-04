@@ -1826,7 +1826,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
   });
 
   it(
-    "Docs, MCP Registry 2025-12-11 schema, & TypeScript snippets stay strictly synced with wrangler.jsonc, Worker v1.2.2 & foundry-x402@0.4.4",
+    "Docs, MCP Registry 2025-12-11 schema, & TypeScript snippets stay strictly synced with wrangler.jsonc, Worker v1.2.3 & foundry-x402@0.4.5",
     { timeout: 25_000 },
     async () => {
     const tsModSpec = "typescript";
@@ -1889,8 +1889,8 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       },
     };
 
-    expect(rootPkg.version).toBe("1.2.2");
-    expect(sdkPkg.version).toBe("0.4.4");
+    expect(rootPkg.version).toBe("1.2.3");
+    expect(sdkPkg.version).toBe("0.4.5");
     expect(serverJson.version).toBe(rootPkg.version);
     expect(serverJson.websiteUrl).toBe(prodConfig.origin);
 
@@ -1985,11 +1985,13 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       ]) {
         expect(doc).toContain(required);
       }
+      expect(doc).not.toContain("0.4.4");
       expect(doc).not.toContain("0.4.3");
       expect(doc).not.toContain("0.4.1");
       expect(doc).not.toContain("v0.4.0+");
     }
     expect(rootReadme).toContain(`v${rootPkg.version}`);
+    expect(rootLlmsTxt).not.toContain("mcprush.com");
 
     // Verify runtime vs type-only imports AND typecheck EVERY TypeScript code block in docs using real tsc!
     const sdkModule = (await import("../packages/x402-safe-fetch/dist/index.js")) as Record<
@@ -2328,5 +2330,114 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     expect(adminLedgerOk.status).toBe(200);
     const adminLedgerJson = (await adminLedgerOk.json()) as { endpointCount: number };
     expect(adminLedgerJson.endpointCount).toBe(3);
+
+    // 4. [v1.2.3 MED-1] Multi-log tx: trailing 1-unit dust transfer cannot hijack `matchedFrom` or bypass anti-dust floor
+    const victimAcc = privateKeyToAccount(
+      "0x3333333333333333333333333333333333333333333333333333333333333333",
+    );
+    const dustAttackerAcc = privateKeyToAccount(
+      "0x4444444444444444444444444444444444444444444444444444444444444444",
+    );
+    const multiLogTxHash = "0x" + "ef".repeat(32);
+    const multiLogUrl = "https://multilog-merchant.example.com/v1/api";
+    const multiLogMerchant = "0x8888888888888888888888888888888888888888";
+
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === multiLogUrl) {
+        const h = btoa(
+          JSON.stringify({
+            x402Version: 2,
+            accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: multiLogMerchant, amount: "5000" }],
+          }),
+        );
+        return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          status: "0x1",
+          logs: [
+            {
+              address: BASE_USDC,
+              topics: [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000" + victimAcc.address.slice(2).toLowerCase(),
+                "0x000000000000000000000000" + multiLogMerchant.slice(2).toLowerCase(),
+              ],
+              data: "0x" + 5000n.toString(16).padStart(64, "0"), // $0.005 genuine buyer transfer
+            },
+            {
+              address: BASE_USDC,
+              topics: [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000" + dustAttackerAcc.address.slice(2).toLowerCase(),
+                "0x000000000000000000000000" + multiLogMerchant.slice(2).toLowerCase(),
+              ],
+              data: "0x" + 1n.toString(16).padStart(64, "0"), // $0.000001 trailing dust transfer!
+            },
+          ],
+        },
+      });
+    });
+
+    // Attacker signing with trailing 1-unit dust wallet MUST be rejected by anti-dust floor (422)
+    const attackerSlashMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: multiLogUrl,
+      txHash: multiLogTxHash,
+      outcome: "POST_PAYMENT_FAILURE",
+    });
+    const dustSig = await dustAttackerAcc.signMessage({ message: attackerSlashMsg });
+    const dustAttackRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: multiLogUrl,
+          txHash: multiLogTxHash,
+          outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: dustSig,
+        }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
+    expect(dustAttackRes.status).toBe(422);
+    const dustAttackBody = (await dustAttackRes.json()) as { recorded: boolean; reason?: string };
+    expect(dustAttackBody.recorded).toBe(false);
+    expect(dustAttackBody.reason).toContain("below minimum endpoint price floor");
+
+    // Genuine buyer signing over the same multi-log tx MUST succeed (200) despite the trailing dust/router log!
+    const victimValidMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: multiLogUrl,
+      txHash: multiLogTxHash,
+      outcome: "DELIVERED_VALID",
+    });
+    const victimSig = await victimAcc.signMessage({ message: victimValidMsg });
+    const victimOkRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: multiLogUrl,
+          txHash: multiLogTxHash,
+          outcome: "DELIVERED_VALID",
+          payerSignature: victimSig,
+        }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
+    expect(victimOkRes.status).toBe(200);
+    const victimOkBody = (await victimOkRes.json()) as {
+      recorded: boolean;
+      payerAddress: string;
+      settledUsdc: number;
+    };
+    expect(victimOkBody.recorded).toBe(true);
+    expect(victimOkBody.payerAddress).toBe(victimAcc.address.toLowerCase());
+    expect(victimOkBody.settledUsdc).toBe(0.005);
   });
 });

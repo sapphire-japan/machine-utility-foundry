@@ -24,6 +24,8 @@ import {
   deriveEvmAddressFromPrivateKey,
   fetchWithSafeFailover,
   normalizeEndpointKey,
+  readBaseLatestBlockTimestampSec,
+  readBaseUsdcAuthorizationState,
   reconcileBaseUsdcAuthorization,
   recoverRecentBaseUsdcTransferTxHash,
   signEip191PersonalMessage,
@@ -1623,10 +1625,10 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(optInRes.attempts[0]?.outcomeState).toBe("OUTCOME_UNKNOWN");
 
     // 4. reconcileBaseUsdcAuthorization gates strictly on Base L2 latestBlock.timestamp >= validBefore + 6s
-    const validBeforepastLocal = 1_700_000_000;
+    const validBeforepastLocal = Math.floor(Date.now() / 1000) - 20;
     const nonceSample = "0x" + "12".repeat(32);
 
-    // Case A: Base L2 clock is still at validBefore + 2 (< +6s buffer), even though local Date.now() is years ahead!
+    // Case A: Base L2 clock is still at validBefore + 2 (< +6s buffer), even though local Date.now() is 20s past validBefore!
     const pendingRec = await reconcileBaseUsdcAuthorization({
       authorizer: buyerAddress,
       nonce: nonceSample,
@@ -1668,7 +1670,10 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
           return Response.json({
             jsonrpc: "2.0",
             id: 1,
-            result: { timestamp: "0x" + (validBeforepastLocal + 10).toString(16) },
+            result: {
+              number: "0x101",
+              timestamp: "0x" + (validBeforepastLocal + 10).toString(16),
+            },
           });
         }
         return Response.json({
@@ -1695,7 +1700,10 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
           return Response.json({
             jsonrpc: "2.0",
             id: 1,
-            result: { timestamp: "0x" + (validBeforepastLocal + 10).toString(16) },
+            result: {
+              number: "0x102",
+              timestamp: "0x" + (validBeforepastLocal + 10).toString(16),
+            },
           });
         }
         return Response.json({
@@ -1960,7 +1968,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     expect(c1Store.listUnresolved()[0]?.state).toBe("OUTCOME_UNKNOWN");
 
     // [C-2] & [M-2] Pinned blockNumberHex on same RPC + strict 32-byte ABI bool + early SETTLED + INVALID_PARAMS
-    const validBeforeBase = 1_700_000_000;
+    const validBeforeBase = Math.floor(Date.now() / 1000) - 20;
     const sampleNonce = "0x" + "34".repeat(32);
 
     // Bad input => INVALID_PARAMS (not RPC_UNAVAILABLE)
@@ -2387,5 +2395,557 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
     const bareIdx = ranked.findIndex((r: { url: string }) => r.url === "https://bare-search.example/v1/search");
     expect(sampleIdx).toBeGreaterThanOrEqual(0);
     expect(bareIdx).toBeGreaterThan(sampleIdx); // Sample-backed endpoint ranks strictly ahead of bare /search!
+  });
+
+  it("v0.4.5 Red-Team Remediation: stale-RPC block-pinned failover, +120s future-drift & missing-number guard, MCP id-increment dedup, auto L2 WAL reconciliation + SETTLED cooldown, & signed 307 redirect protection", async () => {
+    const pk = ("0x" + "66".repeat(32)) as `0x${string}`;
+    const buyerAddress = deriveEvmAddressFromPrivateKey(pk);
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sampleNonce = "0x" + "ab".repeat(32);
+
+    // 1. [HIGH-1 / Mas Boy] rpcs[0] returns HTTP 200 with stale block (10m behind) + authState=false;
+    //    reconcileBaseUsdcAuthorization MUST NOT return PENDING_WINDOW early—it fails over to rpcs[1]
+    //    while keeping block-pinning strictly isolated per node!
+    const validBeforeExpired = nowSec - 15; // unlockAt = nowSec - 9
+    const rpcCallLog: Array<{ url: string; method: string; blockTag?: unknown }> = [];
+
+    const failoverNotSettled = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: validBeforeExpired,
+      sequencerBufferSec: 6,
+      maxBlockAgeSec: 120,
+      rpcUrls: ["https://stale-rpc0.test", "https://fresh-rpc1.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string; params: unknown[] };
+        rpcCallLog.push({
+          url: u,
+          method: body.method,
+          ...(body.method === "eth_call" ? { blockTag: body.params[1] } : {}),
+        });
+        if (u === "https://stale-rpc0.test") {
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                number: "0x100",
+                timestamp: "0x" + (nowSec - 600).toString(16), // 10 minutes stale!
+              },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        // fresh-rpc1.test
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              number: "0x999",
+              timestamp: "0x" + (nowSec - 2).toString(16), // Fresh (2s old) & >= unlockAt!
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(failoverNotSettled.status).toBe("CONFIRMED_NOT_SETTLED");
+    expect(failoverNotSettled.safeToRetry).toBe(true);
+    // Verify zero cross-node block mixing: rpc0 pinned 0x100, rpc1 pinned 0x999
+    expect(rpcCallLog.find((c) => c.url === "https://stale-rpc0.test" && c.method === "eth_call")?.blockTag).toBe(
+      "0x100",
+    );
+    expect(rpcCallLog.find((c) => c.url === "https://fresh-rpc1.test" && c.method === "eth_call")?.blockTag).toBe(
+      "0x999",
+    );
+
+    // 1b. Stale rpcs[0] (authState=false) + fresh rpcs[1] (authState=true) => SETTLED!
+    const failoverSettled = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: validBeforeExpired,
+      rpcUrls: ["https://stale-rpc0.test", "https://fresh-rpc1.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (u === "https://stale-rpc0.test") {
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x100", timestamp: "0x" + (nowSec - 600).toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { number: "0x999", timestamp: "0x" + (nowSec - 2).toString(16) },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(63) + "1" });
+      },
+    });
+    expect(failoverSettled.status).toBe("SETTLED");
+    expect(failoverSettled.safeToRetry).toBe(false);
+
+    // 1c. Unlock-boundary 4s lag: rpcs[0] is fresh (age=4s <= 120s) at unlockAt-2s while wall-clock >= unlockAt
+    //     => still fails over to rpcs[1] (at unlockAt+2s) and resolves CONFIRMED_NOT_SETTLED!
+    const boundaryValidBefore = nowSec - 8; // unlockAt = nowSec - 2
+    const boundaryFailover = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: boundaryValidBefore,
+      sequencerBufferSec: 6,
+      rpcUrls: ["https://slightly-lagging.test", "https://tip.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (u === "https://slightly-lagging.test") {
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x500", timestamp: "0x" + (nowSec - 4).toString(16) }, // < unlockAt, yet fresh!
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { number: "0x502", timestamp: "0x" + nowSec.toString(16) }, // >= unlockAt!
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(boundaryFailover.status).toBe("CONFIRMED_NOT_SETTLED");
+    expect(boundaryFailover.safeToRetry).toBe(true);
+
+    // 1d. All nodes stale (or secondary 503) => RPC_UNAVAILABLE (never misleading PENDING_WINDOW!)
+    const allStaleRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: validBeforeExpired,
+      rpcUrls: ["https://stale-rpc0.test", "https://dead-rpc1.test"],
+      rawFetch: async (url, init) => {
+        if (url.toString() === "https://dead-rpc1.test") {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { number: "0x100", timestamp: "0x" + (nowSec - 600).toString(16) },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(allStaleRec.status).toBe("RPC_UNAVAILABLE");
+    expect(allStaleRec.safeToRetry).toBe(false);
+
+    // 2. Future clock drift > +120s & missing block.number MUST fail closed + standalone readBaseUsdcAuthorizationState skips stale RPC
+    const futureSkewRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: nowSec + 290, // Still active for 290s!
+      rpcUrls: ["https://future-skewed-rpc.test"],
+      rawFetch: async (_u, init) => {
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { number: "0x777", timestamp: "0x" + (nowSec + 600).toString(16) }, // +10m skewed future!
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(futureSkewRec.status).toBe("RPC_UNAVAILABLE");
+    expect(futureSkewRec.safeToRetry).toBe(false);
+
+    const missingNumRec = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: validBeforeExpired,
+      rpcUrls: ["https://no-block-num.test"],
+      rawFetch: async (_u, init) => {
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { timestamp: "0x" + nowSec.toString(16) }, // Missing `number`!
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(missingNumRec.status).toBe("RPC_UNAVAILABLE");
+
+    const standaloneAuth = await readBaseUsdcAuthorizationState(buyerAddress, sampleNonce, {
+      rpcUrls: ["https://stale-rpc0.test", "https://fresh-rpc1.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (u === "https://stale-rpc0.test") {
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x100", timestamp: "0x" + (nowSec - 500).toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { number: "0x999", timestamp: "0x" + (nowSec - 1).toString(16) },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(63) + "1" });
+      },
+    });
+    expect(standaloneAuth).toBe(true);
+
+    const freshTs = await readBaseLatestBlockTimestampSec({
+      rpcUrls: ["https://stale-rpc0.test", "https://fresh-rpc1.test"],
+      rawFetch: async (url) => {
+        const isStale = url.toString() === "https://stale-rpc0.test";
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            number: "0x200",
+            timestamp: "0x" + (isStale ? nowSec - 500 : nowSec - 3).toString(16),
+          },
+        });
+      },
+    });
+    expect(freshTs).toBe(nowSec - 3);
+
+    // 3. [HIGH-2 & HIGH-3] MCP Bridge: blocks duplicate retry across incremented JSON-RPC IDs (`id: 2 -> id: 3`)
+    //    & reordered argument keys, auto-reconciles CONFIRMED_NOT_SETTLED to self-heal, and enforces cooldown on RECONCILED_SETTLED!
+    let rpcPhase: "pending" | "not_settled" | "settled" = "pending";
+    let mcpPaidSignCount = 0;
+    let dropNextPaidMcp = true;
+    const bridgeStore = new InMemoryPaymentAttemptStore();
+    const mcpBridge = new FoundryLocalMcpBridge({
+      privateKeyHex: pk,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      rpcUrls: ["https://l2-rpc.test"],
+      maxBlockAgeSec: 0, // allow simulated post-validBefore future block timestamp during test
+      settledRetryCooldownMs: 60_000,
+      attemptStore: bridgeStore,
+      maxPerCallUsd: 0.05,
+      sessionBudgetUsd: 0.5,
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        if (u === "https://l2-rpc.test") {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0xabc", timestamp: "0x" + nowSec.toString(16) },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: "0x" + "0".repeat(63) + (rpcPhase === "settled" ? "1" : "0"),
+          });
+        }
+        const hdrs = new Headers(init?.headers);
+        if (!hdrs.has("PAYMENT-SIGNATURE")) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              isError: true,
+              structuredContent: {
+                paymentRequired: true,
+                paymentRequiredHeaderBase64: makePaymentRequiredHeader({ amount: "5000" }),
+              },
+            },
+          });
+        }
+        mcpPaidSignCount += 1;
+        if (dropNextPaidMcp) {
+          throw new Error("Socket reset after MCP signed egress");
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "{}" }], structuredContent: { breakingCount: 0 } },
+        });
+      },
+    });
+
+    // Note: for simulated +400s future block in auto-reconciliation test, use validBefore clamp via short timeout
+    // Actually `signEip3009TransferWithAuthorization` sets validBefore = now + 300 (or maxTimeoutSeconds=30 -> now+30!).
+    // Let's verify id: 2 -> id: 3 dedup during pending window first!
+    const callId2 = (await mcpBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "diff_breaking_openapi", arguments: { previous: { a: 1 }, current: { b: 2 } } },
+    })) as { result: { isError: boolean; structuredContent: { outcomeState: string } } };
+    expect(callId2.result.isError).toBe(true);
+    expect(callId2.result.structuredContent.outcomeState).toBe("OUTCOME_UNKNOWN");
+    expect(mcpPaidSignCount).toBe(1);
+
+    // Retry with NEW JSON-RPC `id: 3` AND reordered keys `{ current: { b: 2 }, previous: { a: 1 } }` -> MUST BLOCK!
+    const callId3 = (await mcpBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "diff_breaking_openapi", arguments: { current: { b: 2 }, previous: { a: 1 } } },
+    })) as { result: { isError: boolean; structuredContent: { outcomeState: string } } };
+    expect(callId3.result.isError).toBe(true);
+    expect(callId3.result.structuredContent.outcomeState).toBe("OUTCOME_UNKNOWN");
+    expect(mcpPaidSignCount).toBe(1); // ZERO second signature!
+
+    // Now simulate that attempt #1 actually SETTLED on Base L2 (`authState == 1` during pending window):
+    rpcPhase = "settled";
+    dropNextPaidMcp = false;
+    const callId4Settled = (await mcpBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "diff_breaking_openapi", arguments: { previous: { a: 1 }, current: { b: 2 } } },
+    })) as {
+      result: {
+        isError: boolean;
+        structuredContent: { outcomeState: string; settledOnChain: boolean; doNotRetry: boolean };
+      };
+    };
+    expect(callId4Settled.result.isError).toBe(true);
+    expect(callId4Settled.result.structuredContent.outcomeState).toBe("RECONCILED_SETTLED");
+    expect(callId4Settled.result.structuredContent.settledOnChain).toBe(true);
+    expect(callId4Settled.result.structuredContent.doNotRetry).toBe(true);
+    expect(mcpPaidSignCount).toBe(1);
+    expect(bridgeStore.listUnresolved()).toHaveLength(0); // Resolved out of OUTCOME_UNKNOWN!
+
+    // Reflexive LLM retry 10ms later (`id: 5`) MUST STILL BE BLOCKED by the RECONCILED_SETTLED cooldown!
+    const callId5Cooldown = (await mcpBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "diff_breaking_openapi", arguments: { previous: { a: 1 }, current: { b: 2 } } },
+    })) as { result: { isError: boolean; structuredContent: { outcomeState: string } } };
+    expect(callId5Cooldown.result.isError).toBe(true);
+    expect(callId5Cooldown.result.structuredContent.outcomeState).toBe("RECONCILED_SETTLED");
+    expect(mcpPaidSignCount).toBe(1);
+
+    // 3b. Auto self-healing when expired attempt reconciles as CONFIRMED_NOT_SETTLED + placeholder key non-crash
+    const healStore = new InMemoryPaymentAttemptStore();
+    let healSigns = 0;
+    const healUrl = "https://self-heal.example/v1/query";
+    const healVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: healUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    // Pre-insert an OUTCOME_UNKNOWN attempt whose validBefore expired 20s ago
+    const healFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: healStore,
+      rpcUrls: ["https://heal-rpc.test"],
+      paymentAdapter: {
+        createPaymentHeaders: async (res, parsed) => {
+          healSigns += 1;
+          return createBaseUsdcPaymentAdapter(pk).createPaymentHeaders(res, parsed);
+        },
+      },
+      telemetry: { enabled: false },
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        if (u === "https://heal-rpc.test") {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x888", timestamp: "0x" + (nowSec - 2).toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        const hdrs = new Headers(init?.headers);
+        if (!hdrs.has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        return Response.json({ healed: true });
+      },
+    });
+    await healFetch.seedVerifiedVerdict(healVerdict);
+    // Compute matching digest by triggering 1 drop first with past validBefore patched into store
+    healStore.recordSignedInFlight({
+      attemptId: "expired-1",
+      requestDigest: (await serverCanonicalHash("")).sha256, // will be replaced below
+      targetUrl: healUrl,
+      method: "GET",
+      authorizer: buyerAddress,
+      payTo: HONEST_MERCHANT,
+      asset: OFFICIAL_BASE_USDC,
+      amountAtomic: "2000",
+      nonce: sampleNonce,
+      validBefore: String(nowSec - 20),
+      state: "OUTCOME_UNKNOWN",
+      createdAtUtc: new Date(Date.now() - 320_000).toISOString(),
+      updatedAtUtc: new Date(Date.now() - 320_000).toISOString(),
+    });
+    // Use exact GET digest: sha256("GET\nhttps://self-heal.example/v1/query\n")
+    const exactGetDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`GET\n${healUrl}\n`)),
+      ),
+    )
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    healStore.recordSignedInFlight({
+      attemptId: "expired-exact",
+      requestDigest: exactGetDigest,
+      targetUrl: healUrl,
+      method: "GET",
+      authorizer: buyerAddress,
+      payTo: HONEST_MERCHANT,
+      asset: OFFICIAL_BASE_USDC,
+      amountAtomic: "2000",
+      nonce: sampleNonce,
+      validBefore: String(nowSec - 20), // expired 20s ago -> unlockAt = nowSec - 14 <= nowSec - 2!
+      state: "OUTCOME_UNKNOWN",
+      createdAtUtc: new Date(Date.now() - 320_000).toISOString(),
+      updatedAtUtc: new Date(Date.now() - 320_000).toISOString(),
+    });
+
+    const healedRes = await healFetch(healUrl);
+    expect(healedRes.status).toBe(200);
+    expect(await healedRes.json()).toEqual({ healed: true });
+    expect(healSigns).toBe(1);
+    expect(healStore.getAll().find((r) => r.attemptId === "expired-exact")?.state).toBe(
+      "RECONCILED_NOT_SETTLED",
+    );
+
+    // Placeholder private key in MCP config does NOT crash bridge startup; returns actionable error on wallet status
+    const placeholderBridge = new FoundryLocalMcpBridge({
+      privateKeyHex: "0xYOUR_ISOLATED_MICRO_WALLET_KEY",
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+    });
+    const statusResp = (await placeholderBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "foundry_wallet_status", arguments: {} },
+    })) as { result: { structuredContent: { walletConfigured: boolean; walletKeyError?: string } } };
+    expect(statusResp.result.structuredContent.walletConfigured).toBe(false);
+    expect(statusResp.result.structuredContent.walletKeyError).toBeTruthy();
+
+    // 4. [HIGH-4] Signed settlement forces `redirect: "manual"` so 307 redirects NEVER leak PAYMENT-SIGNATURE
+    const redirectUrl = "https://redirect-trap.example/v1/pay";
+    const redirectVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: redirectUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const seenRedirects: Array<RequestInit["redirect"]> = [];
+    const redirectStore = new InMemoryPaymentAttemptStore();
+    const redirectSafeFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: redirectStore,
+      paymentAdapter: createBaseUsdcPaymentAdapter(pk),
+      telemetry: { enabled: false },
+      rawFetch: async (_url, init) => {
+        const hdrs = new Headers(init?.headers);
+        if (!hdrs.has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        seenRedirects.push(init?.redirect);
+        return new Response(null, {
+          status: 307,
+          headers: { Location: "http://169.254.169.254/latest/meta-data/" },
+        });
+      },
+    });
+    await redirectSafeFetch.seedVerifiedVerdict(redirectVerdict);
+    const trapRes = await redirectSafeFetch(redirectUrl);
+    expect(seenRedirects[0]).toBe("manual");
+    expect(trapRes.status).toBe(307);
+    expect(redirectStore.listUnresolved()[0]?.state).toBe("OUTCOME_UNKNOWN");
+
+    // 5. [MED-4] ArrayBuffer & URLSearchParams bodies produce distinct WAL requestDigests (never empty-string collision)
+    const abStore = new InMemoryPaymentAttemptStore();
+    const abUrl = "https://binary-body.example/v1/post";
+    const abVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: abUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    let abSignCalls = 0;
+    const abSafeFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: abStore,
+      paymentAdapter: {
+        createPaymentHeaders: async (res, parsed) => {
+          abSignCalls += 1;
+          return createBaseUsdcPaymentAdapter(pk).createPaymentHeaders(res, parsed);
+        },
+      },
+      telemetry: { enabled: false },
+      rawFetch: async (_u, init) => {
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        throw new Error("drop");
+      },
+    });
+    await abSafeFetch.seedVerifiedVerdict(abVerdict);
+    const bodyBufA = new TextEncoder().encode('{"query":"alpha"}').slice().buffer as ArrayBuffer;
+    const bodyBufB = new TextEncoder().encode('{"query":"beta"}').slice().buffer as ArrayBuffer;
+    await expect(abSafeFetch(abUrl, { method: "POST", body: bodyBufA })).rejects.toBeInstanceOf(
+      X402OutcomeUnknownError,
+    );
+    // Distinct ArrayBuffer payload MUST NOT collide with bodyBufA's digest
+    await expect(abSafeFetch(abUrl, { method: "POST", body: bodyBufB })).rejects.toBeInstanceOf(
+      X402OutcomeUnknownError,
+    );
+    expect(abSignCalls).toBe(2);
+    // Identical ArrayBuffer payload MUST match bodyBufA's digest and block BEFORE signing a 3rd time!
+    await expect(abSafeFetch(abUrl, { method: "POST", body: bodyBufA })).rejects.toBeInstanceOf(
+      X402OutcomeUnknownError,
+    );
+    expect(abSignCalls).toBe(2);
   });
 });

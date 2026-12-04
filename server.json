@@ -3,7 +3,7 @@
   "name": "io.github.sapphire-japan/machine-utility-foundry",
   "title": "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
   "description": "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "websiteUrl": "https://machine-utility-foundry.meritoriousmatrix00.workers.dev",
   "repository": {
     "url": "https://github.com/sapphire-japan/machine-utility-foundry",
@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "foundry-x402",
-      "version": "0.4.4",
+      "version": "0.4.5",
       "runtimeHint": "npx",
       "packageArguments": [
         {

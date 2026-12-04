@@ -88,7 +88,7 @@ const BOOTSTRAP_CALLS = [
     body: {
       agentId: "foundry-bootstrapper",
       artifactType: "bazaar-genesis-proof",
-      payload: { service: "machine-utility-foundry", version: "1.1.2", status: "live" },
+      payload: { service: "machine-utility-foundry", version: "1.2.3", status: "live" },
       schema: {
         type: "object",
         required: ["service", "version", "status"],

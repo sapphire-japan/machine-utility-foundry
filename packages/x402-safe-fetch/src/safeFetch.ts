@@ -1,4 +1,5 @@
 import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
+import { reconcileBaseUsdcAuthorization } from "./evmSigner.js";
 import type {
   CounterpartyProbeResult,
   DeliveryFeedbackRequest,
@@ -12,7 +13,12 @@ import type {
   SafeX402Fetch,
   SafeX402FetchOptions,
 } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
+import {
+  DEFAULT_FOUNDRY_ORIGIN,
+  OFFICIAL_BASE_USDC,
+  X402BlockedError,
+  X402OutcomeUnknownError,
+} from "./types.js";
 import { InMemoryPaymentAttemptStore } from "./walStore.js";
 import {
   buildDeliveryFeedbackSigningMessage,
@@ -111,18 +117,29 @@ export function getPaymentAttemptForResponse(res: Response): PaymentAttemptRecor
   return responseAttemptMap.get(res);
 }
 
+function decodeBodyInitToText(body: BodyInit | null | undefined): string | null {
+  if (body === undefined || body === null) return "";
+  if (typeof body === "string") return body;
+  if (body instanceof Uint8Array) return new TextDecoder().decode(body);
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
+  if (ArrayBuffer.isView(body)) {
+    return new TextDecoder().decode(
+      new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+    );
+  }
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+    return body.toString();
+  }
+  return null;
+}
+
 function isDynamicRequestBody(methodUpper: string, body: BodyInit | null | undefined): boolean {
   if (methodUpper === "GET" || methodUpper === "HEAD") return false;
   if (body === undefined || body === null) return false;
-  let text: string;
-  if (typeof body === "string") {
-    text = body.trim();
-  } else if (body instanceof Uint8Array) {
-    text = new TextDecoder().decode(body).trim();
-  } else {
-    return true;
-  }
-  return text !== "" && text !== "{}";
+  const decoded = decodeBodyInitToText(body);
+  if (decoded === null) return true;
+  const trimmed = decoded.trim();
+  return trimmed !== "" && trimmed !== "{}";
 }
 
 function normalizeEndpointPathOnly(rawUrl: string): string {
@@ -217,12 +234,7 @@ async function computeRequestDigest(
   url: string,
   body: BodyInit | null | undefined,
 ): Promise<string> {
-  let bodyStr = "";
-  if (typeof body === "string") {
-    bodyStr = body;
-  } else if (body instanceof Uint8Array) {
-    bodyStr = new TextDecoder().decode(body);
-  }
+  const bodyStr = decodeBodyInitToText(body) ?? `[opaque:${Object.prototype.toString.call(body)}]`;
   return sha256Hex(`${method.toUpperCase()}\n${url}\n${bodyStr}`);
 }
 
@@ -419,6 +431,13 @@ export function wrapFetchWithSafeX402(
   );
   const maxDynamicMultiplierByEndpoint = options?.maxDynamicPriceMultiplierByEndpoint;
   const probeMode = options?.probeMode ?? "standard";
+  const settledRetryCooldownMs =
+    typeof options?.settledRetryCooldownMs === "number" &&
+    Number.isFinite(options.settledRetryCooldownMs) &&
+    options.settledRetryCooldownMs >= 0
+      ? Math.floor(options.settledRetryCooldownMs)
+      : 120_000;
+  const localSettledCooldowns = new Map<string, { atMs: number; record: PaymentAttemptRecord }>();
   const verifier =
     options?.verifier ??
     new JwksVerdictVerifier({
@@ -452,16 +471,92 @@ export function wrapFetchWithSafeX402(
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
-    // Pre-sign duplicate guard: never sign a fresh EIP-3009 nonce while an unresolved
-    // SIGNED_IN_FLIGHT / OUTCOME_UNKNOWN attempt for the exact same requestDigest exists in WAL.
+    // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
+    // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
+    if (settledRetryCooldownMs > 0) {
+      const nowMs = Date.now();
+      let recentSettled = attemptStore?.findRecentReconciledSettled
+        ? await attemptStore.findRecentReconciledSettled(
+            requestDigest,
+            settledRetryCooldownMs,
+            nowMs,
+          )
+        : null;
+      if (!recentSettled) {
+        const memHit = localSettledCooldowns.get(requestDigest);
+        if (memHit && nowMs - memHit.atMs < settledRetryCooldownMs) {
+          recentSettled = memHit.record;
+        } else if (memHit) {
+          localSettledCooldowns.delete(requestDigest);
+        }
+      }
+      if (recentSettled) {
+        await params.challengeRes.body?.cancel().catch(() => {});
+        throw new X402OutcomeUnknownError({
+          targetUrl: params.url,
+          attempt: recentSettled,
+          message: `Blocked duplicate retry for ${params.url}: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain (RECONCILED_SETTLED); automatic retry paused during cooldown to prevent double payment`,
+        });
+      }
+    }
+
+    // [B] Pre-sign duplicate guard + automatic Base L2 reconciliation:
+    // never sign a fresh EIP-3009 nonce while an unresolved attempt for the same requestDigest exists in WAL,
+    // UNLESS block-pinned Base L2 reconciliation proves `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
     if (attemptStore?.listUnresolved) {
       const unresolved = await attemptStore.listUnresolved();
-      const dup = unresolved.find(
+      const matching = unresolved.filter(
         (u) =>
           u.requestDigest === requestDigest &&
           (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
       );
-      if (dup) {
+      for (const dup of matching) {
+        const canReconcileBaseUsdc =
+          Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
+          (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
+
+        if (canReconcileBaseUsdc) {
+          const recon = await reconcileBaseUsdcAuthorization({
+            authorizer: dup.authorizer!,
+            nonce: dup.nonce!,
+            validBefore: dup.validBefore!,
+            rpcUrls: options?.rpcUrls,
+            maxBlockAgeSec: options?.maxBlockAgeSec,
+            rawFetch,
+          });
+          const reconIso = new Date().toISOString();
+          if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
+            await attemptStore.updateAttemptState(dup.attemptId, {
+              state: "RECONCILED_NOT_SETTLED",
+              updatedAtUtc: reconIso,
+            });
+            continue;
+          }
+          if (recon.status === "SETTLED") {
+            const settledRecord: PaymentAttemptRecord = {
+              ...dup,
+              state: "RECONCILED_SETTLED",
+              updatedAtUtc: reconIso,
+            };
+            await attemptStore.updateAttemptState(dup.attemptId, {
+              state: "RECONCILED_SETTLED",
+              updatedAtUtc: reconIso,
+            });
+            if (settledRetryCooldownMs > 0) {
+              localSettledCooldowns.set(requestDigest, {
+                atMs: Date.now(),
+                record: settledRecord,
+              });
+            }
+            await params.challengeRes.body?.cancel().catch(() => {});
+            throw new X402OutcomeUnknownError({
+              targetUrl: params.url,
+              attempt: settledRecord,
+              message: `Blocked duplicate retry for ${params.url}: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+            });
+          }
+        }
+
         await params.challengeRes.body?.cancel().catch(() => {});
         throw new X402OutcomeUnknownError({
           targetUrl: params.url,
@@ -508,9 +603,21 @@ export function wrapFetchWithSafeX402(
 
     let res: Response;
     try {
-      res = paymentHeaders
-        ? await rawFetch(params.url, params.buildInit(paymentHeaders))
-        : await paidFetch(params.url, params.buildInit());
+      if (paymentHeaders) {
+        const signedInit = params.buildInit(paymentHeaders);
+        // Default to redirect: "manual" once signed payment headers are attached so 307/308 redirects
+        // can never leak live PAYMENT-SIGNATURE / X-PAYMENT authorizations to an unvalidated host.
+        res = await rawFetch(params.url, {
+          ...signedInit,
+          redirect: signedInit.redirect ?? "manual",
+        });
+      } else {
+        const paidInit = params.buildInit();
+        res = await paidFetch(params.url, {
+          ...paidInit,
+          redirect: paidInit.redirect ?? "manual",
+        });
+      }
     } catch (err) {
       const errIso = new Date().toISOString();
       const errMsg = err instanceof Error ? err.message : String(err);

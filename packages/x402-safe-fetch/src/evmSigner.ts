@@ -461,8 +461,10 @@ export async function readBaseUsdcBalanceMicro(
         }),
         signal: AbortSignal.timeout(3500),
       });
-      const json = (await res.json()) as { result?: string };
-      if (json.result && json.result !== "0x" && /^0x[0-9a-fA-F]+$/.test(json.result)) {
+      if (!res.ok) continue;
+      const json = (await res.json()) as { error?: unknown; result?: unknown };
+      if (json?.error || typeof json?.result !== "string") continue;
+      if (json.result !== "0x" && /^0x[0-9a-fA-F]{1,64}$/.test(json.result)) {
         return BigInt(json.result);
       }
     } catch {
@@ -473,16 +475,19 @@ export async function readBaseUsdcBalanceMicro(
 }
 
 interface BaseLatestBlockMeta {
-  blockNumberHex: string | null;
+  blockNumberHex: `0x${string}`;
   timestampSec: bigint;
+  isFresh: boolean;
 }
 
 const MIN_SANE_BASE_TIMESTAMP_SEC = 1_600_000_000n;
-const MAX_FUTURE_CLOCK_DRIFT_SEC = 86_400n;
+const MAX_FUTURE_CLOCK_DRIFT_SEC = 120n;
+export const DEFAULT_MAX_BLOCK_AGE_SECONDS = 120;
 
 async function readBaseLatestBlockMeta(
   rpcUrl: string,
   f: FetchLike,
+  opts?: { maxBlockAgeSec?: number; nowSec?: bigint },
 ): Promise<BaseLatestBlockMeta | null> {
   try {
     const res = await f(rpcUrl, {
@@ -503,34 +508,52 @@ async function readBaseLatestBlockMeta(
     };
     if (json?.error || !json?.result || typeof json.result !== "object") return null;
     const tsHex = json.result.timestamp;
+    const numHex = json.result.number;
+    // Require BOTH canonical hex timestamp AND block number so single-node block-pinning never degrades to "latest".
     if (typeof tsHex !== "string" || !/^0x[0-9a-fA-F]+$/.test(tsHex)) return null;
+    if (typeof numHex !== "string" || !/^0x[0-9a-fA-F]+$/.test(numHex)) return null;
+
     const ts = BigInt(tsHex);
-    const maxSaneTs = BigInt(Math.floor(Date.now() / 1000)) + MAX_FUTURE_CLOCK_DRIFT_SEC;
+    const nowSecBig = opts?.nowSec ?? BigInt(Math.floor(Date.now() / 1000));
+    const maxSaneTs = nowSecBig + MAX_FUTURE_CLOCK_DRIFT_SEC;
     if (ts < MIN_SANE_BASE_TIMESTAMP_SEC || ts > maxSaneTs) return null;
 
-    const numHex = json.result.number;
-    const blockNumberHex =
-      typeof numHex === "string" && /^0x[0-9a-fA-F]+$/.test(numHex) ? numHex : null;
-    return { blockNumberHex, timestampSec: ts };
+    const rawMaxAge =
+      opts?.maxBlockAgeSec === undefined ? DEFAULT_MAX_BLOCK_AGE_SECONDS : opts.maxBlockAgeSec;
+    const isFresh =
+      typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge) && rawMaxAge > 0
+        ? nowSecBig <= ts + BigInt(Math.floor(rawMaxAge))
+        : true;
+
+    return {
+      blockNumberHex: numHex as `0x${string}`,
+      timestampSec: ts,
+      isFresh,
+    };
   } catch {
     return null;
   }
 }
 
 /**
- * Reads Base L2's `latest` block timestamp (in whole seconds).
+ * Reads Base L2's `latest` block timestamp (in whole seconds), automatically failing over past stale RPC nodes.
  * Used to gate EIP-3009 expiry reconciliation against the L2 sequencer clock instead of local `Date.now()`.
  */
 export async function readBaseLatestBlockTimestampSec(options?: {
   rpcUrls?: string[];
   rawFetch?: FetchLike;
+  maxBlockAgeSec?: number;
 }): Promise<number | null> {
   const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
 
   for (const rpcUrl of rpcs) {
-    const meta = await readBaseLatestBlockMeta(rpcUrl, f);
-    if (meta && meta.timestampSec <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    const meta = await readBaseLatestBlockMeta(rpcUrl, f, {
+      maxBlockAgeSec: options?.maxBlockAgeSec,
+      nowSec,
+    });
+    if (meta && meta.isFresh && meta.timestampSec <= BigInt(Number.MAX_SAFE_INTEGER)) {
       return Number(meta.timestampSec);
     }
   }
@@ -541,11 +564,13 @@ export async function readBaseLatestBlockTimestampSec(options?: {
  * Queries `USDC.authorizationState(address authorizer, bytes32 nonce)` on Base Mainnet.
  * Returns `true` if already used/settled or canceled on-chain, `false` if unused, or `null` if RPC fails.
  * Strictly requires HTTP 2xx, no JSON-RPC error, and a canonical 32-byte ABI boolean (`0x0{63}[01]`).
+ * When `blockTag` is omitted or `"latest"`, verifies node freshness (`maxBlockAgeSec`) and pins `eth_call`
+ * to that node's fresh `blockNumberHex` so lagging replicas cannot return stale `false` reads.
  */
 export async function readBaseUsdcAuthorizationState(
   authorizer: string,
   nonceHex: string,
-  options?: { rpcUrls?: string[]; rawFetch?: FetchLike; blockTag?: string },
+  options?: { rpcUrls?: string[]; rawFetch?: FetchLike; blockTag?: string; maxBlockAgeSec?: number },
 ): Promise<boolean | null> {
   const cleanAddr = authorizer.trim().toLowerCase().replace(/^0x/, "");
   const cleanNonce = nonceHex.trim().toLowerCase().replace(/^0x/, "");
@@ -553,13 +578,25 @@ export async function readBaseUsdcAuthorizationState(
     return null;
   }
 
-  const blockTag = options?.blockTag ?? "latest";
+  const explicitTag = options?.blockTag?.trim();
+  const isPinnedHexBlock = Boolean(explicitTag && /^0x[0-9a-fA-F]+$/.test(explicitTag));
   const data = `${AUTHORIZATION_STATE_SELECTOR}${cleanAddr.padStart(64, "0")}${cleanNonce}`;
   const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
 
   for (const rpcUrl of rpcs) {
     try {
+      let effectiveBlockTag = explicitTag ?? "latest";
+      if (!isPinnedHexBlock && effectiveBlockTag === "latest") {
+        const meta = await readBaseLatestBlockMeta(rpcUrl, f, {
+          maxBlockAgeSec: options?.maxBlockAgeSec,
+          nowSec,
+        });
+        if (!meta || !meta.isFresh) continue;
+        effectiveBlockTag = meta.blockNumberHex;
+      }
+
       const res = await f(rpcUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -567,7 +604,7 @@ export async function readBaseUsdcAuthorizationState(
           jsonrpc: "2.0",
           id: 1,
           method: "eth_call",
-          params: [{ to: OFFICIAL_BASE_USDC, data }, blockTag],
+          params: [{ to: OFFICIAL_BASE_USDC, data }, effectiveBlockTag],
         }),
         signal: AbortSignal.timeout(3500),
       });
@@ -597,18 +634,22 @@ function parseValidBeforeBigInt(raw: number | string): bigint | null {
 /**
  * Gasless reconciliation for an `OUTCOME_UNKNOWN` Base USDC EIP-3009 authorization:
  *  1. Validates `authorizer`, `nonce`, and `validBefore` (`INVALID_PARAMS` on bad inputs).
- *  2. Queries `eth_getBlockByNumber("latest")` and `eth_call(authorizationState, blockNumber)` pinned to
- *     the SAME RPC node and SAME block so split/lagging replicas can never read a pre-settlement state
- *     against a post-expiry timestamp.
- *  3. If `authorizationState` is already `true`, returns `SETTLED` immediately even during `PENDING_WINDOW`.
- *  4. Otherwise requires `latestBlock.timestamp >= validBefore + sequencerBufferSec` AND `authorizationState === false`
- *     before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
+ *  2. Queries `eth_getBlockByNumber("latest")` (requiring canonical `number` + `timestamp` within
+ *     `MAX_FUTURE_CLOCK_DRIFT_SEC`) and `eth_call(authorizationState, block.number)` pinned strictly
+ *     to the SAME RPC node and SAME block so split/lagging replicas can never mix state across nodes.
+ *  3. If `authorizationState` is `true`, returns `SETTLED` immediately (monotonic on-chain fact).
+ *  4. Skips stale nodes (`!block.isFresh`, older than `maxBlockAgeSec`, default 120s) and fails over
+ *     across `rpcUrls` whenever a node lags behind `unlockAt` after wall-clock `unlockAt` has arrived,
+ *     preventing a lagging primary RPC from wedging callers in `PENDING_WINDOW`.
+ *  5. Requires a fresh block with `timestamp >= validBefore + sequencerBufferSec` AND `authorizationState === false`
+ *     at that exact block before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
  */
 export async function reconcileBaseUsdcAuthorization(params: {
   authorizer: string;
   nonce: string;
   validBefore: number | string;
   sequencerBufferSec?: number;
+  maxBlockAgeSec?: number;
   rpcUrls?: string[];
   rawFetch?: FetchLike;
 }): Promise<BaseUsdcReconciliationResult> {
@@ -640,16 +681,21 @@ export async function reconcileBaseUsdcAuthorization(params: {
 
   const rpcs = params.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
   const f = (params.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+  const nowSecBig = BigInt(Math.floor(Date.now() / 1000));
+  let bestFreshPendingTimestampSec: number | null = null;
 
   for (const rpcUrl of rpcs) {
-    const block = await readBaseLatestBlockMeta(rpcUrl, f);
+    const block = await readBaseLatestBlockMeta(rpcUrl, f, {
+      maxBlockAgeSec: params.maxBlockAgeSec,
+      nowSec: nowSecBig,
+    });
     if (!block) continue;
 
-    // Pin eth_call to the exact block from the same RPC node when blockNumberHex is available.
+    // Pin eth_call strictly to the exact hex block number from the same RPC node (never "latest").
     const authState = await readBaseUsdcAuthorizationState(cleanAddr, cleanNonce, {
       rpcUrls: [rpcUrl],
       rawFetch: f,
-      blockTag: block.blockNumberHex ?? "latest",
+      blockTag: block.blockNumberHex,
     });
     if (authState === null) continue;
 
@@ -668,7 +714,31 @@ export async function reconcileBaseUsdcAuthorization(params: {
       };
     }
 
-    if (block.timestampSec < unlockAtBig) {
+    // Never trust `false` (unused) or `PENDING_WINDOW` from a node whose head is stale (> maxBlockAgeSec);
+    // continue to the next RPC so a healthy secondary can report SETTLED or CONFIRMED_NOT_SETTLED.
+    if (!block.isFresh) {
+      continue;
+    }
+
+    if (block.timestampSec >= unlockAtBig) {
+      return {
+        status: "CONFIRMED_NOT_SETTLED",
+        safeToRetry: true,
+        settled: false,
+        latestBlockTimestampSec,
+        unlockAtTimestampSec,
+      };
+    }
+
+    bestFreshPendingTimestampSec =
+      bestFreshPendingTimestampSec === null
+        ? latestBlockTimestampSec
+        : Math.max(bestFreshPendingTimestampSec, latestBlockTimestampSec);
+
+    // Fast path: if this RPC is fresh AND local wall-clock has not yet reached unlockAt, the window is
+    // genuinely still open—avoid redundant secondary RPC traffic. If wall-clock >= unlockAt, this node
+    // may lag by a few seconds near the boundary, so fail over to check if a secondary already passed unlockAt.
+    if (nowSecBig < unlockAtBig) {
       return {
         status: "PENDING_WINDOW",
         safeToRetry: false,
@@ -677,12 +747,14 @@ export async function reconcileBaseUsdcAuthorization(params: {
         unlockAtTimestampSec,
       };
     }
+  }
 
+  if (bestFreshPendingTimestampSec !== null) {
     return {
-      status: "CONFIRMED_NOT_SETTLED",
-      safeToRetry: true,
-      settled: false,
-      latestBlockTimestampSec,
+      status: "PENDING_WINDOW",
+      safeToRetry: false,
+      settled: null,
+      latestBlockTimestampSec: bestFreshPendingTimestampSec,
       unlockAtTimestampSec,
     };
   }

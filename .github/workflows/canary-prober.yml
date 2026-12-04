@@ -50,6 +50,7 @@ jobs:
       - name: Execute Isolated Micro-Canary Sweep (Auto Dry-Run Fallback if Secret Unset)
         env:
           FOUNDRY_BASE_URL: https://machine-utility-foundry.meritoriousmatrix00.workers.dev
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
           CANARY_PRIVATE_KEY: ${{ secrets.CANARY_PRIVATE_KEY }}
           FORCE_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           CANARY_LIMIT: ${{ github.event.inputs.limit || '2' }}
