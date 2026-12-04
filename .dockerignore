@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+.git
+.github
+.wrangler
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.foundry-x402
+*.jsonl
+pulse-report.json
+coverage
+test
