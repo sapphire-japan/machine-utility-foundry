@@ -9,6 +9,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV FOUNDRY_WAL_PATH=off
 COPY --from=builder /build/packages/x402-safe-fetch/package.json ./package.json
+COPY --from=builder /build/packages/x402-safe-fetch/LICENSE ./LICENSE
 COPY --from=builder /build/packages/x402-safe-fetch/README.md ./README.md
 COPY --from=builder /build/packages/x402-safe-fetch/dist/ ./dist/
 COPY --from=builder /build/node_modules/@noble/ ./node_modules/@noble/
