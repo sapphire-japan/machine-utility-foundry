@@ -11,7 +11,7 @@
     "sync:apify": "node scripts/sync-apify.mjs",
     "pretest": "node scripts/sync-apify.mjs && npm run build:sdk",
     "test": "vitest run",
-    "typecheck": "node scripts/sync-apify.mjs && tsc --noEmit && tsc -p packages/x402-safe-fetch/tsconfig.build.json --noEmit",
+    "typecheck": "node scripts/sync-apify.mjs && npm run build:sdk && tsc --noEmit",
     "pulse": "node scripts/foundry-pulse.mjs",
     "crawl:reputation": "node scripts/crawl-x402-reputation.mjs",
     "canary:new-wallet": "node scripts/canary-prober.mjs --new-wallet",
