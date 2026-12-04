@@ -30,8 +30,14 @@ export function normalizeEndpointKey(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     u.hash = "";
+    const cleanHost = u.hostname.toLowerCase().replace(/\.+$/, "");
+    const cleanPort =
+      u.port &&
+      !((u.protocol === "https:" && u.port === "443") || (u.protocol === "http:" && u.port === "80"))
+        ? `:${u.port}`
+        : "";
     const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
-    return `${u.protocol}//${u.hostname.toLowerCase()}${cleanPath}${u.search}`;
+    return `${u.protocol}//${cleanHost}${cleanPort}${cleanPath}${u.search}`;
   } catch {
     return rawUrl.trim();
   }
@@ -50,7 +56,7 @@ export function buildDeliveryFeedbackSigningMessage(params: {
   ].join("\n");
 }
 
-function decodeBase64Json(raw: string): Record<string, unknown> | null {
+export function decodeBase64Json(raw: string): Record<string, unknown> | null {
   if (!raw || raw.length > MAX_HEADER_CHARS) return null;
   try {
     const clean = raw.trim().replace(/-/g, "+").replace(/_/g, "/");

@@ -467,6 +467,51 @@ export async function readBaseUsdcBalanceMicro(
   return null;
 }
 
+interface BaseLatestBlockMeta {
+  blockNumberHex: string | null;
+  timestampSec: bigint;
+}
+
+const MIN_SANE_BASE_TIMESTAMP_SEC = 1_600_000_000n;
+const MAX_FUTURE_CLOCK_DRIFT_SEC = 86_400n;
+
+async function readBaseLatestBlockMeta(
+  rpcUrl: string,
+  f: FetchLike,
+): Promise<BaseLatestBlockMeta | null> {
+  try {
+    const res = await f(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_getBlockByNumber",
+        params: ["latest", false],
+      }),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      error?: unknown;
+      result?: { timestamp?: unknown; number?: unknown } | null;
+    };
+    if (json?.error || !json?.result || typeof json.result !== "object") return null;
+    const tsHex = json.result.timestamp;
+    if (typeof tsHex !== "string" || !/^0x[0-9a-fA-F]+$/.test(tsHex)) return null;
+    const ts = BigInt(tsHex);
+    const maxSaneTs = BigInt(Math.floor(Date.now() / 1000)) + MAX_FUTURE_CLOCK_DRIFT_SEC;
+    if (ts < MIN_SANE_BASE_TIMESTAMP_SEC || ts > maxSaneTs) return null;
+
+    const numHex = json.result.number;
+    const blockNumberHex =
+      typeof numHex === "string" && /^0x[0-9a-fA-F]+$/.test(numHex) ? numHex : null;
+    return { blockNumberHex, timestampSec: ts };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Reads Base L2's `latest` block timestamp (in whole seconds).
  * Used to gate EIP-3009 expiry reconciliation against the L2 sequencer clock instead of local `Date.now()`.
@@ -479,26 +524,9 @@ export async function readBaseLatestBlockTimestampSec(options?: {
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
 
   for (const rpcUrl of rpcs) {
-    try {
-      const res = await f(rpcUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "eth_getBlockByNumber",
-          params: ["latest", false],
-        }),
-        signal: AbortSignal.timeout(3500),
-      });
-      const json = (await res.json()) as { result?: { timestamp?: string } | null };
-      const tsHex = json?.result?.timestamp;
-      if (typeof tsHex === "string" && /^0x[0-9a-fA-F]+$/.test(tsHex)) {
-        const tsNum = Number(BigInt(tsHex));
-        if (Number.isSafeInteger(tsNum) && tsNum > 0) return tsNum;
-      }
-    } catch {
-      // try next RPC
+    const meta = await readBaseLatestBlockMeta(rpcUrl, f);
+    if (meta && meta.timestampSec <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return Number(meta.timestampSec);
     }
   }
   return null;
@@ -507,11 +535,12 @@ export async function readBaseLatestBlockTimestampSec(options?: {
 /**
  * Queries `USDC.authorizationState(address authorizer, bytes32 nonce)` on Base Mainnet.
  * Returns `true` if already used/settled or canceled on-chain, `false` if unused, or `null` if RPC fails.
+ * Strictly requires HTTP 2xx, no JSON-RPC error, and a canonical 32-byte ABI boolean (`0x0{63}[01]`).
  */
 export async function readBaseUsdcAuthorizationState(
   authorizer: string,
   nonceHex: string,
-  options?: { rpcUrls?: string[]; rawFetch?: FetchLike },
+  options?: { rpcUrls?: string[]; rawFetch?: FetchLike; blockTag?: string },
 ): Promise<boolean | null> {
   const cleanAddr = authorizer.trim().toLowerCase().replace(/^0x/, "");
   const cleanNonce = nonceHex.trim().toLowerCase().replace(/^0x/, "");
@@ -519,6 +548,7 @@ export async function readBaseUsdcAuthorizationState(
     return null;
   }
 
+  const blockTag = options?.blockTag ?? "latest";
   const data = `${AUTHORIZATION_STATE_SELECTOR}${cleanAddr.padStart(64, "0")}${cleanNonce}`;
   const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
@@ -532,14 +562,15 @@ export async function readBaseUsdcAuthorizationState(
           jsonrpc: "2.0",
           id: 1,
           method: "eth_call",
-          params: [{ to: OFFICIAL_BASE_USDC, data }, "latest"],
+          params: [{ to: OFFICIAL_BASE_USDC, data }, blockTag],
         }),
         signal: AbortSignal.timeout(3500),
       });
-      const json = (await res.json()) as { result?: string };
-      if (json.result && json.result !== "0x" && /^0x[0-9a-fA-F]+$/.test(json.result)) {
-        return BigInt(json.result) !== 0n;
-      }
+      if (!res.ok) continue;
+      const json = (await res.json()) as { error?: unknown; result?: unknown };
+      if (json?.error || typeof json?.result !== "string") continue;
+      if (!/^0x0{63}[01]$/i.test(json.result)) continue;
+      return json.result.endsWith("1");
     } catch {
       // try next RPC
     }
@@ -547,12 +578,26 @@ export async function readBaseUsdcAuthorizationState(
   return null;
 }
 
+function parseValidBeforeBigInt(raw: number | string): bigint | null {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return null;
+    return BigInt(raw);
+  }
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!/^[0-9]{1,78}$/.test(s)) return null;
+  const val = BigInt(s);
+  return val > 0n ? val : null;
+}
+
 /**
  * Gasless reconciliation for an `OUTCOME_UNKNOWN` Base USDC EIP-3009 authorization:
- *  1. Checks Base L2 `latestBlock.timestamp >= validBefore + sequencerBufferSec` (default `6s` = ~3 Base L2 blocks),
- *     NEVER trusting client wall-clock `Date.now()`.
- *  2. Once past the expiry + buffer window, queries `authorizationState(authorizer, nonce)` on Base USDC.
- *  3. Only a proven `false` (not settled) past the L2 clock gate yields `safeToRetry: true`.
+ *  1. Validates `authorizer`, `nonce`, and `validBefore` (`INVALID_PARAMS` on bad inputs).
+ *  2. Queries `eth_getBlockByNumber("latest")` and `eth_call(authorizationState, blockNumber)` pinned to
+ *     the SAME RPC node and SAME block so split/lagging replicas can never read a pre-settlement state
+ *     against a post-expiry timestamp.
+ *  3. If `authorizationState` is already `true`, returns `SETTLED` immediately even during `PENDING_WINDOW`.
+ *  4. Otherwise requires `latestBlock.timestamp >= validBefore + sequencerBufferSec` AND `authorizationState === false`
+ *     before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
  */
 export async function reconcileBaseUsdcAuthorization(params: {
   authorizer: string;
@@ -562,16 +607,17 @@ export async function reconcileBaseUsdcAuthorization(params: {
   rpcUrls?: string[];
   rawFetch?: FetchLike;
 }): Promise<BaseUsdcReconciliationResult> {
-  const validBeforeNum =
-    typeof params.validBefore === "number" ? params.validBefore : Number(params.validBefore);
-  const bufferSec =
-    typeof params.sequencerBufferSec === "number" && Number.isFinite(params.sequencerBufferSec)
-      ? Math.max(0, Math.floor(params.sequencerBufferSec))
-      : 6;
-
-  if (!Number.isFinite(validBeforeNum) || validBeforeNum <= 0) {
+  const cleanAddr = typeof params.authorizer === "string" ? params.authorizer.trim() : "";
+  const cleanNonce = typeof params.nonce === "string" ? params.nonce.trim() : "";
+  const validBeforeBig = parseValidBeforeBigInt(params.validBefore);
+  if (
+    !/^0x[0-9a-fA-F]{40}$/.test(cleanAddr) ||
+    /^0x0{40}$/i.test(cleanAddr) ||
+    !/^0x[0-9a-fA-F]{64}$/.test(cleanNonce) ||
+    validBeforeBig === null
+  ) {
     return {
-      status: "RPC_UNAVAILABLE",
+      status: "INVALID_PARAMS",
       safeToRetry: false,
       settled: null,
       latestBlockTimestampSec: null,
@@ -579,62 +625,68 @@ export async function reconcileBaseUsdcAuthorization(params: {
     };
   }
 
-  const unlockAtTimestampSec = Math.floor(validBeforeNum) + bufferSec;
-  const latestBlockTimestampSec = await readBaseLatestBlockTimestampSec({
-    rpcUrls: params.rpcUrls,
-    rawFetch: params.rawFetch,
-  });
+  const bufferSec =
+    typeof params.sequencerBufferSec === "number" && Number.isFinite(params.sequencerBufferSec)
+      ? Math.max(0, Math.floor(params.sequencerBufferSec))
+      : 6;
+  const unlockAtBig = validBeforeBig + BigInt(bufferSec);
+  const unlockAtTimestampSec =
+    unlockAtBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(unlockAtBig) : Number.MAX_SAFE_INTEGER;
 
-  if (latestBlockTimestampSec === null) {
+  const rpcs = params.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const f = (params.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
+
+  for (const rpcUrl of rpcs) {
+    const block = await readBaseLatestBlockMeta(rpcUrl, f);
+    if (!block) continue;
+
+    // Pin eth_call to the exact block from the same RPC node when blockNumberHex is available.
+    const authState = await readBaseUsdcAuthorizationState(cleanAddr, cleanNonce, {
+      rpcUrls: [rpcUrl],
+      rawFetch: f,
+      blockTag: block.blockNumberHex ?? "latest",
+    });
+    if (authState === null) continue;
+
+    const latestBlockTimestampSec =
+      block.timestampSec <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(block.timestampSec)
+        : Number.MAX_SAFE_INTEGER;
+
+    if (authState) {
+      return {
+        status: "SETTLED",
+        safeToRetry: false,
+        settled: true,
+        latestBlockTimestampSec,
+        unlockAtTimestampSec,
+      };
+    }
+
+    if (block.timestampSec < unlockAtBig) {
+      return {
+        status: "PENDING_WINDOW",
+        safeToRetry: false,
+        settled: null,
+        latestBlockTimestampSec,
+        unlockAtTimestampSec,
+      };
+    }
+
     return {
-      status: "RPC_UNAVAILABLE",
-      safeToRetry: false,
-      settled: null,
-      latestBlockTimestampSec: null,
-      unlockAtTimestampSec,
-    };
-  }
-
-  if (latestBlockTimestampSec < unlockAtTimestampSec) {
-    return {
-      status: "PENDING_WINDOW",
-      safeToRetry: false,
-      settled: null,
-      latestBlockTimestampSec,
-      unlockAtTimestampSec,
-    };
-  }
-
-  const authState = await readBaseUsdcAuthorizationState(params.authorizer, params.nonce, {
-    rpcUrls: params.rpcUrls,
-    rawFetch: params.rawFetch,
-  });
-
-  if (authState === null) {
-    return {
-      status: "RPC_UNAVAILABLE",
-      safeToRetry: false,
-      settled: null,
-      latestBlockTimestampSec,
-      unlockAtTimestampSec,
-    };
-  }
-
-  if (authState) {
-    return {
-      status: "SETTLED",
-      safeToRetry: false,
-      settled: true,
+      status: "CONFIRMED_NOT_SETTLED",
+      safeToRetry: true,
+      settled: false,
       latestBlockTimestampSec,
       unlockAtTimestampSec,
     };
   }
 
   return {
-    status: "CONFIRMED_NOT_SETTLED",
-    safeToRetry: true,
-    settled: false,
-    latestBlockTimestampSec,
+    status: "RPC_UNAVAILABLE",
+    safeToRetry: false,
+    settled: null,
+    latestBlockTimestampSec: null,
     unlockAtTimestampSec,
   };
 }

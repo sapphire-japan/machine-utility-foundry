@@ -49,6 +49,7 @@ export {
 export {
   buildDeliveryFeedbackSigningMessage,
   createX402HttpClientAdapter,
+  decodeBase64Json,
   extractSettlementReceipt,
   isTrustedNonBaseAsset,
   isValidEvmPayTo,
@@ -88,7 +89,11 @@ export {
   type SignedEip3009Authorization,
 } from "./evmSigner.js";
 
-export { FileWriteAheadPaymentStore, InMemoryPaymentAttemptStore } from "./walStore.js";
+export {
+  FileWriteAheadPaymentStore,
+  InMemoryPaymentAttemptStore,
+  type FileWriteAheadStoreOptions,
+} from "./walStore.js";
 
 export {
   FoundryLocalMcpBridge,

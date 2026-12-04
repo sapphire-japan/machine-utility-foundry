@@ -5,11 +5,16 @@ import {
   deriveEvmAddressFromPrivateKey,
   readBaseUsdcBalanceMicro,
 } from "./evmSigner.js";
-import { createSafeX402Fetch } from "./safeFetch.js";
+import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
 import { FileWriteAheadPaymentStore } from "./walStore.js";
-import { isValidEvmPayTo, parseX402Challenge, usdToMicroUsdc } from "./x402Headers.js";
+import {
+  extractSettlementReceipt,
+  isValidEvmPayTo,
+  parseX402Challenge,
+  usdToMicroUsdc,
+} from "./x402Headers.js";
 
 export interface JsonRpcMessage {
   jsonrpc: "2.0";
@@ -154,7 +159,7 @@ export function assertSafeExternalHttpsUrl(rawUrl: string): URL {
     throw new Error("Non-443 HTTPS ports are forbidden");
   }
 
-  const host = u.hostname.trim().toLowerCase();
+  const host = u.hostname.trim().toLowerCase().replace(/\.+$/, "");
   if (!host) {
     throw new Error("Missing hostname");
   }
@@ -406,9 +411,15 @@ export class FoundryLocalMcpBridge {
         ? this.sessionBudgetMicro - this.sessionSpentMicro
         : 0n;
 
-    const unresolvedCount = this.attemptStore?.listUnresolved
-      ? (await this.attemptStore.listUnresolved()).length
-      : undefined;
+    let unresolvedCount: number | undefined;
+    let walError: string | undefined;
+    if (this.attemptStore?.listUnresolved) {
+      try {
+        unresolvedCount = (await this.attemptStore.listUnresolved()).length;
+      } catch (err) {
+        walError = err instanceof Error ? err.message : String(err);
+      }
+    }
 
     return toolResultPayload({
       walletConfigured: true,
@@ -421,6 +432,7 @@ export class FoundryLocalMcpBridge {
       sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
       sessionRemainingUsd: Number(remainingMicro) / 1e6,
       ...(unresolvedCount !== undefined ? { unresolvedOutcomeUnknownCount: unresolvedCount } : {}),
+      ...(walError ? { walError } : {}),
     });
   }
 
@@ -480,9 +492,9 @@ export class FoundryLocalMcpBridge {
           throw new Error("Refused to sign: payment challenge is not official Base USDC with a valid payTo");
         }
         const cost = parsed.amountMicroUsdc;
-        if (settledThisCallMicro + cost > this.maxPerCallMicro) {
+        if (settledThisCallMicro + cost > finalCapMicro) {
           throw new Error(
-            `Payment of $${(Number(cost) / 1e6).toFixed(4)} would exceed per-call cap ($${maxPerCallUsdNum.toFixed(4)}) for this tool call.`,
+            `Payment of $${(Number(cost) / 1e6).toFixed(4)} would exceed remaining call cap ($${(Number(finalCapMicro) / 1e6).toFixed(4)}) for this tool call.`,
           );
         }
         // Synchronous check-and-debit BEFORE signing (no await in between) => race-free under
@@ -545,7 +557,40 @@ export class FoundryLocalMcpBridge {
         redirect: "manual",
       });
 
-      const text = (await res.text()).slice(0, 131_072);
+      const tracked = getPaymentAttemptForResponse(res);
+      let text: string;
+      try {
+        text = (await res.text()).slice(0, 131_072);
+      } catch (streamErr) {
+        const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+        if (tracked && !tracked.txHash) {
+          const unknownAttempt: PaymentAttemptRecord = {
+            ...tracked,
+            state: "OUTCOME_UNKNOWN",
+            updatedAtUtc: new Date().toISOString(),
+            error: `Response body stream interrupted: ${errMsg}`,
+          };
+          if (this.attemptStore) {
+            try {
+              await this.attemptStore.updateAttemptState(tracked.attemptId, {
+                state: "OUTCOME_UNKNOWN",
+                updatedAtUtc: unknownAttempt.updatedAtUtc,
+                error: unknownAttempt.error,
+              });
+            } catch {
+              // ignore
+            }
+          }
+          throw new X402OutcomeUnknownError({
+            targetUrl: safeUrl.toString(),
+            attempt: unknownAttempt,
+            message: unknownAttempt.error ?? "Response body stream interrupted",
+            cause: streamErr,
+          });
+        }
+        throw streamErr;
+      }
+
       let parsedBody: unknown = text;
       try {
         parsedBody = JSON.parse(text);
@@ -553,6 +598,7 @@ export class FoundryLocalMcpBridge {
         // keep text
       }
 
+      const isPostSignAmbiguous = Boolean(!res.ok && tracked);
       return toolResultPayload(
         {
           url: safeUrl.toString(),
@@ -562,11 +608,34 @@ export class FoundryLocalMcpBridge {
             : {}),
           settledUsdEstimate: Number(settledThisCallMicro) / 1e6,
           sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
+          ...(isPostSignAmbiguous
+            ? {
+                outcomeState: "OUTCOME_UNKNOWN",
+                doNotRetryUntilReconciled: true,
+                attempt: tracked,
+              }
+            : {}),
           data: parsedBody,
         },
         !res.ok,
       );
     } catch (err) {
+      if (err instanceof X402OutcomeUnknownError) {
+        return toolResultPayload(
+          {
+            url: safeUrl.toString(),
+            blockedOrFailed: true,
+            code: err.code,
+            outcomeState: "OUTCOME_UNKNOWN",
+            doNotRetryUntilReconciled: true,
+            attempt: err.attempt,
+            error: err.message,
+            signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
+            sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
+          },
+          true,
+        );
+      }
       return toolResultPayload(
         {
           url: safeUrl.toString(),
@@ -705,6 +774,41 @@ export class FoundryLocalMcpBridge {
         ),
       );
     }
+
+    const paidBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: id ?? 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const mcpEndpoint = `${this.foundryOrigin}/mcp`;
+    const requestDigest = await sha256Hex(`POST\n${mcpEndpoint}\n${paidBody}`);
+
+    if (this.attemptStore?.listUnresolved) {
+      const unresolved = await this.attemptStore.listUnresolved();
+      const dup = unresolved.find(
+        (u) =>
+          u.requestDigest === requestDigest &&
+          (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
+      );
+      if (dup) {
+        return rpcOk(
+          id,
+          toolResultPayload(
+            {
+              code: "OUTCOME_UNKNOWN",
+              outcomeState: "OUTCOME_UNKNOWN",
+              doNotRetryUntilReconciled: true,
+              attempt: dup,
+              error: `Blocked duplicate paid MCP retry: unresolved attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
+            },
+            true,
+          ),
+        );
+      }
+    }
+
+    // Re-check budget synchronously after all awaits, sign, and debit with ZERO awaits in between.
     if (this.sessionSpentMicro + costMicro > this.sessionBudgetMicro) {
       return rpcOk(
         id,
@@ -722,21 +826,10 @@ export class FoundryLocalMcpBridge {
       parsedChallenge,
       this.privateKeyHex,
     );
-    // Debit synchronously right after the budget check (no await in between => race-free), and BEFORE
-    // sending: once the signed authorization leaves this process it may be settled on-chain even if the
-    // response is an error, non-JSON, or times out.
     this.sessionSpentMicro += costMicro;
 
-    const paidBody = JSON.stringify({
-      jsonrpc: "2.0",
-      id: id ?? 1,
-      method: "tools/call",
-      params: { name, arguments: args },
-    });
-    const mcpEndpoint = `${this.foundryOrigin}/mcp`;
     const attemptId = crypto.randomUUID();
     const nowIso = new Date().toISOString();
-    const requestDigest = await sha256Hex(`POST\n${mcpEndpoint}\n${paidBody}`);
     const attemptRecord: PaymentAttemptRecord = {
       attemptId,
       requestDigest,
@@ -753,10 +846,29 @@ export class FoundryLocalMcpBridge {
       updatedAtUtc: nowIso,
     };
     if (this.attemptStore) {
-      await this.attemptStore.recordSignedInFlight(attemptRecord);
+      try {
+        await this.attemptStore.recordSignedInFlight(attemptRecord);
+      } catch (walErr) {
+        // Nothing touched the socket yet -> safely roll back budget debit before throwing
+        this.sessionSpentMicro -= costMicro;
+        throw walErr;
+      }
     }
 
     let paidRes: Response;
+    let paidParsed:
+      | {
+          ok: true;
+          json: {
+            result?: {
+              isError?: boolean;
+              structuredContent?: { paymentRequired?: boolean; [key: string]: unknown };
+              [key: string]: unknown;
+            };
+            error?: { code: number; message: string };
+          };
+        }
+      | { ok: false; payload: ReturnType<typeof toolResultPayload> };
     try {
       paidRes = await this.rawFetch(mcpEndpoint, {
         method: "POST",
@@ -768,50 +880,106 @@ export class FoundryLocalMcpBridge {
         redirect: "manual",
         signal: AbortSignal.timeout(25_000),
       });
+      paidParsed = await this.parseRemoteRpcResponse<{
+        result?: {
+          isError?: boolean;
+          structuredContent?: { paymentRequired?: boolean; [key: string]: unknown };
+          [key: string]: unknown;
+        };
+        error?: { code: number; message: string };
+      }>(paidRes, "settlement");
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      const unknownRecord: PaymentAttemptRecord = {
+        ...attemptRecord,
+        state: "OUTCOME_UNKNOWN",
+        updatedAtUtc: new Date().toISOString(),
+        error: errMsg,
+      };
       if (this.attemptStore) {
         try {
           await this.attemptStore.updateAttemptState(attemptId, {
             state: "OUTCOME_UNKNOWN",
-            updatedAtUtc: new Date().toISOString(),
+            updatedAtUtc: unknownRecord.updatedAtUtc,
             error: errMsg,
           });
         } catch {
           // preserve original network error
         }
       }
-      throw err;
+      throw new X402OutcomeUnknownError({
+        targetUrl: mcpEndpoint,
+        attempt: unknownRecord,
+        message: `Paid Foundry MCP call dropped before confirming outcome: ${errMsg}`,
+        cause: err,
+      });
     }
 
-    const paidParsed = await this.parseRemoteRpcResponse<{
-      result?: { isError?: boolean; [key: string]: unknown };
-      error?: { code: number; message: string };
-    }>(paidRes, "settlement");
     const doneIso = new Date().toISOString();
+    const settleReceipt = extractSettlementReceipt(paidRes);
     if (!paidParsed.ok) {
+      const unknownRecord: PaymentAttemptRecord = {
+        ...attemptRecord,
+        state: "OUTCOME_UNKNOWN",
+        updatedAtUtc: doneIso,
+        httpStatus: paidRes.status,
+        ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+      };
       if (this.attemptStore) {
         try {
           await this.attemptStore.updateAttemptState(attemptId, {
             state: "OUTCOME_UNKNOWN",
             updatedAtUtc: doneIso,
             httpStatus: paidRes.status,
+            ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
           });
         } catch {
           // ignore
         }
       }
-      return rpcOk(id, paidParsed.payload);
+      return rpcOk(
+        id,
+        toolResultPayload(
+          {
+            ...(paidParsed.payload.structuredContent as Record<string, unknown> | undefined),
+            code: "OUTCOME_UNKNOWN",
+            outcomeState: "OUTCOME_UNKNOWN",
+            doNotRetryUntilReconciled: true,
+            attempt: unknownRecord,
+          },
+          true,
+        ),
+      );
     }
-    const paidJson = paidParsed.json;
 
+    const paidJson = paidParsed.json;
+    const isConfirmedSuccess =
+      paidRes.ok &&
+      !paidJson.error &&
+      paidJson.result?.isError !== true &&
+      !paidJson.result?.structuredContent?.paymentRequired;
+    const nextState = isConfirmedSuccess ? "SETTLED_CONFIRMED" : "OUTCOME_UNKNOWN";
+    const errDetail =
+      paidJson.error?.message ??
+      (paidJson.result?.isError ? "Remote MCP tool returned isError=true" : undefined) ??
+      (!paidRes.ok ? `HTTP ${paidRes.status}` : undefined);
+
+    const finalRecord: PaymentAttemptRecord = {
+      ...attemptRecord,
+      state: nextState,
+      updatedAtUtc: doneIso,
+      httpStatus: paidRes.status,
+      ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+      ...(errDetail && nextState === "OUTCOME_UNKNOWN" ? { error: errDetail } : {}),
+    };
     if (this.attemptStore) {
       try {
         await this.attemptStore.updateAttemptState(attemptId, {
-          state: paidJson.error ? "OUTCOME_UNKNOWN" : "SETTLED_CONFIRMED",
+          state: nextState,
           updatedAtUtc: doneIso,
           httpStatus: paidRes.status,
-          ...(paidJson.error ? { error: paidJson.error.message } : {}),
+          ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+          ...(errDetail && nextState === "OUTCOME_UNKNOWN" ? { error: errDetail } : {}),
         });
       } catch {
         // ignore
@@ -819,7 +987,37 @@ export class FoundryLocalMcpBridge {
     }
 
     if (paidJson.error) {
-      return rpcErr(id, paidJson.error.code, paidJson.error.message);
+      return rpcOk(
+        id,
+        toolResultPayload(
+          {
+            code: "OUTCOME_UNKNOWN",
+            outcomeState: "OUTCOME_UNKNOWN",
+            doNotRetryUntilReconciled: true,
+            attempt: finalRecord,
+            error: paidJson.error.message,
+            rpcErrorCode: paidJson.error.code,
+          },
+          true,
+        ),
+      );
+    }
+    if (nextState === "OUTCOME_UNKNOWN" && paidJson.result) {
+      const existingSc =
+        paidJson.result.structuredContent && typeof paidJson.result.structuredContent === "object"
+          ? (paidJson.result.structuredContent as Record<string, unknown>)
+          : {};
+      return rpcOk(id, {
+        ...paidJson.result,
+        isError: true,
+        structuredContent: {
+          ...existingSc,
+          code: "OUTCOME_UNKNOWN",
+          outcomeState: "OUTCOME_UNKNOWN",
+          doNotRetryUntilReconciled: true,
+          attempt: finalRecord,
+        },
+      });
     }
     return rpcOk(id, paidJson.result);
   }
@@ -892,6 +1090,21 @@ export class FoundryLocalMcpBridge {
         try {
           return await this.handleRemoteFoundryToolCall(msg.id, name, args);
         } catch (err) {
+          if (err instanceof X402OutcomeUnknownError) {
+            return rpcOk(
+              msg.id,
+              toolResultPayload(
+                {
+                  code: err.code,
+                  outcomeState: "OUTCOME_UNKNOWN",
+                  doNotRetryUntilReconciled: true,
+                  attempt: err.attempt,
+                  error: err.message,
+                },
+                true,
+              ),
+            );
+          }
           return rpcOk(
             msg.id,
             toolResultPayload(

@@ -37,7 +37,14 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
 }
 
 interface StructuralFsHandle {
-  write(data: string, position?: number | null, encoding?: string): Promise<unknown>;
+  write(buffer: Uint8Array, offset?: number, length?: number): Promise<{ bytesWritten: number }>;
+  read(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ bytesRead: number }>;
+  stat(): Promise<{ size: number }>;
   sync(): Promise<void>;
   close(): Promise<void>;
 }
@@ -46,6 +53,8 @@ interface StructuralFsPromises {
   open(path: string, flags: string, mode?: number): Promise<StructuralFsHandle>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
   mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>;
+  stat(path: string): Promise<{ size: number }>;
+  rename(oldPath: string, newPath: string): Promise<void>;
 }
 
 interface StructuralPathMod {
@@ -53,6 +62,7 @@ interface StructuralPathMod {
 }
 
 type WalEntry =
+  | { op: "tail_barrier" }
   | { op: "insert"; record: PaymentAttemptRecord }
   | {
       op: "patch";
@@ -62,16 +72,100 @@ type WalEntry =
       >;
     };
 
+export interface FileWriteAheadStoreOptions {
+  /** Compact WAL by dropping resolved entries once file size exceeds this threshold (default: 512 KiB). */
+  maxBytesBeforeCompact?: number;
+}
+
+const DEFAULT_MAX_WAL_BYTES = 512 * 1024;
+
+async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): Promise<void> {
+  const bytes = new TextEncoder().encode(utf8Text);
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset);
+    if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+      throw new Error("Short write to WAL file (0 bytes written)");
+    }
+    offset += bytesWritten;
+  }
+  await handle.sync();
+}
+
+function replayUnresolvedFromRaw(raw: string): PaymentAttemptRecord[] {
+  const lines = raw.split(/\r?\n/);
+  const endsWithNewline = raw.endsWith("\n");
+  let lastNonEmptyIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i]!.trim().length > 0) {
+      lastNonEmptyIdx = i;
+      break;
+    }
+  }
+
+  const byId = new Map<string, PaymentAttemptRecord>();
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+
+    let parsed: WalEntry;
+    try {
+      parsed = JSON.parse(trimmed) as WalEntry;
+    } catch (err) {
+      // Tolerate an incomplete EOF fragment only if it is still at the tail without `\n` OR was
+      // explicitly sealed off by `ensureTailBarrier` (`{"op":"tail_barrier"}`) on recovery.
+      const nextTrimmed = i + 1 < lines.length ? lines[i + 1]!.trim() : "";
+      if ((i === lastNonEmptyIdx && !endsWithNewline) || nextTrimmed === '{"op":"tail_barrier"}') {
+        continue;
+      }
+      throw new Error(
+        `Corrupted WAL entry at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (parsed.op === "tail_barrier") {
+      continue;
+    } else if (parsed.op === "insert" && parsed.record?.attemptId) {
+      byId.set(parsed.record.attemptId, parsed.record);
+    } else if (parsed.op === "patch" && parsed.attemptId && parsed.patch) {
+      const cur = byId.get(parsed.attemptId);
+      if (cur) {
+        byId.set(parsed.attemptId, { ...cur, ...parsed.patch });
+      }
+    }
+  }
+
+  const unresolved: PaymentAttemptRecord[] = [];
+  for (const rec of byId.values()) {
+    if (rec.state === "SIGNED_IN_FLIGHT" || rec.state === "OUTCOME_UNKNOWN") {
+      unresolved.push({ ...rec });
+    }
+  }
+  return unresolved;
+}
+
 /**
  * Durable JSONL write-ahead log (`PaymentAttemptStore`) for local Node / MCP stdio bridge processes.
- * Every `SIGNED_IN_FLIGHT` and state transition is flushed with `handle.sync()` (`fsync`) strictly
- * before returning, ensuring a process restart or crash never strands an in-flight EIP-3009 nonce.
+ *  - Verifies full `bytesWritten === byteLength` + `handle.sync()` (`fsync`) before returning.
+ *  - Recovers unterminated EOF crash fragments by writing a barrier newline before appending new records.
+ *  - Serializes reads, writes, and size-bounded atomic compaction through one async queue.
  */
 export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
-  private writeChain: Promise<void> = Promise.resolve();
+  private opChain: Promise<unknown> = Promise.resolve();
   private dirEnsured = false;
+  private tailVerified = false;
+  private readonly maxBytesBeforeCompact: number;
 
-  constructor(private readonly filePath: string) {}
+  constructor(
+    private readonly filePath: string,
+    options?: FileWriteAheadStoreOptions,
+  ) {
+    const maxB = options?.maxBytesBeforeCompact;
+    this.maxBytesBeforeCompact =
+      typeof maxB === "number" && Number.isFinite(maxB) && maxB >= 1024
+        ? Math.floor(maxB)
+        : DEFAULT_MAX_WAL_BYTES;
+  }
 
   private async loadNodeModules(): Promise<{
     fs: StructuralFsPromises;
@@ -84,43 +178,48 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return { fs, path };
   }
 
-  private enqueueWrite(entry: WalEntry): Promise<void> {
-    const task = this.writeChain.then(async () => {
-      const { fs, path } = await this.loadNodeModules();
-      if (!this.dirEnsured) {
-        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-        this.dirEnsured = true;
-      }
-      const line = `${JSON.stringify(entry)}\n`;
-      const handle = await fs.open(this.filePath, "a", 0o600);
-      try {
-        await handle.write(line, null, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-    });
-    // Keep queue alive if one write fails so future operations aren't permanently wedged.
-    this.writeChain = task.catch(() => {});
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.opChain.then(fn);
+    // Keep queue alive if one operation fails so future operations aren't wedged.
+    this.opChain = task.catch(() => {});
     return task;
   }
 
-  public async recordSignedInFlight(record: PaymentAttemptRecord): Promise<void> {
-    await this.enqueueWrite({ op: "insert", record: { ...record } });
+  private async ensureTailBarrier(fs: StructuralFsPromises): Promise<void> {
+    if (this.tailVerified) return;
+    try {
+      const info = await fs.stat(this.filePath);
+      if (info.size > 0) {
+        const rh = await fs.open(this.filePath, "r");
+        let lastByte = 0x0a;
+        try {
+          const buf = new Uint8Array(1);
+          const { bytesRead } = await rh.read(buf, 0, 1, info.size - 1);
+          if (bytesRead === 1) lastByte = buf[0]!;
+        } finally {
+          await rh.close();
+        }
+        if (lastByte !== 0x0a) {
+          const ah = await fs.open(this.filePath, "a", 0o600);
+          try {
+            await writeFullAndSync(ah, '\n{"op":"tail_barrier"}\n');
+          } finally {
+            await ah.close();
+          }
+        }
+      }
+      this.tailVerified = true;
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "ENOENT") {
+        this.tailVerified = true;
+        return;
+      }
+      throw err;
+    }
   }
 
-  public async updateAttemptState(
-    attemptId: string,
-    patch: Partial<
-      Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">
-    >,
-  ): Promise<void> {
-    await this.enqueueWrite({ op: "patch", attemptId, patch: { ...patch } });
-  }
-
-  public async listUnresolved(): Promise<PaymentAttemptRecord[]> {
-    await this.writeChain;
-    const { fs } = await this.loadNodeModules();
+  private async readUnresolvedUnlocked(fs: StructuralFsPromises): Promise<PaymentAttemptRecord[]> {
     let raw: string;
     try {
       raw = await fs.readFile(this.filePath, "utf8");
@@ -129,34 +228,81 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       if (code === "ENOENT") return [];
       throw err;
     }
+    return replayUnresolvedFromRaw(raw);
+  }
 
-    const byId = new Map<string, PaymentAttemptRecord>();
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let parsed: WalEntry;
+  private async compactUnlocked(fs: StructuralFsPromises, path: StructuralPathMod): Promise<void> {
+    if (!this.dirEnsured) {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      this.dirEnsured = true;
+    }
+    const unresolved = await this.readUnresolvedUnlocked(fs);
+    const tmpPath = `${this.filePath}.compact.tmp`;
+    const body = unresolved.map((record) => JSON.stringify({ op: "insert", record })).join("\n");
+    const tmpHandle = await fs.open(tmpPath, "w", 0o600);
+    try {
+      if (body.length > 0) {
+        await writeFullAndSync(tmpHandle, `${body}\n`);
+      } else {
+        await tmpHandle.sync();
+      }
+    } finally {
+      await tmpHandle.close();
+    }
+    await fs.rename(tmpPath, this.filePath);
+    this.tailVerified = true;
+  }
+
+  private writeEntry(entry: WalEntry): Promise<void> {
+    return this.enqueueOp(async () => {
+      const { fs, path } = await this.loadNodeModules();
+      if (!this.dirEnsured) {
+        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+        this.dirEnsured = true;
+      }
+      await this.ensureTailBarrier(fs);
+
+      const line = `${JSON.stringify(entry)}\n`;
+      const handle = await fs.open(this.filePath, "a", 0o600);
+      let fileSize = 0;
       try {
-        parsed = JSON.parse(trimmed) as WalEntry;
-      } catch {
-        // Ignore an incomplete trailing line from an interrupted OS write
-        continue;
+        await writeFullAndSync(handle, line);
+        const st = await handle.stat();
+        fileSize = st.size;
+      } finally {
+        await handle.close();
       }
-      if (parsed.op === "insert" && parsed.record?.attemptId) {
-        byId.set(parsed.record.attemptId, parsed.record);
-      } else if (parsed.op === "patch" && parsed.attemptId && parsed.patch) {
-        const cur = byId.get(parsed.attemptId);
-        if (cur) {
-          byId.set(parsed.attemptId, { ...cur, ...parsed.patch });
-        }
-      }
-    }
 
-    const unresolved: PaymentAttemptRecord[] = [];
-    for (const rec of byId.values()) {
-      if (rec.state === "SIGNED_IN_FLIGHT" || rec.state === "OUTCOME_UNKNOWN") {
-        unresolved.push({ ...rec });
+      if (fileSize >= this.maxBytesBeforeCompact && entry.op === "patch") {
+        await this.compactUnlocked(fs, path);
       }
-    }
-    return unresolved;
+    });
+  }
+
+  public async recordSignedInFlight(record: PaymentAttemptRecord): Promise<void> {
+    await this.writeEntry({ op: "insert", record: { ...record } });
+  }
+
+  public async updateAttemptState(
+    attemptId: string,
+    patch: Partial<
+      Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">
+    >,
+  ): Promise<void> {
+    await this.writeEntry({ op: "patch", attemptId, patch: { ...patch } });
+  }
+
+  public listUnresolved(): Promise<PaymentAttemptRecord[]> {
+    return this.enqueueOp(async () => {
+      const { fs } = await this.loadNodeModules();
+      return this.readUnresolvedUnlocked(fs);
+    });
+  }
+
+  public compact(): Promise<void> {
+    return this.enqueueOp(async () => {
+      const { fs, path } = await this.loadNodeModules();
+      await this.compactUnlocked(fs, path);
+    });
   }
 }

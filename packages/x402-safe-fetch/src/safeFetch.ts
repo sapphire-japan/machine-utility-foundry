@@ -15,6 +15,7 @@ import type {
 import { DEFAULT_FOUNDRY_ORIGIN, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
   buildDeliveryFeedbackSigningMessage,
+  decodeBase64Json,
   extractSettlementReceipt,
   isTrustedNonBaseAsset,
   isValidEvmPayTo,
@@ -109,38 +110,73 @@ export function getPaymentAttemptForResponse(res: Response): PaymentAttemptRecor
   return responseAttemptMap.get(res);
 }
 
+function isDynamicRequestBody(methodUpper: string, body: BodyInit | null | undefined): boolean {
+  if (methodUpper === "GET" || methodUpper === "HEAD") return false;
+  if (body === undefined || body === null) return false;
+  let text: string;
+  if (typeof body === "string") {
+    text = body.trim();
+  } else if (body instanceof Uint8Array) {
+    text = new TextDecoder().decode(body).trim();
+  } else {
+    return true;
+  }
+  return text !== "" && text !== "{}";
+}
+
+function normalizeEndpointPathOnly(rawUrl: string): string {
+  try {
+    const u = new URL(normalizeEndpointKey(rawUrl));
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return normalizeEndpointKey(rawUrl).split("?")[0] ?? rawUrl.trim();
+  }
+}
+
 function resolveDynamicPriceMultiplier(
   targetUrl: string,
   defaultMultiplier: bigint,
   byEndpoint?: Record<string, number>,
 ): bigint {
   if (!byEndpoint) return defaultMultiplier;
-  const normTarget = normalizeEndpointKey(targetUrl);
+  const normTargetWithQuery = normalizeEndpointKey(targetUrl);
+  const normTargetNoQuery = normalizeEndpointPathOnly(targetUrl);
   let targetHost = "";
   try {
-    targetHost = new URL(targetUrl).hostname.toLowerCase();
+    targetHost = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, "");
   } catch {
     // keep empty
   }
 
-  let matchedVal: number | undefined;
-  let matchedByUrl = false;
+  let exactQueryVal: number | undefined;
+  let pathMatchVal: number | undefined;
+  let hostMatchVal: number | undefined;
+
   for (const [rawKey, rawMult] of Object.entries(byEndpoint)) {
-    if (typeof rawMult !== "number" || !Number.isFinite(rawMult) || rawMult <= 0) continue;
     const keyTrimmed = rawKey.trim();
     if (!keyTrimmed) continue;
     if (keyTrimmed.includes("://")) {
-      if (normalizeEndpointKey(keyTrimmed) === normTarget) {
-        matchedVal = rawMult;
-        matchedByUrl = true;
+      const normKey = normalizeEndpointKey(keyTrimmed);
+      if (normKey === normTargetWithQuery) {
+        exactQueryVal = rawMult;
         break;
       }
-    } else if (!matchedByUrl && targetHost && keyTrimmed.toLowerCase() === targetHost) {
-      matchedVal = rawMult;
+      if (normKey === normTargetNoQuery) {
+        pathMatchVal = rawMult;
+      }
+    } else if (targetHost && keyTrimmed.toLowerCase().replace(/\.+$/, "") === targetHost) {
+      hostMatchVal = rawMult;
     }
   }
 
+  const matchedVal = exactQueryVal ?? pathMatchVal ?? hostMatchVal;
   if (matchedVal === undefined) return defaultMultiplier;
+  // Fail closed to 1n on invalid override configuration instead of widening back to defaultMultiplier.
+  if (typeof matchedVal !== "number" || !Number.isFinite(matchedVal) || matchedVal <= 0) {
+    return 1n;
+  }
   return BigInt(Math.max(1, Math.round(matchedVal)));
 }
 
@@ -159,29 +195,20 @@ function decodeSignedAuthorizationFromHeaders(headers: Record<string, string>): 
   }
   if (!rawB64) return { authorizer: null, nonce: null, validBefore: null };
 
-  try {
-    const bin = atob(rawB64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    const json = JSON.parse(new TextDecoder().decode(bytes)) as {
-      payload?: {
-        authorization?: { from?: unknown; nonce?: unknown; validBefore?: unknown };
-      };
+  const json = decodeBase64Json(rawB64) as {
+    payload?: {
+      authorization?: { from?: unknown; nonce?: unknown; validBefore?: unknown };
     };
-    const auth = json?.payload?.authorization;
-    return {
-      authorizer: typeof auth?.from === "string" ? auth.from : null,
-      nonce: typeof auth?.nonce === "string" ? auth.nonce : null,
-      validBefore:
-        auth?.validBefore !== undefined && auth?.validBefore !== null
-          ? String(auth.validBefore)
-          : null,
-    };
-  } catch {
-    return { authorizer: null, nonce: null, validBefore: null };
-  }
+  } | null;
+  const auth = json?.payload?.authorization;
+  return {
+    authorizer: typeof auth?.from === "string" ? auth.from : null,
+    nonce: typeof auth?.nonce === "string" ? auth.nonce : null,
+    validBefore:
+      auth?.validBefore !== undefined && auth?.validBefore !== null
+        ? String(auth.validBefore)
+        : null,
+  };
 }
 
 async function computeRequestDigest(
@@ -365,8 +392,13 @@ export function wrapFetchWithSafeX402(
 ): SafeX402Fetch {
   const rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
   const foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
-  const foundryHost = new URL(foundryOrigin).hostname.toLowerCase();
+  const foundryOriginNorm = new URL(foundryOrigin).origin.toLowerCase();
   const policy = options?.policy ?? "block-do-not-pay";
+  if (options?.attemptStore && !options?.paymentAdapter) {
+    throw new Error(
+      "attemptStore requires paymentAdapter so EIP-3009 nonce/authorizer/validBefore can be durably persisted before socket egress",
+    );
+  }
   const maxAcceptableMicroUsdc = usdToMicroUsdc(options?.maxAcceptableUsd ?? 1.0);
   const paidProbeThresholdMicroUsdc = usdToMicroUsdc(options?.paidProbeThresholdUsd ?? 0);
   const allowNonBaseUsdcAssets = options?.allowNonBaseUsdcAssets ?? false;
@@ -409,6 +441,130 @@ export function wrapFetchWithSafeX402(
     onFeedbackResult: options?.telemetry?.onFeedbackResult,
   };
 
+  const executeSignedSettlement = async (params: {
+    url: string;
+    buildInit: (extraHeaders?: Record<string, string>) => RequestInit;
+    challengeRes: Response;
+    parsedChallenge: ParsedX402Challenge;
+    method: string;
+    body: BodyInit | null | undefined;
+  }): Promise<Response> => {
+    const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
+
+    // Pre-sign duplicate guard: never sign a fresh EIP-3009 nonce while an unresolved
+    // SIGNED_IN_FLIGHT / OUTCOME_UNKNOWN attempt for the exact same requestDigest exists in WAL.
+    if (attemptStore?.listUnresolved) {
+      const unresolved = await attemptStore.listUnresolved();
+      const dup = unresolved.find(
+        (u) =>
+          u.requestDigest === requestDigest &&
+          (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
+      );
+      if (dup) {
+        await params.challengeRes.body?.cancel().catch(() => {});
+        throw new X402OutcomeUnknownError({
+          targetUrl: params.url,
+          attempt: dup,
+          message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
+        });
+      }
+    }
+
+    let paymentHeaders: Record<string, string> | null = null;
+    if (options?.paymentAdapter) {
+      paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
+        params.challengeRes,
+        params.parsedChallenge,
+      );
+    }
+
+    const authMeta = paymentHeaders
+      ? decodeSignedAuthorizationFromHeaders(paymentHeaders)
+      : { authorizer: null, nonce: null, validBefore: null };
+    const nowIso = new Date().toISOString();
+    const attemptId = crypto.randomUUID();
+    const inFlightRecord: PaymentAttemptRecord = {
+      attemptId,
+      requestDigest,
+      targetUrl: params.url,
+      method: params.method.toUpperCase(),
+      authorizer: authMeta.authorizer,
+      payTo: params.parsedChallenge.payTo,
+      asset: params.parsedChallenge.asset,
+      amountAtomic: params.parsedChallenge.amountAtomic,
+      nonce: authMeta.nonce,
+      validBefore: authMeta.validBefore,
+      state: "SIGNED_IN_FLIGHT",
+      createdAtUtc: nowIso,
+      updatedAtUtc: nowIso,
+    };
+
+    // Durable write-ahead log (e.g. fsync) MUST succeed strictly before signed headers touch the socket.
+    if (attemptStore) {
+      await attemptStore.recordSignedInFlight(inFlightRecord);
+    }
+    await params.challengeRes.body?.cancel().catch(() => {});
+
+    let res: Response;
+    try {
+      res = paymentHeaders
+        ? await rawFetch(params.url, params.buildInit(paymentHeaders))
+        : await paidFetch(params.url, params.buildInit());
+    } catch (err) {
+      const errIso = new Date().toISOString();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const unknownRecord: PaymentAttemptRecord = {
+        ...inFlightRecord,
+        state: "OUTCOME_UNKNOWN",
+        updatedAtUtc: errIso,
+        error: errMsg,
+      };
+      if (attemptStore) {
+        try {
+          await attemptStore.updateAttemptState(attemptId, {
+            state: "OUTCOME_UNKNOWN",
+            updatedAtUtc: errIso,
+            error: errMsg,
+          });
+        } catch {
+          // preserve original OUTCOME_UNKNOWN error
+        }
+      }
+      throw new X402OutcomeUnknownError({
+        targetUrl: params.url,
+        attempt: unknownRecord,
+        message: `Signed x402 payment attempt to ${params.url} dropped before confirming outcome (nonce=${String(unknownRecord.nonce ?? "unknown")})`,
+        cause: err,
+      });
+    }
+
+    const doneIso = new Date().toISOString();
+    const settleReceipt = extractSettlementReceipt(res);
+    // Non-2xx responses MUST NEVER be marked SETTLED_CONFIRMED (even if a PAYMENT-RESPONSE header is present).
+    const nextState = res.ok ? "SETTLED_CONFIRMED" : "OUTCOME_UNKNOWN";
+    const updatedRecord: PaymentAttemptRecord = {
+      ...inFlightRecord,
+      state: nextState,
+      updatedAtUtc: doneIso,
+      httpStatus: res.status,
+      ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+    };
+    if (attemptStore) {
+      try {
+        await attemptStore.updateAttemptState(attemptId, {
+          state: nextState,
+          updatedAtUtc: doneIso,
+          httpStatus: res.status,
+          ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
+        });
+      } catch {
+        // keep post-settlement response intact
+      }
+    }
+    responseAttemptMap.set(res, updatedRecord);
+    return res;
+  };
+
   const executePaidOracleCall = async (
     targetUrl: string,
     method: "GET" | "POST",
@@ -420,59 +576,63 @@ export function wrapFetchWithSafeX402(
       maxAcceptableUsd: options?.maxAcceptableUsd ?? 1.0,
     });
 
+    const challengeRes = await rawFetch(oracleUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bodyText,
+      redirect: "manual",
+    });
+
     let oracleRes: Response;
-    if (options?.paymentAdapter) {
-      const challengeRes = await rawFetch(oracleUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: bodyText,
-        redirect: "manual",
-      });
-      if (challengeRes.status === 402) {
-        const parsedOracleChallenge = await parseX402Challenge(challengeRes);
-        if (!parsedOracleChallenge) {
-          await challengeRes.body?.cancel().catch(() => {});
-          throw new Error("Foundry Oracle returned unparseable HTTP 402 challenge");
-        }
-        // Never sign the Oracle's own fee blindly: official Base USDC, valid payTo, bounded amount.
-        if (
-          !parsedOracleChallenge.isOfficialBaseUsdc ||
-          parsedOracleChallenge.amountMicroUsdc === null ||
-          !isValidEvmPayTo(parsedOracleChallenge.payTo) ||
-          parsedOracleChallenge.amountMicroUsdc > maxOracleFeeMicroUsdc
-        ) {
-          await challengeRes.body?.cancel().catch(() => {});
-          throw new Error(
-            `Refused to pay Foundry Oracle fee: challenge must be official Base USDC to a valid payTo and <= ${maxOracleFeeMicroUsdc.toString()} micro-USDC (got asset=${String(parsedOracleChallenge.asset)}, amount=${parsedOracleChallenge.amountAtomic})`,
-          );
-        }
-        const payHeaders = await options.paymentAdapter.createPaymentHeaders(
-          challengeRes,
-          parsedOracleChallenge,
-        );
+    if (challengeRes.status === 402) {
+      const parsedOracleChallenge = await parseX402Challenge(challengeRes);
+      if (!parsedOracleChallenge) {
         await challengeRes.body?.cancel().catch(() => {});
-        oracleRes = await rawFetch(oracleUrl, {
+        throw new Error("Foundry Oracle returned unparseable HTTP 402 challenge");
+      }
+      // Enforce Oracle fee limits on BOTH `paymentAdapter` and black-box `paidFetch` paths before any signing.
+      if (
+        !parsedOracleChallenge.isOfficialBaseUsdc ||
+        parsedOracleChallenge.amountMicroUsdc === null ||
+        !isValidEvmPayTo(parsedOracleChallenge.payTo) ||
+        parsedOracleChallenge.amountMicroUsdc > maxOracleFeeMicroUsdc
+      ) {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw new Error(
+          `Refused to pay Foundry Oracle fee: challenge must be official Base USDC to a valid payTo and <= ${maxOracleFeeMicroUsdc.toString()} micro-USDC (got asset=${String(parsedOracleChallenge.asset)}, amount=${parsedOracleChallenge.amountAtomic})`,
+        );
+      }
+
+      oracleRes = await executeSignedSettlement({
+        url: oracleUrl,
+        challengeRes,
+        parsedChallenge: parsedOracleChallenge,
+        method: "POST",
+        body: bodyText,
+        buildInit: (payHeaders) => ({
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            ...payHeaders,
+            ...(payHeaders ?? {}),
           },
           body: bodyText,
           redirect: "manual",
-        });
-      } else {
-        oracleRes = challengeRes;
-      }
-    } else {
-      oracleRes = await paidFetch(oracleUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: bodyText,
+        }),
       });
+    } else {
+      oracleRes = challengeRes;
     }
 
     if (!oracleRes.ok) {
+      const trackedOracle = getPaymentAttemptForResponse(oracleRes);
       const errBody = await oracleRes.text().catch(() => "");
+      if (trackedOracle) {
+        throw new X402OutcomeUnknownError({
+          targetUrl: oracleUrl,
+          attempt: trackedOracle,
+          message: `Foundry Oracle HTTP ${oracleRes.status} after signed payment: ${errBody.slice(0, 200)}`,
+        });
+      }
       throw new Error(`Foundry Oracle HTTP ${oracleRes.status}: ${errBody.slice(0, 200)}`);
     }
     return (await oracleRes.json()) as CounterpartyProbeResult;
@@ -487,7 +647,7 @@ export function wrapFetchWithSafeX402(
 
     // Never recursively probe Foundry's own origin via the Oracle — but still apply every local hard
     // safety check (asset, payTo, price cap) before any payment is signed for a Foundry endpoint.
-    const isFoundryTarget = parsedTarget.hostname.toLowerCase() === foundryHost;
+    const isFoundryTarget = parsedTarget.origin.toLowerCase() === foundryOriginNorm;
 
     // [1] Pre-settlement unpaid probe to inspect HTTP 402 challenge BEFORE signing any payment
     const baseInit = prepared.buildInit();
@@ -585,133 +745,56 @@ export function wrapFetchWithSafeX402(
       }
     }
 
-    const executeSignedSettlement = async (
-      preparedReq: Awaited<ReturnType<typeof prepareReplayableRequest>>,
-      challengeRes: Response,
-      parsedChallenge: ParsedX402Challenge,
-      methodName: string,
-      requestBody: BodyInit | null | undefined,
-    ): Promise<Response> => {
-      const requestDigest = await computeRequestDigest(methodName, preparedReq.url, requestBody);
-      let paymentHeaders: Record<string, string> | null = null;
-      if (options?.paymentAdapter) {
-        paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
-          challengeRes,
-          parsedChallenge,
-        );
-      }
-
-      const authMeta = paymentHeaders
-        ? decodeSignedAuthorizationFromHeaders(paymentHeaders)
-        : { authorizer: null, nonce: null, validBefore: null };
-      const nowIso = new Date().toISOString();
-      const attemptId = crypto.randomUUID();
-      const inFlightRecord: PaymentAttemptRecord = {
-        attemptId,
-        requestDigest,
-        targetUrl: preparedReq.url,
-        method: methodName.toUpperCase(),
-        authorizer: authMeta.authorizer,
-        payTo: parsedChallenge.payTo,
-        asset: parsedChallenge.asset,
-        amountAtomic: parsedChallenge.amountAtomic,
-        nonce: authMeta.nonce,
-        validBefore: authMeta.validBefore,
-        state: "SIGNED_IN_FLIGHT",
-        createdAtUtc: nowIso,
-        updatedAtUtc: nowIso,
-      };
-
-      // Durable write-ahead log (e.g. fsync) MUST succeed strictly before signed headers touch the socket.
-      if (attemptStore) {
-        await attemptStore.recordSignedInFlight(inFlightRecord);
-      }
-      await challengeRes.body?.cancel().catch(() => {});
-
-      let res: Response;
-      try {
-        res = paymentHeaders
-          ? await rawFetch(preparedReq.url, preparedReq.buildInit(paymentHeaders))
-          : await paidFetch(preparedReq.url, preparedReq.buildInit());
-      } catch (err) {
-        const errIso = new Date().toISOString();
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const unknownRecord: PaymentAttemptRecord = {
-          ...inFlightRecord,
-          state: "OUTCOME_UNKNOWN",
-          updatedAtUtc: errIso,
-          error: errMsg,
-        };
-        if (attemptStore) {
-          try {
-            await attemptStore.updateAttemptState(attemptId, {
-              state: "OUTCOME_UNKNOWN",
-              updatedAtUtc: errIso,
-              error: errMsg,
-            });
-          } catch {
-            // preserve original OUTCOME_UNKNOWN error
-          }
-        }
-        throw new X402OutcomeUnknownError({
-          targetUrl: preparedReq.url,
-          attempt: unknownRecord,
-          message: `Signed x402 payment attempt to ${preparedReq.url} dropped before confirming outcome (nonce=${String(unknownRecord.nonce ?? "unknown")})`,
-          cause: err,
-        });
-      }
-
-      const doneIso = new Date().toISOString();
-      const settleReceipt = extractSettlementReceipt(res);
-      const isSettled = res.ok || Boolean(settleReceipt?.txHash);
-      const nextState = isSettled ? "SETTLED_CONFIRMED" : "OUTCOME_UNKNOWN";
-      const updatedRecord: PaymentAttemptRecord = {
-        ...inFlightRecord,
-        state: nextState,
-        updatedAtUtc: doneIso,
-        httpStatus: res.status,
-        ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
-      };
-      if (attemptStore) {
-        try {
-          await attemptStore.updateAttemptState(attemptId, {
-            state: nextState,
-            updatedAtUtc: doneIso,
-            httpStatus: res.status,
-            ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
-          });
-        } catch {
-          // keep post-settlement response intact
-        }
-      }
-      responseAttemptMap.set(res, updatedRecord);
-      return res;
-    };
-
     // Foundry's own endpoints: skip the Oracle (no self-probe) and go straight to settlement.
     if (isFoundryTarget) {
-      return executeSignedSettlement(prepared, challengeRes, challenge, methodUpper, baseInit.body);
+      return executeSignedSettlement({
+        url: prepared.url,
+        buildInit: prepared.buildInit,
+        challengeRes,
+        parsedChallenge: challenge,
+        method: methodUpper,
+        body: baseInit.body,
+      });
     }
 
     // [3] Foundry Signed Verdict lookup (LRU cache + live Bait-and-Switch diff + Ed25519 verification)
+    const hasDynamicPayload = isDynamicRequestBody(methodUpper, baseInit.body);
+    const effectiveDynamicMultiplier = resolveDynamicPriceMultiplier(
+      prepared.url,
+      maxDynamicMultiplier,
+      maxDynamicMultiplierByEndpoint,
+    );
     const cacheKey = normalizeEndpointKey(prepared.url);
     let verdictResult = verdictCache.get(cacheKey);
     let fromCache = false;
+    const willCallPaidOracleIfCleared =
+      challenge.amountMicroUsdc === null ||
+      challenge.amountMicroUsdc >= paidProbeThresholdMicroUsdc;
 
     if (verdictResult) {
-      if (challengeMatchesVerdictTerms(challenge, verdictResult)) {
+      if (
+        challengeMatchesVerdictTerms(challenge, verdictResult, {
+          allowDynamicPayloadMultiplier: hasDynamicPayload ? effectiveDynamicMultiplier : 1n,
+        })
+      ) {
         fromCache = true;
       } else {
-        // Merchant changed payTo/asset/amount since verdict was cached -> force fresh Oracle probe
-        verdictCache.invalidate(cacheKey);
-        verdictResult = null;
+        const isBlockingVerdict =
+          verdictResult.verdict === "DO_NOT_PAY" ||
+          (policy === "strict-safe-only" && verdictResult.verdict === "CAUTION");
+        if (willCallPaidOracleIfCleared || !isBlockingVerdict) {
+          // Safe to force fresh Oracle probe (or non-blocking verdict when threshold skips Oracle)
+          verdictCache.invalidate(cacheKey);
+          verdictResult = null;
+        } else {
+          // Never drop a cached DO_NOT_PAY / strict CAUTION verdict if paidProbeThresholdUsd skips re-probing!
+          fromCache = true;
+        }
       }
     }
 
     const shouldCallPaidOracle =
-      verdictResult === null &&
-      (challenge.amountMicroUsdc === null ||
-        challenge.amountMicroUsdc >= paidProbeThresholdMicroUsdc);
+      verdictResult === null && willCallPaidOracleIfCleared;
 
     if (shouldCallPaidOracle) {
       const reqMethod: "GET" | "POST" =
@@ -743,18 +826,6 @@ export function wrapFetchWithSafeX402(
 
       // Split-Horizon Bait-and-Switch check: payTo & asset MUST match identically;
       // on non-empty POST/PUT bodies, allow dynamic payload pricing up to effective endpoint multiplier (still <= maxAcceptableUsd)
-      const hasDynamicPayload =
-        methodUpper !== "GET" &&
-        methodUpper !== "HEAD" &&
-        baseInit.body !== undefined &&
-        baseInit.body !== null &&
-        baseInit.body !== "" &&
-        baseInit.body !== "{}";
-      const effectiveDynamicMultiplier = resolveDynamicPriceMultiplier(
-        prepared.url,
-        maxDynamicMultiplier,
-        maxDynamicMultiplierByEndpoint,
-      );
       if (
         freshVerdict.verdict !== "DO_NOT_PAY" &&
         // If Foundry's probe did NOT see a 402 while we do, the merchant is serving different
@@ -807,13 +878,14 @@ export function wrapFetchWithSafeX402(
     }
 
     // [5] Execute real x402 settlement (persisting SIGNED_IN_FLIGHT before socket egress)
-    const paidRes = await executeSignedSettlement(
-      prepared,
+    const paidRes = await executeSignedSettlement({
+      url: prepared.url,
+      buildInit: prepared.buildInit,
       challengeRes,
-      challenge,
-      methodUpper,
-      baseInit.body,
-    );
+      parsedChallenge: challenge,
+      method: methodUpper,
+      body: baseInit.body,
+    });
 
     // [6] Asynchronous Post-Payment Delivery Validation & Slashing Telemetry
     if (telemetryCfg.enabled) {
@@ -999,7 +1071,8 @@ export async function fetchWithSafeFailover(params: {
   if (targets.length === 0 && params.need) {
     const strategy = params.strategy ?? "route-plan";
     if (strategy === "route-plan") {
-      const planRes = await params.safeFetch(`${foundryOrigin}/v1/x402/route-plan`, {
+      const planUrl = `${foundryOrigin}/v1/x402/route-plan`;
+      const planRes = await params.safeFetch(planUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1009,6 +1082,15 @@ export async function fetchWithSafeFailover(params: {
         }),
       });
       if (!planRes.ok) {
+        const trackedPlan = getPaymentAttemptForResponse(planRes);
+        await planRes.body?.cancel().catch(() => {});
+        if (trackedPlan) {
+          throw new X402OutcomeUnknownError({
+            targetUrl: planUrl,
+            attempt: trackedPlan,
+            message: `Foundry /v1/x402/route-plan failed with HTTP ${planRes.status} after signed payment (nonce=${String(trackedPlan.nonce ?? "unknown")})`,
+          });
+        }
         throw new Error(`Foundry /v1/x402/route-plan failed with HTTP ${planRes.status}`);
       }
       const planJson = (await planRes.json()) as RoutePlanResult;
@@ -1028,7 +1110,8 @@ export async function fetchWithSafeFailover(params: {
         targets.push({ url: r.url, defaultMethod: r.method });
       }
     } else {
-      const recRes = await params.safeFetch(`${foundryOrigin}/v1/x402/recommend`, {
+      const recUrl = `${foundryOrigin}/v1/x402/recommend`;
+      const recRes = await params.safeFetch(recUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1038,6 +1121,15 @@ export async function fetchWithSafeFailover(params: {
         }),
       });
       if (!recRes.ok) {
+        const trackedRec = getPaymentAttemptForResponse(recRes);
+        await recRes.body?.cancel().catch(() => {});
+        if (trackedRec) {
+          throw new X402OutcomeUnknownError({
+            targetUrl: recUrl,
+            attempt: trackedRec,
+            message: `Foundry /v1/x402/recommend failed with HTTP ${recRes.status} after signed payment (nonce=${String(trackedRec.nonce ?? "unknown")})`,
+          });
+        }
         throw new Error(`Foundry /v1/x402/recommend failed with HTTP ${recRes.status}`);
       }
       const recJson = (await recRes.json()) as RecommendX402Result;
@@ -1094,7 +1186,9 @@ export async function fetchWithSafeFailover(params: {
       }
 
       await res.body?.cancel().catch(() => {});
-      if (tracked && tracked.state === "OUTCOME_UNKNOWN") {
+      if (tracked) {
+        // Any post-signing non-2xx response (whether OUTCOME_UNKNOWN or unverified txHash on 5xx)
+        // MUST halt fail-closed by default so we never double-pay on a fallback endpoint.
         attempts.push({
           url: target.url,
           ok: false,

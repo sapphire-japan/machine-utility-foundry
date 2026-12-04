@@ -396,7 +396,8 @@ export type BaseUsdcReconciliationStatus =
   | "PENDING_WINDOW"
   | "CONFIRMED_NOT_SETTLED"
   | "SETTLED"
-  | "RPC_UNAVAILABLE";
+  | "RPC_UNAVAILABLE"
+  | "INVALID_PARAMS";
 
 export interface BaseUsdcReconciliationResult {
   status: BaseUsdcReconciliationStatus;
