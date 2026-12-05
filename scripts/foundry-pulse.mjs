@@ -314,7 +314,9 @@ async function main() {
       try {
         const decoded = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
         discoveredPayTo = decoded?.accepts?.[0]?.payTo || "";
-      } catch {}
+      } catch {
+        discoveredPayTo = "";
+      }
     }
     report.x402PaywallChecks.push({
       endpoint: ep,

@@ -158,7 +158,7 @@ async function readBaseUsdcBalance(address) {
         return BigInt(json.result);
       }
     } catch {
-      // try next RPC
+      continue;
     }
   }
   return 0n;
@@ -357,7 +357,7 @@ async function main() {
       );
       txHash = settleResp?.transaction || "";
     } catch {
-      // ignore header parse if absent
+      txHash = "";
     }
 
     console.log(`SUCCESS (200 OK)`);

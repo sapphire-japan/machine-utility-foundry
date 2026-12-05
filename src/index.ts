@@ -29,6 +29,7 @@ import {
   PayloadLimitError,
   PayloadParseError,
   assertSafeJsonSchema,
+  recordNonFatalException,
   sha256TimingSafeEqual,
   hmacSha256Hex,
   encodeUtf8Base64,
@@ -628,8 +629,9 @@ function buildApp() {
               }
             }
           }
-        } catch {
+        } catch (err) {
           // Malformed/empty probe body -> fall through to standard 402 challenge
+          recordNonFatalException("zero_match_pre_eval_probe_failed", err);
         }
         await next();
         return;
@@ -1790,7 +1792,9 @@ function buildApp() {
         try {
           const u = new URL(ep.origin);
           maskedOrigin = `${u.protocol}//${maskProviderHost(u.hostname)}`;
-        } catch {}
+        } catch {
+          maskedOrigin = "https://***";
+        }
         return {
           origin: maskedOrigin,
           method: ep.method,
@@ -1890,17 +1894,23 @@ function buildApp() {
       clearTimeout(timer);
     }
 
+    const scheduleEdgeCachePut = (resToCache: Response): void => {
+      if (!edgeCache) return;
+      const putTask = edgeCache.put(cacheKeyReq, resToCache);
+      try {
+        c.executionCtx.waitUntil(putTask);
+      } catch {
+        void putTask.catch(() => undefined);
+      }
+    };
+
     if (upstream.status === 404) {
       const res404 = c.json(
         { found: false, receiptId },
         404,
         { "Cache-Control": "public, max-age=60" },
       );
-      if (edgeCache) {
-        try {
-          c.executionCtx.waitUntil(edgeCache.put(cacheKeyReq, res404.clone()));
-        } catch {}
-      }
+      scheduleEdgeCachePut(res404.clone());
       return res404;
     }
     if (!upstream.ok) {
@@ -1916,11 +1926,7 @@ function buildApp() {
       200,
       { "Cache-Control": "public, max-age=300" },
     );
-    if (edgeCache) {
-      try {
-        c.executionCtx.waitUntil(edgeCache.put(cacheKeyReq, res200.clone()));
-      } catch {}
-    }
+    scheduleEdgeCachePut(res200.clone());
     return res200;
   });
 

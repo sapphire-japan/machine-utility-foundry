@@ -19,10 +19,12 @@ import {
   X402BlockedError,
   X402OutcomeUnknownError,
   assertSafeExternalHttpsUrl,
+  clearSdkDiagnostics,
   createBaseUsdcPaymentAdapter,
   createSafeX402Fetch,
   deriveEvmAddressFromPrivateKey,
   fetchWithSafeFailover,
+  getRecentSdkDiagnostics,
   normalizeEndpointKey,
   readBaseLatestBlockTimestampSec,
   readBaseUsdcAuthorizationState,
@@ -2650,7 +2652,6 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       privateKeyHex: pk,
       foundryOrigin: TEST_FOUNDRY_ORIGIN,
       rpcUrls: ["https://l2-rpc.test"],
-      maxBlockAgeSec: 0, // allow simulated post-validBefore future block timestamp during test
       settledRetryCooldownMs: 60_000,
       attemptStore: bridgeStore,
       maxPerCallUsd: 0.05,
@@ -2947,5 +2948,141 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       X402OutcomeUnknownError,
     );
     expect(abSignCalls).toBe(2);
+
+    // 6. Preflight invariants: non-positive/NaN maxBlockAgeSec never fails open, standalone auth helper
+    //    rejects zero address / unpinned tags, RECONCILED_SETTLED halts even opt-in failover, and WAL
+    //    update errors record ONLY `event + exceptionType` without leaking sensitive error messages.
+    for (const badMaxAge of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const staleWithBadCfg = await reconcileBaseUsdcAuthorization({
+        authorizer: buyerAddress,
+        nonce: sampleNonce,
+        validBefore: validBeforeExpired,
+        maxBlockAgeSec: badMaxAge,
+        rpcUrls: ["https://stale-only.test"],
+        rawFetch: async (_u, init) => {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x100", timestamp: "0x" + (nowSec - 600).toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        },
+      });
+      expect(staleWithBadCfg.status).toBe("RPC_UNAVAILABLE");
+      expect(staleWithBadCfg.safeToRetry).toBe(false);
+    }
+    expect(
+      await readBaseUsdcAuthorizationState("0x" + "0".repeat(40), sampleNonce, {
+        rpcUrls: ["https://unused.test"],
+      }),
+    ).toBeNull();
+    expect(
+      await readBaseUsdcAuthorizationState(buyerAddress, sampleNonce, {
+        blockTag: "pending",
+        rpcUrls: ["https://unused.test"],
+      }),
+    ).toBeNull();
+
+    // WAL update failure logs strictly `event + exceptionType` (zero path/token leak) & preserves outcome
+    clearSdkDiagnostics();
+    const secretSentinel = "SECRET_PATH_/Users/alice/.env_0xdeadbeef";
+    const diskFullErr = Object.assign(new TypeError(secretSentinel), { code: "ENOSPC" });
+    const failingPatchStore = {
+      recordSignedInFlight: () => {},
+      updateAttemptState: async () => {
+        throw diskFullErr;
+      },
+      listUnresolved: async () => [],
+    };
+    const diagSafeFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: failingPatchStore,
+      paymentAdapter: createBaseUsdcPaymentAdapter(pk),
+      telemetry: { enabled: false },
+      rawFetch: async (_u, init) => {
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        throw new Error("socket reset");
+      },
+    });
+    await diagSafeFetch.seedVerifiedVerdict(abVerdict);
+    await expect(diagSafeFetch(abUrl)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    const diags = getRecentSdkDiagnostics();
+    expect(diags).toEqual([
+      expect.objectContaining({
+        event: "wal_update_outcome_unknown_failed",
+        exceptionType: "TypeError:ENOSPC",
+      }),
+    ]);
+    expect(JSON.stringify(diags)).not.toContain(secretSentinel);
+
+    const sanitizedBridge = new FoundryLocalMcpBridge({
+      privateKeyHex: pk,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      attemptStore: {
+        ...failingPatchStore,
+        listUnresolved: async () => {
+          throw diskFullErr;
+        },
+      },
+      rpcUrls: ["https://l2-rpc.test"],
+      rawFetch: async () => Response.json({ jsonrpc: "2.0", id: 1, result: "0x0" }),
+    });
+    const sanitizedStatus = (await sanitizedBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "foundry_wallet_status", arguments: {} },
+    })) as { result: { structuredContent: { walError?: string } } };
+    expect(sanitizedStatus.result.structuredContent.walError).toBe(
+      "wal_status_reconcile_failed:TypeError:ENOSPC",
+    );
+    expect(JSON.stringify(sanitizedStatus)).not.toContain(secretSentinel);
+
+    // RECONCILED_SETTLED halts failover even when `failoverOnUnknownOutcome: true` (prevents guaranteed double-pay)
+    let fallbackHit = false;
+    await expect(
+      fetchWithSafeFailover({
+        candidates: ["https://settled-primary.example/v1", "https://fallback.example/v1"],
+        failoverOnUnknownOutcome: true,
+        foundryOrigin: TEST_FOUNDRY_ORIGIN,
+        verifier,
+        safeFetch: async (input) => {
+          if (input.toString().includes("fallback")) {
+            fallbackHit = true;
+            return Response.json({ ok: true });
+          }
+          throw new X402OutcomeUnknownError({
+            targetUrl: input.toString(),
+            message: "Already settled on-chain",
+            attempt: {
+              attemptId: "settled-1",
+              requestDigest: "abc",
+              targetUrl: input.toString(),
+              method: "GET",
+              authorizer: buyerAddress,
+              payTo: HONEST_MERCHANT,
+              asset: OFFICIAL_BASE_USDC,
+              amountAtomic: "2000",
+              nonce: sampleNonce,
+              validBefore: String(nowSec + 60),
+              state: "RECONCILED_SETTLED",
+              createdAtUtc: new Date().toISOString(),
+              updatedAtUtc: new Date().toISOString(),
+            },
+          });
+        },
+      }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(fallbackHit).toBe(false);
   });
 });

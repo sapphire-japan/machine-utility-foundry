@@ -1,4 +1,5 @@
 import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import { reconcileBaseUsdcAuthorization } from "./evmSigner.js";
 import type {
   CounterpartyProbeResult,
@@ -87,7 +88,7 @@ function challengeMatchesVerdictTerms(
   if (!terms) return false;
   const cPayTo = (challenge.payTo ?? "").toLowerCase();
   const vPayTo = (terms.payTo ?? "").toLowerCase();
-  if (!cPayTo || cPayTo !== vPayTo) return false;
+  if (!isValidEvmPayTo(cPayTo) || cPayTo !== vPayTo) return false;
 
   const cAsset = (challenge.asset ?? "").toLowerCase();
   const vAsset = (terms.asset ?? "").toLowerCase();
@@ -153,6 +154,14 @@ function normalizeEndpointPathOnly(rawUrl: string): string {
   }
 }
 
+function extractNormalizedHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 function resolveDynamicPriceMultiplier(
   targetUrl: string,
   defaultMultiplier: bigint,
@@ -161,12 +170,7 @@ function resolveDynamicPriceMultiplier(
   if (!byEndpoint) return defaultMultiplier;
   const normTargetWithQuery = normalizeEndpointKey(targetUrl);
   const normTargetNoQuery = normalizeEndpointPathOnly(targetUrl);
-  let targetHost = "";
-  try {
-    targetHost = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, "");
-  } catch {
-    // keep empty
-  }
+  const targetHost = extractNormalizedHostname(targetUrl);
 
   let exactQueryVal: number | undefined;
   let pathMatchVal: number | undefined;
@@ -634,8 +638,8 @@ export function wrapFetchWithSafeX402(
             updatedAtUtc: errIso,
             error: errMsg,
           });
-        } catch {
-          // preserve original OUTCOME_UNKNOWN error
+        } catch (walErr) {
+          recordSdkDiagnostic("wal_update_outcome_unknown_failed", walErr);
         }
       }
       throw new X402OutcomeUnknownError({
@@ -665,8 +669,11 @@ export function wrapFetchWithSafeX402(
           httpStatus: res.status,
           ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
         });
-      } catch {
-        // keep post-settlement response intact
+      } catch (walErr) {
+        recordSdkDiagnostic(
+          res.ok ? "wal_update_settled_failed" : "wal_update_outcome_unknown_failed",
+          walErr,
+        );
       }
     }
     responseAttemptMap.set(res, updatedRecord);
@@ -1340,7 +1347,7 @@ export async function fetchWithSafeFailover(params: {
           outcomeState: "OUTCOME_UNKNOWN",
           attemptRecord: err.attempt,
         });
-        if (!allowFailoverOnUnknown) {
+        if (!allowFailoverOnUnknown || err.attempt.state === "RECONCILED_SETTLED") {
           throw err;
         }
         continue;

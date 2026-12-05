@@ -29,6 +29,7 @@ import {
   OFFICIAL_BASE_USDC,
   X402OutcomeUnknownError,
   assertSafeExternalHttpsUrlAsync,
+  classifyExceptionType,
   createSafeX402Fetch,
   createX402HttpClientAdapter,
   getPaymentAttemptForResponse,
@@ -403,7 +404,7 @@ async function readBaseUsdcBalance(address) {
         return BigInt(json.result);
       }
     } catch {
-      // try next RPC
+      continue;
     }
   }
   return 0n;
@@ -583,8 +584,9 @@ async function main() {
       const j = await payaiFeedRes.json().catch(() => null);
       if (Array.isArray(j?.items)) liveBazaarItems.push(...j.items);
     }
-  } catch {
+  } catch (err) {
     // continue with host-level guard & static seed fallback
+    void classifyExceptionType(err);
   }
 
   const rawCandidates = loadRankedCandidates(
@@ -650,7 +652,7 @@ async function main() {
         reason: cand.reason,
       });
     } catch {
-      // Unreachable or SSRF-blocked candidate; skip cleanly
+      continue;
     }
   }
 

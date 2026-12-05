@@ -3,6 +3,7 @@ import {
   assertSafePublicHttpsUrlAsync,
   readBoundedText,
   parseAtomicTokenToUsd,
+  recordNonFatalException,
   type SsrfCheckOptions,
 } from "./security.js";
 import { canonicalHash } from "./engines/canonical.js";
@@ -716,8 +717,8 @@ export async function executeReputationSweep(
           }
         }
       }
-    } catch {
-      // Proceed cleanly if KV pre-anchor read fails
+    } catch (err) {
+      recordNonFatalException("kv_pre_anchor_merge_read_failed", err);
     }
   }
 
@@ -775,8 +776,9 @@ export async function executeReputationSweep(
       if (receipt.anchoredOnChain && receipt.receiptId) {
         icpAnchorReceiptId = receipt.receiptId;
       }
-    } catch {
+    } catch (err) {
       // Preserve previous valid receiptId if transient canister network hiccup occurs
+      recordNonFatalException("icp_anchor_attest_failed", err);
     }
   }
 
@@ -815,8 +817,8 @@ export async function loadLiveReputationSnapshot(
             return parsed;
           }
         }
-      } catch {
-        // Fall back to static seed snapshot
+      } catch (err) {
+        recordNonFatalException("kv_snapshot_load_failed", err);
       }
       return REPUTATION_SNAPSHOT;
     };
@@ -954,8 +956,8 @@ export async function saveLiveReputationSnapshot(
           }
         }
       }
-    } catch {
-      // Proceed with incoming snapshot if KV read fails
+    } catch (err) {
+      recordNonFatalException("kv_snapshot_save_merge_read_failed", err);
     }
     await kv.put(KV_LEDGER_KEY, JSON.stringify(mergedSnapshot));
   }
@@ -1058,8 +1060,9 @@ async function fetchBaseTxReceipt(
       if (json && json.result && typeof json.result === "object") {
         return json.result;
       }
-    } catch {
-      // try next RPC
+    } catch (err) {
+      recordNonFatalException("rpc_tx_receipt_fetch_failed", err);
+      continue;
     }
   }
   return null;

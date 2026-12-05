@@ -1,3 +1,4 @@
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 
 /**
@@ -133,7 +134,7 @@ function replayRecordsFromRaw(raw: string): Map<string, PaymentAttemptRecord> {
       parsed = JSON.parse(trimmed) as WalEntry;
     } catch (err) {
       // Tolerate an incomplete EOF fragment only if it is still at the tail without `\n` OR was
-      // explicitly sealed off by `ensureTailBarrier` (`{"op":"tail_barrier"}`) on recovery.
+      // explicitly sealed off by `ensureTailBarrier` (`op: tail_barrier`) on recovery.
       const nextTrimmed = i + 1 < lines.length ? lines[i + 1]!.trim() : "";
       if ((i === lastNonEmptyIdx && !endsWithNewline) || nextTrimmed === '{"op":"tail_barrier"}') {
         continue;
@@ -327,8 +328,9 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       if (fileSize >= this.maxBytesBeforeCompact && entry.op === "patch") {
         try {
           await this.compactUnlocked(fs, path);
-        } catch {
+        } catch (err) {
           // Best-effort compaction: never fail a patch that was already durably fsynced (e.g. transient Windows AV lock)
+          recordSdkDiagnostic("wal_compact_failed", err);
         }
       }
     });

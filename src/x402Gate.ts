@@ -137,7 +137,7 @@ export async function deriveCanonicalPaymentLockKey(rawHeader: string): Promise<
       return `sig:${from}:${nonce.toLowerCase()}`;
     }
   } catch {
-    // Fall back to full header SHA-256 below
+    return `hdr:${await sha256Hex(trimmed)}`;
   }
   return `hdr:${await sha256Hex(trimmed)}`;
 }

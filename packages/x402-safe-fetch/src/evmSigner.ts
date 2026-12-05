@@ -1,5 +1,6 @@
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import type {
   BaseUsdcReconciliationResult,
   FetchLike,
@@ -445,7 +446,7 @@ export async function readBaseUsdcBalanceMicro(
   const clean = address.trim().toLowerCase().replace(/^0x/, "");
   if (!/^[0-9a-f]{40}$/.test(clean)) return null;
   const data = "0x70a08231" + clean.padStart(64, "0");
-  const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const rpcs = (options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS).slice(0, 5);
   const f = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
 
   for (const rpcUrl of rpcs) {
@@ -467,8 +468,9 @@ export async function readBaseUsdcBalanceMicro(
       if (json.result !== "0x" && /^0x[0-9a-fA-F]{1,64}$/.test(json.result)) {
         return BigInt(json.result);
       }
-    } catch {
-      // try next RPC
+    } catch (err) {
+      recordSdkDiagnostic("rpc_balance_call_failed", err);
+      continue;
     }
   }
   return null;
@@ -518,12 +520,12 @@ async function readBaseLatestBlockMeta(
     const maxSaneTs = nowSecBig + MAX_FUTURE_CLOCK_DRIFT_SEC;
     if (ts < MIN_SANE_BASE_TIMESTAMP_SEC || ts > maxSaneTs) return null;
 
-    const rawMaxAge =
-      opts?.maxBlockAgeSec === undefined ? DEFAULT_MAX_BLOCK_AGE_SECONDS : opts.maxBlockAgeSec;
-    const isFresh =
+    const rawMaxAge = opts?.maxBlockAgeSec;
+    const effectiveMaxAgeSec =
       typeof rawMaxAge === "number" && Number.isFinite(rawMaxAge) && rawMaxAge > 0
-        ? nowSecBig <= ts + BigInt(Math.floor(rawMaxAge))
-        : true;
+        ? Math.max(1, Math.floor(rawMaxAge))
+        : DEFAULT_MAX_BLOCK_AGE_SECONDS;
+    const isFresh = nowSecBig <= ts + BigInt(effectiveMaxAgeSec);
 
     return {
       blockNumberHex: numHex as `0x${string}`,
@@ -544,7 +546,7 @@ export async function readBaseLatestBlockTimestampSec(options?: {
   rawFetch?: FetchLike;
   maxBlockAgeSec?: number;
 }): Promise<number | null> {
-  const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const rpcs = (options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS).slice(0, 5);
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
 
@@ -574,21 +576,28 @@ export async function readBaseUsdcAuthorizationState(
 ): Promise<boolean | null> {
   const cleanAddr = authorizer.trim().toLowerCase().replace(/^0x/, "");
   const cleanNonce = nonceHex.trim().toLowerCase().replace(/^0x/, "");
-  if (!/^[0-9a-f]{40}$/.test(cleanAddr) || !/^[0-9a-f]{64}$/.test(cleanNonce)) {
+  if (
+    !/^[0-9a-f]{40}$/.test(cleanAddr) ||
+    /^0{40}$/.test(cleanAddr) ||
+    !/^[0-9a-f]{64}$/.test(cleanNonce)
+  ) {
     return null;
   }
 
-  const explicitTag = options?.blockTag?.trim();
-  const isPinnedHexBlock = Boolean(explicitTag && /^0x[0-9a-fA-F]+$/.test(explicitTag));
+  const explicitTag = options?.blockTag?.trim() || "latest";
+  const isPinnedHexBlock = /^0x[0-9a-fA-F]+$/.test(explicitTag);
+  if (!isPinnedHexBlock && explicitTag !== "latest") {
+    return null;
+  }
   const data = `${AUTHORIZATION_STATE_SELECTOR}${cleanAddr.padStart(64, "0")}${cleanNonce}`;
-  const rpcs = options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const rpcs = (options?.rpcUrls ?? DEFAULT_BASE_RPC_URLS).slice(0, 5);
   const f = (options?.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
 
   for (const rpcUrl of rpcs) {
     try {
-      let effectiveBlockTag = explicitTag ?? "latest";
-      if (!isPinnedHexBlock && effectiveBlockTag === "latest") {
+      let effectiveBlockTag = explicitTag;
+      if (!isPinnedHexBlock) {
         const meta = await readBaseLatestBlockMeta(rpcUrl, f, {
           maxBlockAgeSec: options?.maxBlockAgeSec,
           nowSec,
@@ -613,8 +622,9 @@ export async function readBaseUsdcAuthorizationState(
       if (json?.error || typeof json?.result !== "string") continue;
       if (!/^0x0{63}[01]$/i.test(json.result)) continue;
       return json.result.endsWith("1");
-    } catch {
-      // try next RPC
+    } catch (err) {
+      recordSdkDiagnostic("rpc_auth_state_call_failed", err);
+      continue;
     }
   }
   return null;
@@ -679,7 +689,7 @@ export async function reconcileBaseUsdcAuthorization(params: {
   const unlockAtTimestampSec =
     unlockAtBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(unlockAtBig) : Number.MAX_SAFE_INTEGER;
 
-  const rpcs = params.rpcUrls ?? DEFAULT_BASE_RPC_URLS;
+  const rpcs = (params.rpcUrls ?? DEFAULT_BASE_RPC_URLS).slice(0, 5);
   const f = (params.rawFetch ?? globalThis.fetch.bind(globalThis)) as FetchLike;
   const nowSecBig = BigInt(Math.floor(Date.now() / 1000));
   let bestFreshPendingTimestampSec: number | null = null;

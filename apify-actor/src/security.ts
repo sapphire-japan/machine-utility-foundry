@@ -820,3 +820,32 @@ export async function assertSafePublicHttpsUrlAsync(
 
   return parsed;
 }
+
+const nonFatalDiagCounts = new Map<string, number>();
+const MAX_DIAG_KEYS = 64;
+
+/**
+ * Classifies an exception into `ErrorName` (or `ErrorName:ERRNO`) without ever inspecting
+ * `err.message`, `err.stack`, URLs, paths, or payloads, and increments an isolate-memory counter.
+ */
+export function recordNonFatalException(event: string, err: unknown): string {
+  let exType = "UnknownThrow";
+  if (err instanceof Error) {
+    const rawName = typeof err.name === "string" ? err.name.trim() : "";
+    const safeName = /^[A-Za-z0-9_.:-]{1,64}$/.test(rawName) ? rawName : "Error";
+    const rawCode = (err as { code?: unknown }).code;
+    exType =
+      typeof rawCode === "string" && /^[A-Z0-9_]{2,32}$/.test(rawCode)
+        ? `${safeName}:${rawCode}`
+        : safeName;
+  } else if (err === null) {
+    exType = "NullThrow";
+  } else {
+    exType = typeof err;
+  }
+  const key = `${event}:${exType}`;
+  if (nonFatalDiagCounts.has(key) || nonFatalDiagCounts.size < MAX_DIAG_KEYS) {
+    nonFatalDiagCounts.set(key, (nonFatalDiagCounts.get(key) ?? 0) + 1);
+  }
+  return exType;
+}

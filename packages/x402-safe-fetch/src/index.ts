@@ -104,3 +104,10 @@ export {
   type JsonRpcMessage,
   type LocalMcpBridgeOptions,
 } from "./mcpStdioBridge.js";
+
+export {
+  classifyExceptionType,
+  clearSdkDiagnostics,
+  getRecentSdkDiagnostics,
+  type SdkDiagnosticEvent,
+} from "./diagnostics.js";

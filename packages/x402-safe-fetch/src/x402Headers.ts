@@ -1,3 +1,4 @@
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import type {
   ParsedX402Challenge,
   ParsedX402SettleReceipt,
@@ -348,8 +349,9 @@ export async function recoverRecentBaseUsdcTransferTxHash(params: {
         }
         return txHash;
       }
-    } catch {
-      // Try next RPC
+    } catch (err) {
+      recordSdkDiagnostic("rpc_transfer_log_recovery_failed", err);
+      continue;
     }
   }
   return null;

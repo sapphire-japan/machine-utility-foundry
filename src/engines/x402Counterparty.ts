@@ -3,6 +3,7 @@ import {
   readBoundedText,
   PayloadLimitError,
   parseAtomicTokenToUsd,
+  recordNonFatalException,
   signFoundryVerdictDigest,
   type CryptographicVerdictAttestation,
   type SsrfCheckOptions,
@@ -473,8 +474,8 @@ export async function probeX402Counterparty(
       hasWellKnownX402 = true;
       score += 5;
     }
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    recordNonFatalException("well_known_x402_probe_failed", err);
   }
 
   // Latency bonus

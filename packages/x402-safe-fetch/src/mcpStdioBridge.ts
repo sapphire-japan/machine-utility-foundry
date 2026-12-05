@@ -1,4 +1,5 @@
 import { canonicalizeJson, sha256Hex } from "./crypto.js";
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import {
   buildSignedX402HeaderFromDecodedChallenge,
   createBaseUsdcPaymentAdapter,
@@ -255,6 +256,32 @@ function toolResultPayload(data: unknown, isError = false) {
   };
 }
 
+function parseJsonOrKeepText(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function deriveMcpAttemptOutcomeFields(attempt: PaymentAttemptRecord) {
+  if (attempt.state === "RECONCILED_SETTLED") {
+    return {
+      code: "RECONCILED_SETTLED" as const,
+      outcomeState: "RECONCILED_SETTLED" as const,
+      settledOnChain: true as const,
+      doNotRetry: true as const,
+      attempt,
+    };
+  }
+  return {
+    code: "OUTCOME_UNKNOWN" as const,
+    outcomeState: "OUTCOME_UNKNOWN" as const,
+    doNotRetryUntilReconciled: true as const,
+    attempt,
+  };
+}
+
 const LOCAL_EXTRA_TOOLS = [
   {
     name: "foundry_wallet_status",
@@ -413,8 +440,9 @@ export class FoundryLocalMcpBridge {
           return this.cachedRemoteTools;
         }
       }
-    } catch {
+    } catch (err) {
       // Fall back to local tools only if Foundry is temporarily unreachable
+      recordSdkDiagnostic("mcp_remote_tools_fetch_failed", err);
     }
     return [];
   }
@@ -524,7 +552,8 @@ export class FoundryLocalMcpBridge {
         }
         unresolvedCount = unresolved.length;
       } catch (err) {
-        walError = err instanceof Error ? err.message : String(err);
+        const diag = recordSdkDiagnostic("wal_status_reconcile_failed", err);
+        walError = `${diag.event}:${diag.exceptionType}`;
       }
     }
 
@@ -689,8 +718,8 @@ export class FoundryLocalMcpBridge {
                 updatedAtUtc: unknownAttempt.updatedAtUtc,
                 error: unknownAttempt.error,
               });
-            } catch {
-              // ignore
+            } catch (walErr) {
+              recordSdkDiagnostic("wal_update_stream_drop_failed", walErr);
             }
           }
           throw new X402OutcomeUnknownError({
@@ -703,14 +732,9 @@ export class FoundryLocalMcpBridge {
         throw streamErr;
       }
 
-      let parsedBody: unknown = text;
-      try {
-        parsedBody = JSON.parse(text);
-      } catch {
-        // keep text
-      }
+      const parsedBody = parseJsonOrKeepText(text);
 
-      const isPostSignAmbiguous = Boolean(!res.ok && tracked);
+      const isPostSignAmbiguous = Boolean(tracked && tracked.state !== "SETTLED_CONFIRMED");
       return toolResultPayload(
         {
           url: safeUrl.toString(),
@@ -720,30 +744,18 @@ export class FoundryLocalMcpBridge {
             : {}),
           settledUsdEstimate: Number(settledThisCallMicro) / 1e6,
           sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
-          ...(isPostSignAmbiguous
-            ? {
-                outcomeState: "OUTCOME_UNKNOWN",
-                doNotRetryUntilReconciled: true,
-                attempt: tracked,
-              }
-            : {}),
+          ...(isPostSignAmbiguous && tracked ? deriveMcpAttemptOutcomeFields(tracked) : {}),
           data: parsedBody,
         },
         !res.ok,
       );
     } catch (err) {
       if (err instanceof X402OutcomeUnknownError) {
-        const isReconciledSettled = err.attempt.state === "RECONCILED_SETTLED";
         return toolResultPayload(
           {
             url: safeUrl.toString(),
             blockedOrFailed: true,
-            code: isReconciledSettled ? "RECONCILED_SETTLED" : err.code,
-            outcomeState: isReconciledSettled ? "RECONCILED_SETTLED" : "OUTCOME_UNKNOWN",
-            ...(isReconciledSettled
-              ? { settledOnChain: true, doNotRetry: true }
-              : { doNotRetryUntilReconciled: true }),
-            attempt: err.attempt,
+            ...deriveMcpAttemptOutcomeFields(err.attempt),
             error: err.message,
             signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
             sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
@@ -791,8 +803,8 @@ export class FoundryLocalMcpBridge {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return { ok: true, json: parsed as T };
       }
-    } catch {
-      // Fall through to structured HTTP error below
+    } catch (err) {
+      recordSdkDiagnostic("mcp_remote_non_json_response", err);
     }
     const recoveryToken = res.headers.get("X-Settlement-Recovery-Token");
     return {
@@ -925,11 +937,7 @@ export class FoundryLocalMcpBridge {
           id,
           toolResultPayload(
             {
-              code: "RECONCILED_SETTLED",
-              outcomeState: "RECONCILED_SETTLED",
-              settledOnChain: true,
-              doNotRetry: true,
-              attempt: recentSettled,
+              ...deriveMcpAttemptOutcomeFields(recentSettled),
               error: `Blocked duplicate paid MCP retry: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain; automatic retry paused during cooldown to prevent double payment`,
             },
             true,
@@ -987,11 +995,7 @@ export class FoundryLocalMcpBridge {
               id,
               toolResultPayload(
                 {
-                  code: "RECONCILED_SETTLED",
-                  outcomeState: "RECONCILED_SETTLED",
-                  settledOnChain: true,
-                  doNotRetry: true,
-                  attempt: settledRecord,
+                  ...deriveMcpAttemptOutcomeFields(settledRecord),
                   error: `Blocked duplicate paid MCP retry: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
                 },
                 true,
@@ -1004,10 +1008,7 @@ export class FoundryLocalMcpBridge {
           id,
           toolResultPayload(
             {
-              code: "OUTCOME_UNKNOWN",
-              outcomeState: "OUTCOME_UNKNOWN",
-              doNotRetryUntilReconciled: true,
-              attempt: dup,
+              ...deriveMcpAttemptOutcomeFields(dup),
               error: `Blocked duplicate paid MCP retry: unresolved attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
             },
             true,
@@ -1111,8 +1112,8 @@ export class FoundryLocalMcpBridge {
             updatedAtUtc: unknownRecord.updatedAtUtc,
             error: errMsg,
           });
-        } catch {
-          // preserve original network error
+        } catch (walErr) {
+          recordSdkDiagnostic("wal_update_mcp_drop_failed", walErr);
         }
       }
       throw new X402OutcomeUnknownError({
@@ -1141,8 +1142,8 @@ export class FoundryLocalMcpBridge {
             httpStatus: paidRes.status,
             ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
           });
-        } catch {
-          // ignore
+        } catch (walErr) {
+          recordSdkDiagnostic("wal_update_mcp_non_json_failed", walErr);
         }
       }
       return rpcOk(
@@ -1150,10 +1151,7 @@ export class FoundryLocalMcpBridge {
         toolResultPayload(
           {
             ...(paidParsed.payload.structuredContent as Record<string, unknown> | undefined),
-            code: "OUTCOME_UNKNOWN",
-            outcomeState: "OUTCOME_UNKNOWN",
-            doNotRetryUntilReconciled: true,
-            attempt: unknownRecord,
+            ...deriveMcpAttemptOutcomeFields(unknownRecord),
           },
           true,
         ),
@@ -1189,8 +1187,11 @@ export class FoundryLocalMcpBridge {
           ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
           ...(errDetail && nextState === "OUTCOME_UNKNOWN" ? { error: errDetail } : {}),
         });
-      } catch {
-        // ignore
+      } catch (walErr) {
+        recordSdkDiagnostic(
+          isConfirmedSuccess ? "wal_update_mcp_settled_failed" : "wal_update_mcp_ambiguous_failed",
+          walErr,
+        );
       }
     }
 
@@ -1199,10 +1200,7 @@ export class FoundryLocalMcpBridge {
         id,
         toolResultPayload(
           {
-            code: "OUTCOME_UNKNOWN",
-            outcomeState: "OUTCOME_UNKNOWN",
-            doNotRetryUntilReconciled: true,
-            attempt: finalRecord,
+            ...deriveMcpAttemptOutcomeFields(finalRecord),
             error: paidJson.error.message,
             rpcErrorCode: paidJson.error.code,
           },
@@ -1220,10 +1218,7 @@ export class FoundryLocalMcpBridge {
         isError: true,
         structuredContent: {
           ...existingSc,
-          code: "OUTCOME_UNKNOWN",
-          outcomeState: "OUTCOME_UNKNOWN",
-          doNotRetryUntilReconciled: true,
-          attempt: finalRecord,
+          ...deriveMcpAttemptOutcomeFields(finalRecord),
         },
       });
     }
@@ -1303,10 +1298,7 @@ export class FoundryLocalMcpBridge {
               msg.id,
               toolResultPayload(
                 {
-                  code: err.code,
-                  outcomeState: "OUTCOME_UNKNOWN",
-                  doNotRetryUntilReconciled: true,
-                  attempt: err.attempt,
+                  ...deriveMcpAttemptOutcomeFields(err.attempt),
                   error: err.message,
                 },
                 true,

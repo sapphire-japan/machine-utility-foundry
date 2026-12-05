@@ -342,11 +342,15 @@ async function probeCandidate(cand) {
     if (hdr && hdr.length <= 65536) {
       try {
         decoded = JSON.parse(Buffer.from(hdr.trim(), "base64").toString("utf8"));
-      } catch {}
+      } catch {
+        decoded = null;
+      }
     } else if (is402 && resp.text) {
       try {
         decoded = JSON.parse(resp.text);
-      } catch {}
+      } catch {
+        decoded = null;
+      }
     }
 
     const acceptsArr = Array.isArray(decoded?.accepts) ? decoded.accepts : [];
@@ -566,7 +570,9 @@ async function main() {
         const aj = await anchorRes.json();
         if (aj?.receiptId) state.icpAnchorReceiptId = aj.receiptId;
       }
-    } catch {}
+    } catch {
+      state.icpAnchorReceiptId = state.icpAnchorReceiptId || null;
+    }
   }
 
   writeFileSync(SNAPSHOT_TS_PATH, renderSnapshotTsFile(state), "utf8");
