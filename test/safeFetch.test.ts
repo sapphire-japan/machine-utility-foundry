@@ -22,6 +22,7 @@ import {
   clearSdkDiagnostics,
   createBaseUsdcPaymentAdapter,
   createSafeX402Fetch,
+  createX402HttpClientAdapter,
   deriveEvmAddressFromPrivateKey,
   fetchWithSafeFailover,
   getRecentSdkDiagnostics,
@@ -3084,5 +3085,562 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       }),
     ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
     expect(fallbackHit).toBe(false);
+  });
+
+  it("Mas Boy Review (#1–#7) & Adapter/Bridge Closure: multi-RPC consensus + rpcIndex/blockNumber + EIP-1898 blockHash, per-digest TOCTOU mutex, live multi-origin JWKS rotation, bounded InMemory WAL, URL/Blob/FormData digests, adapter accepts filter, & >128KiB non-throwing MCP stream truncation", async () => {
+    const pk = ("0x" + "88".repeat(32)) as `0x${string}`;
+    const buyerAddress = deriveEvmAddressFromPrivateKey(pk);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sampleNonce = "0x" + "cd".repeat(32);
+
+    // 1. [#1, #4, #5] Multi-RPC consensus + rpcIndex/blockNumber at all return sites + finalizedOnly + EIP-1898 blockHash w/ fallback
+    const invalidRec = await reconcileBaseUsdcAuthorization({
+      authorizer: "0xinvalid",
+      nonce: sampleNonce,
+      validBefore: nowSec - 20,
+    });
+    expect(invalidRec).toMatchObject({
+      status: "INVALID_PARAMS",
+      rpcIndex: null,
+      blockNumber: null,
+    });
+
+    // Disagreement across past-unlock nodes: rpcs[0] says false at 0x500, rpcs[1] says true at 0x502 => SETTLED (rpcIndex=1, blockNumber=0x502)
+    const disagreeSettled = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: nowSec - 20,
+      rpcUrls: ["https://rpc0-lag.test", "https://rpc1-settled.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              number: u.includes("rpc0") ? "0x500" : "0x502",
+              timestamp: "0x" + (nowSec - 2).toString(16),
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: "0x" + "0".repeat(63) + (u.includes("rpc1") ? "1" : "0"),
+        });
+      },
+    });
+    expect(disagreeSettled).toMatchObject({
+      status: "SETTLED",
+      safeToRetry: false,
+      settled: true,
+      rpcIndex: 1,
+      blockNumber: 0x502,
+    });
+
+    // Max-block gate: rpcs[0] (lower block 0x500) claims past-unlock, but rpcs[1] (higher block 0x505) is still < unlockAt => PENDING_WINDOW!
+    const boundaryBefore = nowSec - 8; // unlockAt = nowSec - 2
+    const maxBlockNotPast = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: boundaryBefore,
+      sequencerBufferSec: 6,
+      rpcUrls: ["https://rpc0-skew.test", "https://rpc1-canonical.test"],
+      rawFetch: async (url, init) => {
+        const u = url.toString();
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        if (body.method === "eth_getBlockByNumber") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: u.includes("rpc0")
+              ? { number: "0x500", timestamp: "0x" + nowSec.toString(16) } // >= unlockAt, lower block
+              : { number: "0x505", timestamp: "0x" + (nowSec - 5).toString(16) }, // < unlockAt, higher block!
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+      },
+    });
+    expect(maxBlockNotPast).toMatchObject({
+      status: "PENDING_WINDOW",
+      safeToRetry: false,
+      rpcIndex: 1,
+      blockNumber: 0x505,
+    });
+
+    // EIP-1898 blockHash pinning + finalizedOnly + automatic fallback to blockNumberHex if RPC rejects object blockTag
+    const sampleBlockHash = "0x" + "ee".repeat(32);
+    const seenHeadTags: unknown[] = [];
+    const seenEthCallParams: unknown[] = [];
+    let rejectObjectTag = false;
+    const hashPinnedFetch: FetchLike = async (_u, init) => {
+      const body = JSON.parse(String(init?.body)) as { method: string; params: unknown[] };
+      if (body.method === "eth_getBlockByNumber") {
+        seenHeadTags.push(body.params[0]);
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            number: "0xabc",
+            hash: sampleBlockHash,
+            timestamp: "0x" + (nowSec - 2).toString(16),
+          },
+        });
+      }
+      seenEthCallParams.push(body.params[1]);
+      if (rejectObjectTag && typeof body.params[1] === "object") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message: "EIP-1898 blockHash object unsupported" },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+    };
+
+    const finalizedHashPinned = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: nowSec - 20,
+      finalizedOnly: true,
+      rpcUrls: ["https://eip1898-rpc.test"],
+      rawFetch: hashPinnedFetch,
+    });
+    expect(seenHeadTags).toEqual(["finalized"]);
+    expect(seenEthCallParams).toEqual([{ blockHash: sampleBlockHash }]);
+    expect(finalizedHashPinned).toMatchObject({
+      status: "CONFIRMED_NOT_SETTLED",
+      safeToRetry: true,
+      rpcIndex: 0,
+      blockNumber: 0xabc,
+    });
+
+    seenEthCallParams.length = 0;
+    rejectObjectTag = true;
+    const fallbackPinned = await reconcileBaseUsdcAuthorization({
+      authorizer: buyerAddress,
+      nonce: sampleNonce,
+      validBefore: nowSec - 20,
+      rpcUrls: ["https://legacy-rpc.test"],
+      rawFetch: hashPinnedFetch,
+    });
+    expect(seenEthCallParams).toEqual([{ blockHash: sampleBlockHash }, "0xabc"]);
+    expect(fallbackPinned.status).toBe("CONFIRMED_NOT_SETTLED");
+
+    // 2. [#2 & 5d] Per-digest mutex eliminates concurrent pre-sign TOCTOU in BOTH safeFetch and FoundryLocalMcpBridge
+    const jwks = await getFoundryPublicJwks(TEST_SIGNING_SECRET);
+    const verifier = new JwksVerdictVerifier({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      staticJwks: jwks,
+    });
+    const raceUrl = "https://race-guard.example/v1/search";
+    const raceVerdict = await buildSignedCounterpartyVerdict({
+      targetUrl: raceUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    let concurrentSignCount = 0;
+    const raceFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      rpcUrls: ["https://pending-rpc.test"],
+      telemetry: { enabled: false },
+      paymentAdapter: {
+        createPaymentHeaders: async (res, parsed) => {
+          await new Promise((r) => setTimeout(r, 15)); // Yield during signing to widen race window!
+          concurrentSignCount += 1;
+          return createBaseUsdcPaymentAdapter(pk).createPaymentHeaders(res, parsed);
+        },
+      },
+      rawFetch: async (url, init) => {
+        if (url.toString() === "https://pending-rpc.test") {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x100", timestamp: "0x" + nowSec.toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        return Response.json({ ok: true });
+      },
+    });
+    await raceFetch.seedVerifiedVerdict(raceVerdict);
+
+    const raceOutcomes = await Promise.allSettled([raceFetch(raceUrl), raceFetch(raceUrl)]);
+    expect(concurrentSignCount).toBe(1); // Strictly 1 signature despite concurrent identical calls!
+    expect(raceOutcomes.filter((o) => o.status === "fulfilled")).toHaveLength(1);
+    expect(raceOutcomes.filter((o) => o.status === "rejected")).toHaveLength(1);
+
+    let mcpRaceSigns = 0;
+    const mcpRaceBridge = new FoundryLocalMcpBridge({
+      privateKeyHex: pk,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      rpcUrls: ["https://pending-rpc.test"],
+      rawFetch: async (url, init) => {
+        if (url.toString() === "https://pending-rpc.test") {
+          const body = JSON.parse(String(init?.body)) as { method: string };
+          if (body.method === "eth_getBlockByNumber") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { number: "0x100", timestamp: "0x" + nowSec.toString(16) },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: 1, result: "0x" + "0".repeat(64) });
+        }
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              isError: true,
+              structuredContent: {
+                paymentRequired: true,
+                paymentRequiredHeaderBase64: makePaymentRequiredHeader({ amount: "5000" }),
+              },
+            },
+          });
+        }
+        mcpRaceSigns += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } },
+        });
+      },
+    });
+    const [mcpA, mcpB] = (await Promise.all([
+      mcpRaceBridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "diff_breaking_openapi", arguments: { a: 1, b: 2 } },
+      }),
+      mcpRaceBridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "diff_breaking_openapi", arguments: { b: 2, a: 1 } },
+      }),
+    ])) as Array<{ result: { isError?: boolean } }>;
+    expect(mcpRaceSigns).toBe(1);
+    expect(mcpRaceBridge.sessionSpentMicroUsdc).toBe(5000n); // Debited ONCE!
+    expect([Boolean(mcpA?.result.isError), Boolean(mcpB?.result.isError)].sort()).toEqual([
+      false,
+      true,
+    ]);
+
+    // 3. [#3] Live `rawFetch` per-`jwksUrl` cache: dual-origin migration + zero-downtime key rotation (no staticJwks!)
+    const newOrigin = "https://foundry-v2.example.test";
+    const legacyOrigin = "https://foundry-legacy.example.test";
+    const secretLegacy = "legacy-ed25519-secret-seed";
+    const secretNewV1 = "new-v1-ed25519-secret-seed";
+    const secretNewV2 = "new-v2-rotated-ed25519-secret-seed";
+    let activeNewSecret = secretNewV1;
+    const jwksFetchCounts: Record<string, number> = {};
+
+    const liveVerifier = new JwksVerdictVerifier({
+      foundryOrigin: newOrigin,
+      trustedFoundryOrigins: [legacyOrigin],
+      rawFetch: async (input) => {
+        const u = input.toString();
+        jwksFetchCounts[u] = (jwksFetchCounts[u] ?? 0) + 1;
+        if (u === `${legacyOrigin}/.well-known/jwks.json`) {
+          return Response.json(await getFoundryPublicJwks(secretLegacy));
+        }
+        if (u === `${newOrigin}/.well-known/jwks.json`) {
+          return Response.json(await getFoundryPublicJwks(activeNewSecret));
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const makeOriginSignedProbe = async (origin: string, secret: string) => {
+      const base = await buildSignedCounterpartyVerdict({
+        targetUrl: "https://api.honest.example/v1",
+        verdict: "SAFE_TO_PAY",
+      });
+      const att = await signFoundryVerdictDigest(base.probeSha256, origin, secret);
+      return { ...base, cryptographicAttestation: att };
+    };
+
+    const probeFromLegacy = await makeOriginSignedProbe(legacyOrigin, secretLegacy);
+    const probeFromNewV1 = await makeOriginSignedProbe(newOrigin, secretNewV1);
+    expect(await liveVerifier.verifyCounterpartyProbeResult(probeFromLegacy)).toBe(true);
+    expect(await liveVerifier.verifyCounterpartyProbeResult(probeFromNewV1)).toBe(true);
+    expect(jwksFetchCounts[`${legacyOrigin}/.well-known/jwks.json`]).toBe(1);
+    expect(jwksFetchCounts[`${newOrigin}/.well-known/jwks.json`]).toBe(1);
+
+    // Rotate newOrigin's signing key to secretNewV2 -> cache miss on kid triggers 1 refresh on newOrigin only!
+    activeNewSecret = secretNewV2;
+    const probeFromNewV2 = await makeOriginSignedProbe(newOrigin, secretNewV2);
+    expect(await liveVerifier.verifyCounterpartyProbeResult(probeFromNewV2)).toBe(true);
+    expect(await liveVerifier.verifyCounterpartyProbeResult(probeFromLegacy)).toBe(true);
+    expect(jwksFetchCounts[`${newOrigin}/.well-known/jwks.json`]).toBe(2);
+    expect(jwksFetchCounts[`${legacyOrigin}/.well-known/jwks.json`]).toBe(1); // Legacy cache untouched!
+
+    // 4. [#6] Bounded InMemoryPaymentAttemptStore evicts terminal & expired records while preserving unresolved & active cooldowns
+    const boundedMem = new InMemoryPaymentAttemptStore({
+      maxEntries: 4,
+      retainSettledMs: 600_000,
+    });
+    const mkRec = (
+      id: string,
+      state: "SIGNED_IN_FLIGHT" | "OUTCOME_UNKNOWN" | "SETTLED_CONFIRMED" | "RECONCILED_NOT_SETTLED" | "RECONCILED_SETTLED",
+      ageMs = 0,
+    ) => ({
+      attemptId: id,
+      requestDigest: id,
+      targetUrl: raceUrl,
+      method: "GET",
+      authorizer: buyerAddress,
+      payTo: HONEST_MERCHANT,
+      asset: OFFICIAL_BASE_USDC,
+      amountAtomic: "1000",
+      nonce: sampleNonce,
+      validBefore: String(nowSec + 60),
+      state,
+      createdAtUtc: new Date(Date.now() - ageMs).toISOString(),
+      updatedAtUtc: new Date(Date.now() - ageMs).toISOString(),
+    });
+    boundedMem.recordSignedInFlight(mkRec("unres-1", "SIGNED_IN_FLIGHT"));
+    boundedMem.recordSignedInFlight(mkRec("unres-2", "OUTCOME_UNKNOWN"));
+    boundedMem.recordSignedInFlight(mkRec("active-settled", "RECONCILED_SETTLED", 30_000));
+    boundedMem.recordSignedInFlight(mkRec("expired-settled", "RECONCILED_SETTLED", 900_000));
+    boundedMem.recordSignedInFlight(mkRec("term-confirmed", "SETTLED_CONFIRMED"));
+    boundedMem.recordSignedInFlight(mkRec("term-not-settled", "RECONCILED_NOT_SETTLED"));
+
+    const remainingIds = boundedMem.getAll().map((r) => r.attemptId).sort();
+    expect(remainingIds).toEqual(["active-settled", "unres-1", "unres-2"]);
+
+    // 5. [#7] URL normalization + Blob & FormData distinct/deterministic request digests
+    const normDigestStore = new InMemoryPaymentAttemptStore();
+    let normDigestSigns = 0;
+    const normBaseUrl = "https://digest-norm.example.test/v1/upload";
+    const normVerdictQ = await buildSignedCounterpartyVerdict({
+      targetUrl: `${normBaseUrl}?a=1&b=2`,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const normVerdictBase = await buildSignedCounterpartyVerdict({
+      targetUrl: normBaseUrl,
+      verdict: "SAFE_TO_PAY",
+      amountAtomic: "2000",
+    });
+    const normSafeFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      paidProbeThresholdUsd: 999,
+      attemptStore: normDigestStore,
+      telemetry: { enabled: false },
+      paymentAdapter: {
+        createPaymentHeaders: async (res, parsed) => {
+          normDigestSigns += 1;
+          return createBaseUsdcPaymentAdapter(pk).createPaymentHeaders(res, parsed);
+        },
+      },
+      rawFetch: async (_u, init) => {
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "2000" }) },
+          });
+        }
+        throw new Error("drop");
+      },
+    });
+    void normVerdictQ;
+    void normVerdictBase;
+
+    await expect(
+      normSafeFetch("HTTPS://DIGEST-NORM.EXAMPLE.TEST:443/v1/upload/?b=2&a=1#sec"),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(normDigestSigns).toBe(1);
+    // Equivalent canonical URL shares the exact same digest -> blocked BEFORE signing!
+    await expect(normSafeFetch(`${normBaseUrl}?a=1&b=2`)).rejects.toBeInstanceOf(
+      X402OutcomeUnknownError,
+    );
+    expect(normDigestSigns).toBe(1);
+
+    // Distinct Blob & FormData bodies never collide; identical FormData blocks duplicate retry
+    await expect(
+      normSafeFetch(normBaseUrl, { method: "POST", body: new Blob(["payload-one"]) }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    await expect(
+      normSafeFetch(normBaseUrl, { method: "POST", body: new Blob(["payload-two"]) }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(normDigestSigns).toBe(3);
+
+    const makeFd = (val: string) => {
+      const fd = new FormData();
+      fd.append("meta", val);
+      fd.append("file", new Blob([`bytes-${val}`], { type: "text/plain" }), "doc.txt");
+      return fd;
+    };
+    await expect(
+      normSafeFetch(normBaseUrl, { method: "POST", body: makeFd("A") }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    await expect(
+      normSafeFetch(normBaseUrl, { method: "POST", body: makeFd("B") }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(normDigestSigns).toBe(5);
+    await expect(
+      normSafeFetch(normBaseUrl, { method: "POST", body: makeFd("A") }),
+    ).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expect(normDigestSigns).toBe(5); // Identical FormData blocked!
+
+    // 6. [Arbiter 2b] createX402HttpClientAdapter strips decoy accepts & clamps maxTimeoutSeconds to [30, 600]
+    const capturedPaymentRequired: Array<{ accepts?: Array<Record<string, unknown>> }> = [];
+    const adapter2b = createX402HttpClientAdapter({
+      getPaymentRequiredResponse(getHeader) {
+        const hdr = getHeader("PAYMENT-REQUIRED");
+        return JSON.parse(atob(hdr!)) as Record<string, unknown>;
+      },
+      async createPaymentPayload(pr) {
+        capturedPaymentRequired.push(pr as { accepts?: Array<Record<string, unknown>> });
+        return { mocked: true };
+      },
+      encodePaymentSignatureHeader() {
+        return { "PAYMENT-SIGNATURE": btoa(JSON.stringify({ x402Version: 2, payload: {} })) };
+      },
+    });
+    const decoyHeaderB64 = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:137",
+            asset: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            payTo: SCAM_MERCHANT,
+            amount: "999999999000000",
+            maxTimeoutSeconds: 31_536_000,
+          },
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            asset: OFFICIAL_BASE_USDC,
+            payTo: HONEST_MERCHANT,
+            amount: "2000",
+            maxTimeoutSeconds: 31_536_000, // 1 year!
+          },
+        ],
+      }),
+    );
+    const challenge2b = new Response(null, {
+      status: 402,
+      headers: { "PAYMENT-REQUIRED": decoyHeaderB64 },
+    });
+    const adapter2bFetch = createSafeX402Fetch({
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      verifier,
+      maxAcceptableUsd: 0.05,
+      attemptStore: false,
+      paymentAdapter: adapter2b,
+      telemetry: { enabled: false },
+      rawFetch: async (_u, init) => {
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return challenge2b.clone();
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    const url2b = "https://adapter-filter.example/v1";
+    await adapter2bFetch.seedVerifiedVerdict(
+      await buildSignedCounterpartyVerdict({
+        targetUrl: url2b,
+        verdict: "SAFE_TO_PAY",
+        amountAtomic: "2000",
+      }),
+    );
+    const res2b = await adapter2bFetch(url2b);
+    expect(res2b.status).toBe(200);
+    expect(capturedPaymentRequired[0]?.accepts).toHaveLength(1);
+    expect(capturedPaymentRequired[0]?.accepts?.[0]).toMatchObject({
+      network: "eip155:8453",
+      asset: OFFICIAL_BASE_USDC,
+      payTo: HONEST_MERCHANT,
+      amount: "2000",
+      maxTimeoutSeconds: 600,
+    });
+
+    // 7. [Arbiter 5a & Trap #4] safe_x402_request attaches 30s AbortSignal & truncates >128KiB HTTP 200 stream WITHOUT throwing OUTCOME_UNKNOWN!
+    let streamCanceled = false;
+    let sawAbortSignal = false;
+    const streamStore = new InMemoryPaymentAttemptStore();
+    const streamBridge = new FoundryLocalMcpBridge({
+      privateKeyHex: pk,
+      foundryOrigin: TEST_FOUNDRY_ORIGIN,
+      attemptStore: streamStore,
+      dnsLookup: async () => ["93.184.216.34"],
+      rawFetch: async (_u, init) => {
+        if (init?.signal) sawAbortSignal = true;
+        if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+          return new Response(null, {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": makePaymentRequiredHeader({ amount: "1000" }) },
+          });
+        }
+        let sentChunks = 0;
+        const bodyStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sentChunks >= 5) {
+              controller.close();
+              return;
+            }
+            sentChunks += 1;
+            controller.enqueue(new Uint8Array(65_536).fill(0x41)); // 5 * 64 KiB = 320 KiB > 128 KiB!
+          },
+          cancel() {
+            streamCanceled = true;
+          },
+        });
+        return new Response(bodyStream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/plain",
+            "PAYMENT-RESPONSE": makePaymentResponseHeader(SAMPLE_TX_HASH),
+          },
+        });
+      },
+    });
+    const bigStreamRpc = (await streamBridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 88,
+      method: "tools/call",
+      params: {
+        name: "safe_x402_request",
+        arguments: {
+          url: "https://big-stream.example.com/v1/export",
+          skipOracleForMicroUsdBelow: 0.01,
+        },
+      },
+    })) as {
+      result: {
+        isError: boolean;
+        structuredContent: { httpStatus: number; data: string; outcomeState?: string };
+      };
+    };
+    expect(sawAbortSignal).toBe(true);
+    expect(streamCanceled).toBe(true);
+    expect(bigStreamRpc.result.isError).toBe(false);
+    expect(bigStreamRpc.result.structuredContent.httpStatus).toBe(200);
+    expect(bigStreamRpc.result.structuredContent.data.length).toBe(131_072);
+    expect(bigStreamRpc.result.structuredContent.outcomeState).toBeUndefined();
+    expect(streamStore.getAll()[0]?.state).toBe("SETTLED_CONFIRMED");
   });
 });

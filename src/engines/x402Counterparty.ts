@@ -512,8 +512,16 @@ export async function probeX402Counterparty(
     if (historical.postPaymentFailureCount > 0) {
       const established =
         historical.verifiedPaidSuccessCount >= 1 ||
-        (historical.uniquePayers30d !== null && historical.uniquePayers30d >= 10);
-      const paidTotal = historical.verifiedPaidSuccessCount + historical.postPaymentFailureCount;
+        (!historical.washTradeSuspected &&
+          historical.uniquePayers30d !== null &&
+          historical.uniquePayers30d >= 10);
+      const organicBaseline =
+        !historical.washTradeSuspected && historical.uniquePayers30d !== null
+          ? historical.uniquePayers30d
+          : 0;
+      const paidTotal =
+        Math.max(historical.verifiedPaidSuccessCount, organicBaseline) +
+        historical.postPaymentFailureCount;
       const failRate = historical.postPaymentFailureCount / paidTotal;
       const isHardFraud =
         (!established && historical.postPaymentFailureCount >= 1) ||

@@ -425,6 +425,8 @@ export interface BaseUsdcReconciliationResult {
   settled: boolean | null;
   latestBlockTimestampSec: number | null;
   unlockAtTimestampSec: number;
+  rpcIndex: number | null;
+  blockNumber: number | null;
 }
 
 export class X402OutcomeUnknownError extends Error {

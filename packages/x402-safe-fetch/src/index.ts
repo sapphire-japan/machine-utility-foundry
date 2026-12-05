@@ -94,7 +94,10 @@ export {
 export {
   FileWriteAheadPaymentStore,
   InMemoryPaymentAttemptStore,
+  createKeyedMutex,
   type FileWriteAheadStoreOptions,
+  type InMemoryAttemptStoreOptions,
+  type KeyedMutex,
 } from "./walStore.js";
 
 export {

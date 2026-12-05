@@ -25,6 +25,8 @@ export interface EndpointReputationRecord {
   washTradeSuspected?: boolean;
   verifiedPaidSuccessCount?: number;
   postPaymentFailureCount?: number;
+  recentFeedbackPayers?: string[];
+  feedbackInserted?: boolean;
   consecutiveFailures: number;
   firstSeenUtc: string;
   lastSeenUtc: string;
@@ -50,6 +52,8 @@ export interface ReputationSnapshot {
   snapshotSha256: string;
   icpAnchorReceiptId: string | null;
   feedCursors?: { cdpOffset: number; payaiOffset: number };
+  feedbackDayUtc?: string;
+  feedbackWritesToday?: number;
   endpoints: Record<string, EndpointReputationRecord>;
   wallets: Record<string, WalletReputationRecord>;
 }

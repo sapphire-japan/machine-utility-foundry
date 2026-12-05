@@ -1713,9 +1713,11 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     );
 
     vi.restoreAllMocks();
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    let scamUrlProbeCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === scamUrl) {
+        scamUrlProbeCount += 1;
         const h = btoa(
           JSON.stringify({
             x402Version: 2,
@@ -1724,6 +1726,13 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
         );
         return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
       }
+      const rpcBody = init?.body ? (JSON.parse(String(init.body)) as { method?: string }) : {};
+      if (rpcBody.method === "eth_blockNumber") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 2, result: "0x105" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       // Base RPC eth_getTransactionReceipt mock
       return new Response(
         JSON.stringify({
@@ -1731,6 +1740,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
           id: 1,
           result: {
             status: "0x1",
+            blockNumber: "0x100",
             logs: [
               {
                 address: BASE_USDC,
@@ -1771,6 +1781,8 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       { REPUTATION_KV: mockKv },
     );
     expect(spoofRes.status).toBe(422);
+    // [4b] Spoofed signer rejected BEFORE probing targetUrl!
+    expect(scamUrlProbeCount).toBe(0);
 
     // 7b. Genuine payer signature succeeds and slashes unproven honeypot
     const validPayerSig = await payerAccount.signMessage({ message: feedbackMsg });
@@ -2362,7 +2374,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     const multiLogMerchant = "0x8888888888888888888888888888888888888888";
 
     vi.restoreAllMocks();
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === multiLogUrl) {
         const h = btoa(
@@ -2373,11 +2385,16 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
         );
         return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
       }
+      const rpcBody = init?.body ? (JSON.parse(String(init.body)) as { method?: string }) : {};
+      if (rpcBody.method === "eth_blockNumber") {
+        return Response.json({ jsonrpc: "2.0", id: 2, result: "0x105" });
+      }
       return Response.json({
         jsonrpc: "2.0",
         id: 1,
         result: {
           status: "0x1",
+          blockNumber: "0x100",
           logs: [
             {
               address: BASE_USDC,
@@ -2458,5 +2475,304 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
     expect(victimOkBody.recorded).toBe(true);
     expect(victimOkBody.payerAddress).toBe(victimAcc.address.toLowerCase());
     expect(victimOkBody.settledUsdc).toBe(0.005);
+
+    // 5. [Package B: 4b, 1-B, 1-A, 3a, 3b] Zero-I/O invalid sig, 24h block freshness, 1-vote-per-payer,
+    //    organicBaseline assassination defense, Sybil admission/score cap, 5-tier retention, 3/origin cap, & 40/day quota
+    let rpcOrProbeHits = 0;
+    let currentHeadHex = "0x105";
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      rpcOrProbeHits += 1;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://origin-cap.example.com/")) {
+        const h = btoa(
+          JSON.stringify({
+            x402Version: 2,
+            accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: multiLogMerchant, amount: "1000" }],
+          }),
+        );
+        return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
+      }
+      if (url === "https://established-exa.example.com/search") {
+        const h = btoa(
+          JSON.stringify({
+            x402Version: 2,
+            accepts: [{ network: "eip155:8453", asset: BASE_USDC, payTo: multiLogMerchant, amount: "5000" }],
+            extensions: { bazaar: { info: { input: { method: "POST" } } } },
+          }),
+        );
+        return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": h } });
+      }
+      if (url === "https://established-exa.example.com/.well-known/x402") {
+        return new Response("{}", { status: 200 });
+      }
+      const rpcBody = init?.body ? (JSON.parse(String(init.body)) as { method?: string }) : {};
+      if (rpcBody.method === "eth_blockNumber") {
+        return Response.json({ jsonrpc: "2.0", id: 2, result: currentHeadHex });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          status: "0x1",
+          blockNumber: "0x100",
+          logs: [
+            {
+              address: BASE_USDC,
+              topics: [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x000000000000000000000000" + victimAcc.address.slice(2).toLowerCase(),
+                "0x000000000000000000000000" + multiLogMerchant.slice(2).toLowerCase(),
+              ],
+              data: "0x" + 5000n.toString(16).padStart(64, "0"),
+            },
+          ],
+        },
+      });
+    });
+
+    // [4b] Corrupted ECDSA signature rejected in <0.5ms with ZERO fetch or KV calls
+    const badSigRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: "https://unprobed-victim.example.com/v1",
+          txHash: "0x" + "99".repeat(32),
+          outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: "0x" + "00".repeat(65),
+        }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
+    expect(badSigRes.status).toBe(422);
+    expect(rpcOrProbeHits).toBe(0);
+
+    // [1-A] Same payer wallet submitting a 2nd distinct txHash for `multiLogUrl` is blocked (1 vote per endpoint+payer)
+    const secondTxFromSamePayer = "0x" + "cc".repeat(32);
+    const secondVoteMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: multiLogUrl,
+      txHash: secondTxFromSamePayer,
+      outcome: "DELIVERED_VALID",
+    });
+    const secondVoteSig = await victimAcc.signMessage({ message: secondVoteMsg });
+    const dupPayerRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: multiLogUrl,
+          txHash: secondTxFromSamePayer,
+          outcome: "DELIVERED_VALID",
+          payerSignature: secondVoteSig,
+        }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
+    expect(dupPayerRes.status).toBe(422);
+    expect(((await dupPayerRes.json()) as { reason?: string }).reason).toContain(
+      "already submitted delivery feedback",
+    );
+
+    // [1-B] >24h old transaction receipt (headBlock - receiptBlock > 43,200) is rejected BEFORE probing targetUrl
+    currentHeadHex = "0x" + (0x100n + 50_000n).toString(16);
+    const staleTxHash = "0x" + "dd".repeat(32);
+    const staleUrl = "https://stale-replay-target.example.com/v1";
+    const staleMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: staleUrl,
+      txHash: staleTxHash,
+      outcome: "POST_PAYMENT_FAILURE",
+    });
+    const staleSig = await victimAcc.signMessage({ message: staleMsg });
+    const staleRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: staleUrl,
+          txHash: staleTxHash,
+          outcome: "POST_PAYMENT_FAILURE",
+          payerSignature: staleSig,
+        }),
+      },
+      { REPUTATION_KV: kvMock },
+    );
+    expect(staleRes.status).toBe(422);
+    expect(((await staleRes.json()) as { reason?: string }).reason).toContain("43,200-block");
+
+    // [3b] Max 3 feedback-inserted endpoints per origin + 0 extra KV keys for daily quota
+    currentHeadHex = "0x105";
+    const originKvMap = new Map<string, string>();
+    const originKv = {
+      async get(k: string) {
+        return originKvMap.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        originKvMap.set(k, v);
+      },
+    };
+    for (let i = 1; i <= 4; i++) {
+      const epUrl = `https://origin-cap.example.com/ep-${i}`;
+      const txH = "0x" + i.toString(16).padStart(2, "0").repeat(32);
+      const msg = buildDeliveryFeedbackSigningMessage({
+        targetUrl: epUrl,
+        txHash: txH,
+        outcome: "DELIVERED_VALID",
+      });
+      const sig = await victimAcc.signMessage({ message: msg });
+      const res = await app.request(
+        "https://foundry.test/v1/oracle/delivery-feedback",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            targetUrl: epUrl,
+            txHash: txH,
+            outcome: "DELIVERED_VALID",
+            payerSignature: sig,
+          }),
+        },
+        { REPUTATION_KV: originKv },
+      );
+      if (i <= 3) {
+        expect(res.status).toBe(200);
+      } else {
+        expect(res.status).toBe(422);
+        expect(((await res.json()) as { reason?: string }).reason).toContain("per origin (3)");
+      }
+    }
+    const storedOriginLedger = JSON.parse(originKvMap.get("reputation:ledger:v1")!) as {
+      feedbackDayUtc?: string;
+      feedbackWritesToday?: number;
+    };
+    expect(storedOriginLedger.feedbackWritesToday).toBe(3);
+    // Zero extra quota KV keys (only `reputation:ledger:v1` + the 3 `delivery:tx:*` replay locks)
+    expect(
+      Array.from(originKvMap.keys()).every(
+        (k) => k === "reputation:ledger:v1" || k.startsWith("delivery:tx:"),
+      ),
+    ).toBe(true);
+
+    // Exhausted daily quota (feedbackWritesToday: 40) blocks further writes cleanly with 0 extra KV puts & 0 probes
+    const exhaustedLedgerStr = JSON.stringify({
+      ...storedOriginLedger,
+      feedbackDayUtc: new Date().toISOString().slice(0, 10),
+      feedbackWritesToday: 40,
+    });
+    let quotaPutCalls = 0;
+    const exhaustedKv = {
+      async get(k: string) {
+        return k === "reputation:ledger:v1" ? exhaustedLedgerStr : null;
+      },
+      async put() {
+        quotaPutCalls += 1;
+      },
+    };
+    const hitsBeforeQuota = rpcOrProbeHits;
+    const quotaTx = "0x" + "7a".repeat(32);
+    const quotaMsg = buildDeliveryFeedbackSigningMessage({
+      targetUrl: "https://other-origin.example.com/v1",
+      txHash: quotaTx,
+      outcome: "DELIVERED_VALID",
+    });
+    const quotaSig = await victimAcc.signMessage({ message: quotaMsg });
+    const quotaRes = await app.request(
+      "https://foundry.test/v1/oracle/delivery-feedback",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: "https://other-origin.example.com/v1",
+          txHash: quotaTx,
+          outcome: "DELIVERED_VALID",
+          payerSignature: quotaSig,
+        }),
+      },
+      { REPUTATION_KV: exhaustedKv },
+    );
+    expect(quotaRes.status).toBe(422);
+    expect(quotaPutCalls).toBe(0);
+    expect(rpcOrProbeHits).toBe(hitsBeforeQuota); // Zero RPC or HTTP probe calls when daily quota exhausted!
+    expect(((await quotaRes.json()) as { reason?: string }).reason).toContain("40/day");
+
+    // [1-A & 3a] Organic baseline protects established 100-payer API from 3-vote assassination,
+    //            while feedback-only Sybil (`observations: 1`) cannot enter `recommend`!
+    const assassinationTestSnapshot = {
+      ...seedSnapshot,
+      endpoints: {
+        "https://established-exa.example.com/search": {
+          url: "https://established-exa.example.com/search",
+          origin: "https://established-exa.example.com",
+          method: "POST" as const,
+          payTo: multiLogMerchant,
+          network: "eip155:8453",
+          observations: 10,
+          valid402Count: 10,
+          officialBaseUsdcCount: 10,
+          emaLatencyMs: 120,
+          catalogUsd: 0.005,
+          lastLiveUsd: 0.005,
+          minLiveUsd: 0.005,
+          maxLiveUsd: 0.005,
+          baitAndSwitchCount: 0,
+          settledCalls30d: 450,
+          uniquePayers30d: 100,
+          washTradeSuspected: false,
+          verifiedPaidSuccessCount: 0,
+          postPaymentFailureCount: 3, // 3 Sybil slash votes vs 100 organic payers -> 3/103 < 50%!
+          consecutiveFailures: 0,
+          firstSeenUtc: "2026-12-01T00:00:00.000Z",
+          lastSeenUtc: "2026-12-01T00:00:00.000Z",
+        },
+        "https://sybil-feedback-only.example.com/search": {
+          url: "https://sybil-feedback-only.example.com/search",
+          origin: "https://sybil-feedback-only.example.com",
+          method: "POST" as const,
+          payTo: multiLogMerchant,
+          network: "eip155:8453",
+          observations: 1, // Feedback-inserted only (not crawled >=2 times, uniquePayers30d null)
+          valid402Count: 1,
+          officialBaseUsdcCount: 1,
+          emaLatencyMs: 90,
+          catalogUsd: 0.001,
+          lastLiveUsd: 0.001,
+          minLiveUsd: 0.001,
+          maxLiveUsd: 0.001,
+          baitAndSwitchCount: 0,
+          verifiedPaidSuccessCount: 5,
+          postPaymentFailureCount: 0,
+          consecutiveFailures: 0,
+          firstSeenUtc: "2026-12-01T00:00:00.000Z",
+          lastSeenUtc: "2026-12-01T00:00:00.000Z",
+        },
+      },
+    };
+    const exaProbe = await probeX402Counterparty(
+      { targetUrl: "https://established-exa.example.com/search" },
+      { snapshotOverride: assassinationTestSnapshot, dnsLookup: async () => ["93.184.216.34"] },
+    );
+    expect(exaProbe.verdict).not.toBe("DO_NOT_PAY");
+    expect(exaProbe.findings.map((f) => f.code)).toContain("POST_SETTLEMENT_DELIVERY_DEGRADATION");
+
+    const recCheck = await app.request(
+      "https://foundry.test/v1/x402/recommend-preview?need=sybil+feedback+search",
+      { method: "GET" },
+      {
+        REPUTATION_KV: {
+          async get() {
+            return JSON.stringify(assassinationTestSnapshot);
+          },
+          async put() {
+            return;
+          },
+        },
+      },
+    );
+    expect(recCheck.status).toBe(200);
+    const recPreviewJson = (await recCheck.json()) as { topPreview: { hostHint: string } | null };
+    expect(recPreviewJson.topPreview?.hostHint).not.toBe("s***y.com");
   });
 });

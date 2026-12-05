@@ -1,3 +1,4 @@
+import { clampAuthorizationTimeoutSeconds } from "./evmSigner.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import type {
   ParsedX402Challenge,
@@ -249,15 +250,87 @@ export interface X402HttpClientLike {
   encodePaymentSignatureHeader(paymentPayload: unknown): Record<string, string>;
 }
 
+function encodeUtf8ToBase64(jsonStr: string): string {
+  const bytes = new TextEncoder().encode(jsonStr);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin);
+}
+
 export function createX402HttpClientAdapter(
   httpClient: X402HttpClientLike,
   options?: { signMessage?: (message: string) => Promise<string> },
 ): X402PaymentAdapter {
   return {
     async createPaymentHeaders(challengeResponse, parsedChallenge) {
+      if (
+        !parsedChallenge.network ||
+        !parsedChallenge.asset ||
+        !parsedChallenge.payTo ||
+        !parsedChallenge.amountAtomic
+      ) {
+        throw new Error("Incomplete x402 challenge parameters for adapter signing");
+      }
+
+      const rawAccepts = Array.isArray(parsedChallenge.rawDecoded.accepts)
+        ? (parsedChallenge.rawDecoded.accepts.filter(
+            (x) => x && typeof x === "object" && !Array.isArray(x),
+          ) as Array<Record<string, unknown>>)
+        : [];
+      const lc = (v: unknown) => String(v ?? "").trim().toLowerCase();
+      const wantNet = lc(parsedChallenge.network);
+      const wantAsset = lc(parsedChallenge.asset);
+      const wantPayTo = lc(parsedChallenge.payTo);
+      const wantAmt = String(parsedChallenge.amountAtomic).trim();
+
+      const matched = rawAccepts.find(
+        (a) =>
+          lc(a.network) === wantNet &&
+          lc(a.asset) === wantAsset &&
+          lc(a.payTo) === wantPayTo &&
+          String(a.amount ?? a.maxAmountRequired ?? "").trim() === wantAmt,
+      ) ?? {
+        scheme: "exact",
+        network: parsedChallenge.network,
+        asset: parsedChallenge.asset,
+        payTo: parsedChallenge.payTo,
+        amount: wantAmt,
+      };
+
+      const clampedTimeout = clampAuthorizationTimeoutSeconds(matched.maxTimeoutSeconds);
+      const lockedAccept: Record<string, unknown> = {
+        ...matched,
+        network: parsedChallenge.network,
+        asset: parsedChallenge.asset,
+        payTo: parsedChallenge.payTo,
+        maxTimeoutSeconds: clampedTimeout,
+        ...("maxAmountRequired" in matched && !("amount" in matched)
+          ? { maxAmountRequired: wantAmt }
+          : "maxAmountRequired" in matched
+            ? { amount: wantAmt, maxAmountRequired: wantAmt }
+            : { amount: wantAmt }),
+      };
+
+      const sanitizedDecoded: Record<string, unknown> = {
+        ...parsedChallenge.rawDecoded,
+        accepts: [lockedAccept],
+      };
+
+      const sanitizedHeaderB64 =
+        parsedChallenge.headerSource === "payment-required"
+          ? encodeUtf8ToBase64(JSON.stringify(sanitizedDecoded))
+          : null;
+
       const paymentRequired = httpClient.getPaymentRequiredResponse(
-        (name) => challengeResponse.headers.get(name),
-        parsedChallenge.headerSource === "body-v1" ? parsedChallenge.rawDecoded : undefined,
+        (name) => {
+          if (name.toLowerCase() === "payment-required") {
+            return sanitizedHeaderB64;
+          }
+          return challengeResponse.headers.get(name);
+        },
+        parsedChallenge.headerSource === "body-v1" ? sanitizedDecoded : undefined,
       );
       const payload = await httpClient.createPaymentPayload(paymentRequired);
       return httpClient.encodePaymentSignatureHeader(payload);

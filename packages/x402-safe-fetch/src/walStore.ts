@@ -1,14 +1,109 @@
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 
+export interface KeyedMutex {
+  runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T>;
+}
+
 /**
- * In-memory `PaymentAttemptStore` safe for Cloudflare Workers, browsers, and tests.
+ * Per-key FIFO async mutex (`Map<string, Promise<void>>`) that serializes critical sections
+ * sharing a `requestDigest` and automatically deletes map entries once idle.
+ */
+export function createKeyedMutex(): KeyedMutex {
+  const locks = new Map<string, Promise<void>>();
+  return {
+    async runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+      const prev = locks.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = prev.then(() => gate);
+      locks.set(key, tail);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (locks.get(key) === tail) {
+          locks.delete(key);
+        }
+      }
+    },
+  };
+}
+
+export interface InMemoryAttemptStoreOptions {
+  /** Maximum retained entries before pruning terminal resolved records (default: 500). */
+  maxEntries?: number;
+  /** Retention window in ms for RECONCILED_SETTLED cooldown records during pruning (default: 600_000). */
+  retainSettledMs?: number;
+}
+
+const DEFAULT_MAX_IN_MEMORY_ENTRIES = 500;
+const COMPACT_RETAIN_SETTLED_MS = 10 * 60 * 1000;
+
+/**
+ * Bounded in-memory `PaymentAttemptStore` safe for Cloudflare Workers, browsers, and long-lived processes.
+ * Prunes terminal resolved records (`SETTLED_CONFIRMED`, `RECONCILED_NOT_SETTLED`, and `RECONCILED_SETTLED`
+ * past `retainSettledMs`) once `maxEntries` is exceeded while NEVER evicting unresolved
+ * `SIGNED_IN_FLIGHT` or `OUTCOME_UNKNOWN` records.
  */
 export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
   private readonly records = new Map<string, PaymentAttemptRecord>();
+  private readonly maxEntries: number;
+  private readonly retainSettledMs: number;
+
+  constructor(options?: InMemoryAttemptStoreOptions) {
+    const maxE = options?.maxEntries;
+    this.maxEntries =
+      typeof maxE === "number" && Number.isFinite(maxE) && maxE >= 1
+        ? Math.floor(maxE)
+        : DEFAULT_MAX_IN_MEMORY_ENTRIES;
+    const retainMs = options?.retainSettledMs;
+    this.retainSettledMs =
+      typeof retainMs === "number" && Number.isFinite(retainMs) && retainMs >= 0
+        ? Math.floor(retainMs)
+        : COMPACT_RETAIN_SETTLED_MS;
+  }
+
+  private sweepExpiredReconciledSettled(nowMs: number): void {
+    for (const [id, rec] of this.records.entries()) {
+      if (rec.state !== "RECONCILED_SETTLED") continue;
+      const updatedMs = Date.parse(rec.updatedAtUtc);
+      if (!Number.isFinite(updatedMs) || nowMs - updatedMs >= this.retainSettledMs) {
+        this.records.delete(id);
+      }
+    }
+  }
+
+  public prune(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [id, rec] of this.records.entries()) {
+      if (rec.state === "SETTLED_CONFIRMED" || rec.state === "RECONCILED_NOT_SETTLED") {
+        this.records.delete(id);
+        removed += 1;
+      } else if (rec.state === "RECONCILED_SETTLED") {
+        const updatedMs = Date.parse(rec.updatedAtUtc);
+        if (!Number.isFinite(updatedMs) || nowMs - updatedMs >= this.retainSettledMs) {
+          this.records.delete(id);
+          removed += 1;
+        }
+      }
+    }
+    return removed;
+  }
+
+  private enforceBound(nowMs = Date.now()): void {
+    this.sweepExpiredReconciledSettled(nowMs);
+    if (this.records.size > this.maxEntries) {
+      this.prune(nowMs);
+    }
+  }
 
   public recordSignedInFlight(record: PaymentAttemptRecord): void {
     this.records.set(record.attemptId, { ...record });
+    this.enforceBound();
   }
 
   public updateAttemptState(
@@ -20,6 +115,7 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     const existing = this.records.get(attemptId);
     if (!existing) return;
     this.records.set(attemptId, { ...existing, ...patch });
+    this.enforceBound();
   }
 
   public listUnresolved(): PaymentAttemptRecord[] {
@@ -98,7 +194,6 @@ export interface FileWriteAheadStoreOptions {
 }
 
 const DEFAULT_MAX_WAL_BYTES = 512 * 1024;
-const COMPACT_RETAIN_SETTLED_MS = 10 * 60 * 1000;
 
 async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): Promise<void> {
   const bytes = new TextEncoder().encode(utf8Text);

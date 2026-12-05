@@ -85,8 +85,9 @@ export class JwksVerdictVerifier {
   private readonly rawFetch: FetchLike;
   private readonly jwksCacheTtlMs: number;
   private readonly staticJwks?: FoundryJwksResponse;
-  private cache: CachedKeySet | null = null;
-  private inflightFetch: Promise<CachedKeySet> | null = null;
+  private staticCache: CachedKeySet | null = null;
+  private readonly cacheByUrl = new Map<string, CachedKeySet>();
+  private readonly inflightByUrl = new Map<string, Promise<CachedKeySet>>();
 
   constructor(options?: JwksVerifierOptions) {
     this.foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
@@ -136,23 +137,28 @@ export class JwksVerdictVerifier {
     if (keysByKid.size === 0) {
       throw new Error("JWKS document contained zero valid Ed25519 public keys");
     }
-    const entry: CachedKeySet = { fetchedAtMs: Date.now(), keysByKid };
-    this.cache = entry;
-    return entry;
+    return { fetchedAtMs: Date.now(), keysByKid };
   }
 
-  private async loadKeySet(forceRefresh = false): Promise<CachedKeySet> {
+  private async loadKeySet(jwksUrl: string, forceRefresh = false): Promise<CachedKeySet> {
+    if (!this.allowedJwksUrls.has(jwksUrl)) {
+      throw new Error("Untrusted JWKS URL");
+    }
     if (this.staticJwks) {
-      if (this.cache) return this.cache;
-      return this.importJwks(this.staticJwks);
+      if (this.staticCache) return this.staticCache;
+      const imported = await this.importJwks(this.staticJwks);
+      this.staticCache = imported;
+      return imported;
     }
     const now = Date.now();
-    if (!forceRefresh && this.cache && now - this.cache.fetchedAtMs < this.jwksCacheTtlMs) {
-      return this.cache;
+    const cached = this.cacheByUrl.get(jwksUrl);
+    if (!forceRefresh && cached && now - cached.fetchedAtMs < this.jwksCacheTtlMs) {
+      return cached;
     }
-    if (!this.inflightFetch) {
-      const jwksUrl = `${this.foundryOrigin}/.well-known/jwks.json`;
-      this.inflightFetch = (async () => {
+    let inflight = !forceRefresh ? this.inflightByUrl.get(jwksUrl) : undefined;
+    if (!inflight) {
+      let fetchTask: Promise<CachedKeySet> | undefined;
+      fetchTask = (async () => {
         try {
           const res = await this.rawFetch(jwksUrl, {
             method: "GET",
@@ -163,13 +169,19 @@ export class JwksVerdictVerifier {
             throw new Error(`Failed to fetch Foundry JWKS (${res.status})`);
           }
           const json = (await res.json()) as FoundryJwksResponse;
-          return await this.importJwks(json);
+          const imported = await this.importJwks(json);
+          this.cacheByUrl.set(jwksUrl, imported);
+          return imported;
         } finally {
-          this.inflightFetch = null;
+          if (fetchTask && this.inflightByUrl.get(jwksUrl) === fetchTask) {
+            this.inflightByUrl.delete(jwksUrl);
+          }
         }
       })();
+      this.inflightByUrl.set(jwksUrl, fetchTask);
+      inflight = fetchTask;
     }
-    return this.inflightFetch;
+    return inflight;
   }
 
   /**
@@ -193,11 +205,11 @@ export class JwksVerdictVerifier {
       return false;
     }
 
-    let keySet = await this.loadKeySet(false);
+    let keySet = await this.loadKeySet(attestation.jwksUrl, false);
     let pubKey = keySet.keysByKid.get(attestation.kid);
     if (!pubKey && !this.staticJwks) {
       // Refresh once in case Foundry rotated its Ed25519 key
-      keySet = await this.loadKeySet(true);
+      keySet = await this.loadKeySet(attestation.jwksUrl, true);
       pubKey = keySet.keysByKid.get(attestation.kid);
     }
     if (!pubKey) return false;

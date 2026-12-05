@@ -299,7 +299,7 @@ function buildUnifiedCandidatePool(
       existing.selfListed = selfListed;
     } else if (
       ep.valid402Count > 0 &&
-      ((payers30d !== null && payers30d >= 3) || (ep.verifiedPaidSuccessCount ?? 0) >= 1 || ep.observations >= 2)
+      (ep.observations >= 2 || (payers30d !== null && payers30d >= 3))
     ) {
       // Newly crawled live endpoint with multi-sweep 402 stability or verified payer diversity
       const pathWords = extractWordTokens(ep.url.replace(/^https?:\/\//, "")).slice(0, 12).join(" ");
@@ -358,8 +358,14 @@ function evaluateAndRankCandidates(
     if (cand.postPaymentFailureCount > 0) {
       const established =
         cand.verifiedPaidSuccessCount >= 1 ||
-        (cand.uniquePayers30d !== null && cand.uniquePayers30d >= 10);
-      const paidTotal = cand.verifiedPaidSuccessCount + cand.postPaymentFailureCount;
+        (!cand.washTradeSuspected && cand.uniquePayers30d !== null && cand.uniquePayers30d >= 10);
+      const organicBaseline =
+        !cand.washTradeSuspected && cand.uniquePayers30d !== null
+          ? cand.uniquePayers30d
+          : 0;
+      const paidTotal =
+        Math.max(cand.verifiedPaidSuccessCount, organicBaseline) +
+        cand.postPaymentFailureCount;
       const failRate = cand.postPaymentFailureCount / paidTotal;
       if (!established || (cand.postPaymentFailureCount >= 3 && failRate >= 0.5)) {
         continue;
@@ -433,8 +439,8 @@ function evaluateAndRankCandidates(
     if (cand.priceUsd <= 0.02) {
       trust += 5;
     }
-    // Cap unverified payer-diversity endpoints so 0-payer Sybils cannot outrank verified APIs
-    if (cand.uniquePayers30d === null && cand.verifiedPaidSuccessCount === 0) {
+    // Cap unverified payer-diversity endpoints so <3-payer Sybils cannot outrank organically proven APIs
+    if (cand.uniquePayers30d === null || cand.uniquePayers30d < 3) {
       trust = Math.min(trust, 60);
     }
 

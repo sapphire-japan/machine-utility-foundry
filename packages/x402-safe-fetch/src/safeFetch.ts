@@ -20,7 +20,11 @@ import {
   X402BlockedError,
   X402OutcomeUnknownError,
 } from "./types.js";
-import { InMemoryPaymentAttemptStore } from "./walStore.js";
+import {
+  InMemoryPaymentAttemptStore,
+  createKeyedMutex,
+  type KeyedMutex,
+} from "./walStore.js";
 import {
   buildDeliveryFeedbackSigningMessage,
   decodeBase64Json,
@@ -118,15 +122,25 @@ export function getPaymentAttemptForResponse(res: Response): PaymentAttemptRecor
   return responseAttemptMap.get(res);
 }
 
+function extractBinaryView(body: BodyInit): Uint8Array | null {
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return null;
+}
+
 function decodeBodyInitToText(body: BodyInit | null | undefined): string | null {
   if (body === undefined || body === null) return "";
   if (typeof body === "string") return body;
-  if (body instanceof Uint8Array) return new TextDecoder().decode(body);
-  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
-  if (ArrayBuffer.isView(body)) {
-    return new TextDecoder().decode(
-      new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
-    );
+  const bin = extractBinaryView(body);
+  if (bin) {
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bin);
+    } catch {
+      return null;
+    }
   }
   if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
     return body.toString();
@@ -137,6 +151,9 @@ function decodeBodyInitToText(body: BodyInit | null | undefined): string | null 
 function isDynamicRequestBody(methodUpper: string, body: BodyInit | null | undefined): boolean {
   if (methodUpper === "GET" || methodUpper === "HEAD") return false;
   if (body === undefined || body === null) return false;
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return body.size > 0;
+  }
   const decoded = decodeBodyInitToText(body);
   if (decoded === null) return true;
   const trimmed = decoded.trim();
@@ -233,13 +250,94 @@ function decodeSignedAuthorizationFromHeaders(headers: Record<string, string>): 
   };
 }
 
+async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function normalizeUrlForRequestDigest(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const proto = u.protocol.toLowerCase();
+    const cleanHost = u.hostname.toLowerCase().replace(/\.+$/, "");
+    const cleanPort =
+      u.port &&
+      !((proto === "https:" && u.port === "443") || (proto === "http:" && u.port === "80"))
+        ? `:${u.port}`
+        : "";
+    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    let sortedSearch = "";
+    if (u.search && u.search.length > 1) {
+      const sp = new URLSearchParams(u.search);
+      sp.sort();
+      const qs = sp.toString();
+      if (qs) sortedSearch = `?${qs}`;
+    }
+    return `${proto}//${cleanHost}${cleanPort}${cleanPath}${sortedSearch}`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+async function serializeBodyForRequestDigest(
+  body: BodyInit | null | undefined,
+): Promise<string> {
+  const text = decodeBodyInitToText(body);
+  if (text !== null) return text;
+
+  if (body !== null && body !== undefined) {
+    const bin = extractBinaryView(body);
+    if (bin) {
+      const bHash = await sha256BytesHex(bin);
+      return `[bytes:${bin.byteLength}:${bHash}]`;
+    }
+
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      const bytes = new Uint8Array(await body.arrayBuffer());
+      const bHash = await sha256BytesHex(bytes);
+      return `[blob:${body.type}:${bytes.byteLength}:${bHash}]`;
+    }
+
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      const entries: Array<[string, string | Blob]> = [];
+      body.forEach((value, name) => {
+        entries.push([name, value as string | Blob]);
+      });
+      const parts: string[] = [];
+      for (const [name, value] of entries) {
+        if (typeof value === "string") {
+          const vHash = await sha256Hex(value);
+          parts.push(`s:${JSON.stringify(name)}:${vHash}`);
+        } else {
+          const bytes = new Uint8Array(await value.arrayBuffer());
+          const bHash = await sha256BytesHex(bytes);
+          const maybeName = (value as { name?: unknown }).name;
+          const fileName = typeof maybeName === "string" ? maybeName : "";
+          parts.push(
+            `b:${JSON.stringify(name)}:${JSON.stringify(fileName)}:${value.type}:${bytes.byteLength}:${bHash}`,
+          );
+        }
+      }
+      return `[formdata:${parts.join(",")}]`;
+    }
+  }
+
+  return `[opaque:${Object.prototype.toString.call(body)}]`;
+}
+
 async function computeRequestDigest(
   method: string,
   url: string,
   body: BodyInit | null | undefined,
 ): Promise<string> {
-  const bodyStr = decodeBodyInitToText(body) ?? `[opaque:${Object.prototype.toString.call(body)}]`;
-  return sha256Hex(`${method.toUpperCase()}\n${url}\n${bodyStr}`);
+  const normUrl = normalizeUrlForRequestDigest(url);
+  const bodyStr = await serializeBodyForRequestDigest(body);
+  return sha256Hex(`${method.toUpperCase()}\n${normUrl}\n${bodyStr}`);
 }
 
 async function prepareReplayableRequest(
@@ -405,7 +503,7 @@ async function postDeliveryFeedbackWithRetry(params: {
  */
 export function wrapFetchWithSafeX402(
   paidFetch: FetchLike,
-  options?: SafeX402FetchOptions & { verifier?: JwksVerdictVerifier },
+  options?: SafeX402FetchOptions & { verifier?: JwksVerdictVerifier; digestMutex?: KeyedMutex },
 ): SafeX402Fetch {
   const rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
   const foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
@@ -442,6 +540,7 @@ export function wrapFetchWithSafeX402(
       ? Math.floor(options.settledRetryCooldownMs)
       : 120_000;
   const localSettledCooldowns = new Map<string, { atMs: number; record: PaymentAttemptRecord }>();
+  const digestMutex = options?.digestMutex ?? createKeyedMutex();
   const verifier =
     options?.verifier ??
     new JwksVerdictVerifier({
@@ -475,135 +574,156 @@ export function wrapFetchWithSafeX402(
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
-    // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
-    // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
-    if (settledRetryCooldownMs > 0) {
-      const nowMs = Date.now();
-      let recentSettled = attemptStore?.findRecentReconciledSettled
-        ? await attemptStore.findRecentReconciledSettled(
-            requestDigest,
-            settledRetryCooldownMs,
-            nowMs,
-          )
-        : null;
-      if (!recentSettled) {
-        const memHit = localSettledCooldowns.get(requestDigest);
-        if (memHit && nowMs - memHit.atMs < settledRetryCooldownMs) {
-          recentSettled = memHit.record;
-        } else if (memHit) {
-          localSettledCooldowns.delete(requestDigest);
-        }
-      }
-      if (recentSettled) {
-        await params.challengeRes.body?.cancel().catch(() => {});
-        throw new X402OutcomeUnknownError({
-          targetUrl: params.url,
-          attempt: recentSettled,
-          message: `Blocked duplicate retry for ${params.url}: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain (RECONCILED_SETTLED); automatic retry paused during cooldown to prevent double payment`,
-        });
-      }
-    }
-
-    // [B] Pre-sign duplicate guard + automatic Base L2 reconciliation:
-    // never sign a fresh EIP-3009 nonce while an unresolved attempt for the same requestDigest exists in WAL,
-    // UNLESS block-pinned Base L2 reconciliation proves `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
-    if (attemptStore?.listUnresolved) {
-      const unresolved = await attemptStore.listUnresolved();
-      const matching = unresolved.filter(
-        (u) =>
-          u.requestDigest === requestDigest &&
-          (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
-      );
-      for (const dup of matching) {
-        const canReconcileBaseUsdc =
-          Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
-          (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
-
-        if (canReconcileBaseUsdc) {
-          const recon = await reconcileBaseUsdcAuthorization({
-            authorizer: dup.authorizer!,
-            nonce: dup.nonce!,
-            validBefore: dup.validBefore!,
-            rpcUrls: options?.rpcUrls,
-            maxBlockAgeSec: options?.maxBlockAgeSec,
-            rawFetch,
-          });
-          const reconIso = new Date().toISOString();
-          if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
-            await attemptStore.updateAttemptState(dup.attemptId, {
-              state: "RECONCILED_NOT_SETTLED",
-              updatedAtUtc: reconIso,
-            });
-            continue;
-          }
-          if (recon.status === "SETTLED") {
-            const settledRecord: PaymentAttemptRecord = {
-              ...dup,
-              state: "RECONCILED_SETTLED",
-              updatedAtUtc: reconIso,
-            };
-            await attemptStore.updateAttemptState(dup.attemptId, {
-              state: "RECONCILED_SETTLED",
-              updatedAtUtc: reconIso,
-            });
-            if (settledRetryCooldownMs > 0) {
-              localSettledCooldowns.set(requestDigest, {
-                atMs: Date.now(),
-                record: settledRecord,
-              });
+    // Serialize [cooldown check -> listUnresolved/reconcile -> sign -> recordSignedInFlight] per requestDigest
+    // so concurrent identical calls can never race past the pre-sign WAL guard and double-sign.
+    const { paymentHeaders, attemptId, inFlightRecord } = await digestMutex.runExclusive(
+      requestDigest,
+      async () => {
+        // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
+        // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
+        if (settledRetryCooldownMs > 0) {
+          const nowMs = Date.now();
+          let recentSettled = attemptStore?.findRecentReconciledSettled
+            ? await attemptStore.findRecentReconciledSettled(
+                requestDigest,
+                settledRetryCooldownMs,
+                nowMs,
+              )
+            : null;
+          if (!recentSettled) {
+            const memHit = localSettledCooldowns.get(requestDigest);
+            if (memHit && nowMs - memHit.atMs < settledRetryCooldownMs) {
+              recentSettled = memHit.record;
+            } else if (memHit) {
+              localSettledCooldowns.delete(requestDigest);
             }
-            await params.challengeRes.body?.cancel().catch(() => {});
+          }
+          if (recentSettled) {
+            await params.challengeRes.body?.cancel().catch((cancelErr) => {
+              recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
+            });
             throw new X402OutcomeUnknownError({
               targetUrl: params.url,
-              attempt: settledRecord,
-              message: `Blocked duplicate retry for ${params.url}: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+              attempt: recentSettled,
+              message: `Blocked duplicate retry for ${params.url}: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain (RECONCILED_SETTLED); automatic retry paused during cooldown to prevent double payment`,
             });
           }
         }
 
-        await params.challengeRes.body?.cancel().catch(() => {});
-        throw new X402OutcomeUnknownError({
+        // [B] Pre-sign duplicate guard + automatic Base L2 reconciliation:
+        // never sign a fresh EIP-3009 nonce while an unresolved attempt for the same requestDigest exists in WAL,
+        // UNLESS block-pinned Base L2 reconciliation proves `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
+        if (attemptStore?.listUnresolved) {
+          const unresolved = await attemptStore.listUnresolved();
+          const matching = unresolved.filter(
+            (u) =>
+              u.requestDigest === requestDigest &&
+              (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
+          );
+          for (const dup of matching) {
+            const canReconcileBaseUsdc =
+              Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
+              (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
+
+            if (canReconcileBaseUsdc) {
+              const recon = await reconcileBaseUsdcAuthorization({
+                authorizer: dup.authorizer!,
+                nonce: dup.nonce!,
+                validBefore: dup.validBefore!,
+                rpcUrls: options?.rpcUrls,
+                maxBlockAgeSec: options?.maxBlockAgeSec,
+                rawFetch,
+              });
+              const reconIso = new Date().toISOString();
+              if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
+                await attemptStore.updateAttemptState(dup.attemptId, {
+                  state: "RECONCILED_NOT_SETTLED",
+                  updatedAtUtc: reconIso,
+                });
+                continue;
+              }
+              if (recon.status === "SETTLED") {
+                const settledRecord: PaymentAttemptRecord = {
+                  ...dup,
+                  state: "RECONCILED_SETTLED",
+                  updatedAtUtc: reconIso,
+                };
+                await attemptStore.updateAttemptState(dup.attemptId, {
+                  state: "RECONCILED_SETTLED",
+                  updatedAtUtc: reconIso,
+                });
+                if (settledRetryCooldownMs > 0) {
+                  localSettledCooldowns.set(requestDigest, {
+                    atMs: Date.now(),
+                    record: settledRecord,
+                  });
+                }
+                await params.challengeRes.body?.cancel().catch((cancelErr) => {
+                  recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
+                });
+                throw new X402OutcomeUnknownError({
+                  targetUrl: params.url,
+                  attempt: settledRecord,
+                  message: `Blocked duplicate retry for ${params.url}: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+                });
+              }
+            }
+
+            await params.challengeRes.body?.cancel().catch((cancelErr) => {
+              recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
+            });
+            throw new X402OutcomeUnknownError({
+              targetUrl: params.url,
+              attempt: dup,
+              message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
+            });
+          }
+        }
+
+        let signedHeaders: Record<string, string> | null = null;
+        if (options?.paymentAdapter) {
+          signedHeaders = await options.paymentAdapter.createPaymentHeaders(
+            params.challengeRes,
+            params.parsedChallenge,
+          );
+        }
+
+        const authMeta = signedHeaders
+          ? decodeSignedAuthorizationFromHeaders(signedHeaders)
+          : { authorizer: null, nonce: null, validBefore: null };
+        const nowIso = new Date().toISOString();
+        const nextAttemptId = crypto.randomUUID();
+        const nextInFlightRecord: PaymentAttemptRecord = {
+          attemptId: nextAttemptId,
+          requestDigest,
           targetUrl: params.url,
-          attempt: dup,
-          message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
-        });
-      }
-    }
+          method: params.method.toUpperCase(),
+          authorizer: authMeta.authorizer,
+          payTo: params.parsedChallenge.payTo,
+          asset: params.parsedChallenge.asset,
+          amountAtomic: params.parsedChallenge.amountAtomic,
+          nonce: authMeta.nonce,
+          validBefore: authMeta.validBefore,
+          state: "SIGNED_IN_FLIGHT",
+          createdAtUtc: nowIso,
+          updatedAtUtc: nowIso,
+        };
 
-    let paymentHeaders: Record<string, string> | null = null;
-    if (options?.paymentAdapter) {
-      paymentHeaders = await options.paymentAdapter.createPaymentHeaders(
-        params.challengeRes,
-        params.parsedChallenge,
-      );
-    }
+        // Durable write-ahead log (e.g. fsync) MUST succeed strictly before signed headers touch the socket.
+        if (attemptStore) {
+          await attemptStore.recordSignedInFlight(nextInFlightRecord);
+        }
 
-    const authMeta = paymentHeaders
-      ? decodeSignedAuthorizationFromHeaders(paymentHeaders)
-      : { authorizer: null, nonce: null, validBefore: null };
-    const nowIso = new Date().toISOString();
-    const attemptId = crypto.randomUUID();
-    const inFlightRecord: PaymentAttemptRecord = {
-      attemptId,
-      requestDigest,
-      targetUrl: params.url,
-      method: params.method.toUpperCase(),
-      authorizer: authMeta.authorizer,
-      payTo: params.parsedChallenge.payTo,
-      asset: params.parsedChallenge.asset,
-      amountAtomic: params.parsedChallenge.amountAtomic,
-      nonce: authMeta.nonce,
-      validBefore: authMeta.validBefore,
-      state: "SIGNED_IN_FLIGHT",
-      createdAtUtc: nowIso,
-      updatedAtUtc: nowIso,
-    };
-
-    // Durable write-ahead log (e.g. fsync) MUST succeed strictly before signed headers touch the socket.
-    if (attemptStore) {
-      await attemptStore.recordSignedInFlight(inFlightRecord);
-    }
-    await params.challengeRes.body?.cancel().catch(() => {});
+        return {
+          paymentHeaders: signedHeaders,
+          attemptId: nextAttemptId,
+          inFlightRecord: nextInFlightRecord,
+        };
+      },
+    );
+    await params.challengeRes.body?.cancel().catch((cancelErr) => {
+      recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
+    });
 
     let res: Response;
     try {
@@ -1104,6 +1224,7 @@ export function createSafeX402Fetch(
   options: SafeX402FetchOptions & {
     paymentAdapter: NonNullable<SafeX402FetchOptions["paymentAdapter"]>;
     verifier?: JwksVerdictVerifier;
+    digestMutex?: KeyedMutex;
   },
 ): SafeX402Fetch {
   const rawFetch = options.rawFetch ?? globalThis.fetch.bind(globalThis);
