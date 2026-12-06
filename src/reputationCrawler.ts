@@ -48,8 +48,8 @@ const PAYAI_FEED_BASE = "https://facilitator.payai.network/discovery/resources";
 const SEARCH_ROTATION_TERMS = ["api", "search", "crypto", "agent", "data", "trust", "token", "web"];
 
 const MAX_URL_KEY_LENGTH = 512;
-export const MAX_STORED_ENDPOINTS = 2000;
-export const MAX_STORED_WALLETS = 1000;
+export const MAX_STORED_ENDPOINTS = 600;
+export const MAX_STORED_WALLETS = 400;
 export const MAX_DAILY_FEEDBACK_WRITES = 40;
 export const MAX_FEEDBACK_PAYERS_PER_ENDPOINT = 32;
 export const MAX_FEEDBACK_ENDPOINTS_PER_ORIGIN = 3;
