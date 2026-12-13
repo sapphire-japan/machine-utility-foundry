@@ -1,10 +1,10 @@
-# `foundry-x402` (`v0.4.5`)
+# `foundry-x402` (`v0.4.6`)
 
 [![Machine Utility Foundry (x402 + ICP Trust & Safety Oracles) MCP on mcprush](https://mcprush.com/badge/machine-utility-foundry-x402-icp-trust-safety-mcp/score.svg)](https://mcprush.com/to/machine-utility-foundry-x402-icp-trust-safety-mcp?ref=badge)
 
 Pre-settlement **x402** safety gate, parallel failover client, crash-safe write-ahead payment log, and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with offline Ed25519 verdict verification & automatic on-chain slashing.
 
-## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.5`)
+## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.6`)
 
 Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Generate an isolated micro-wallet in memory (not written to disk), fund it with `$1–$3` Base Mainnet USDC (**0 ETH gas needed**), and paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
 
@@ -60,10 +60,10 @@ const safeFetch = createSafeX402Fetch({
 1. **402 Honeypots & Scam Contracts**: Intercepts `HTTP 402` challenges *before* your wallet signs EIP-3009 authorizations. Rejects fake USDC contracts, zero/invalid `payTo` wallets, and price spikes above `maxAcceptableUsd` in `0ms` using exact `BigInt` fixed-point math.
 2. **Offline-Verified Ed25519 Trust Verdicts**: Queries [Machine Utility Foundry](https://machine-utility-foundry.meritoriousmatrix00.workers.dev) (`/v1/oracle/x402-counterparty`, `$0.005` on cache miss unless skipped via `paidProbeThresholdUsd`), verifies both the RFC-8785 canonical SHA-256 digest and Ed25519 signature offline against `/.well-known/jwks.json`, and caches verified verdicts locally (10-minute TTL).
 3. **Split-Horizon Bait-and-Switch**: Compares the live `402` `payTo`, `asset`, and `amount` served to your agent against Foundry's signed `paymentTerms`, defeating IP-cloaking scammers that serve honest challenges to crawlers and inflated prices to buyers.
-4. **Crash & Ambiguous-Settlement Double-Pay Prevention (`v0.4.5`)**: `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default, force `redirect: "manual"` on signed settlement requests, support `FileWriteAheadPaymentStore` (`fsync` JSONL) across restarts, halt `fetchWithSafeFailover` fail-closed with `X402OutcomeUnknownError` (`OUTCOME_UNKNOWN`) on any post-sign drop or non-2xx response, and automatically reconcile unresolved Base USDC authorizations against fresh block-pinned Base L2 RPCs before retrying (with a `120s` cooldown when `RECONCILED_SETTLED`).
+4. **Crash & Ambiguous-Settlement Double-Pay Prevention (`v0.4.6`)**: `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default, force `redirect: "manual"` on signed settlement requests, support `FileWriteAheadPaymentStore` (`fsync` JSONL) across restarts, halt `fetchWithSafeFailover` fail-closed with `X402OutcomeUnknownError` (`OUTCOME_UNKNOWN`) on any post-sign drop or non-2xx response, and automatically reconcile unresolved Base USDC authorizations against fresh block-pinned Base L2 RPCs before retrying (with a `120s` cooldown when `RECONCILED_SETTLED`).
 5. **Automatic Post-Payment Slashing**: If an endpoint settles your USDC on Base Mainnet and then returns `5xx`, `402`, or fails your `validateDelivery` check, `foundry-x402` automatically signs an EIP-191 payer proof over the `txHash` from `PAYMENT-RESPONSE` and submits it to Foundry's free `/v1/oracle/delivery-feedback` endpoint to slash the merchant on-chain.
 
-## 3. Crash-Safe Settlement, WAL & Stale-RPC-Resilient L2 Reconciliation (`v0.4.5`)
+## 3. Crash-Safe Settlement, WAL & Stale-RPC-Resilient L2 Reconciliation (`v0.4.6`)
 
 - **Pre-send `fsync` WAL & default in-memory guard**: `createSafeX402Fetch` and `FoundryLocalMcpBridge` activate `InMemoryPaymentAttemptStore` by default; pass `new FileWriteAheadPaymentStore(path)` in Node/MCP environments to survive process crashes/restarts (enabled automatically by `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH`).
 - **Per-endpoint dynamic POST price tolerance**: Configure `maxDynamicPriceMultiplier` (default `5`) and `maxDynamicPriceMultiplierByEndpoint` (matches exact normalized URL first, then lowercase hostname; still bounded by `maxAcceptableUsd`).

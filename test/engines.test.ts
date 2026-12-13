@@ -1838,7 +1838,7 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
   });
 
   it(
-    "Docs, MCP Registry 2025-12-11 schema, & TypeScript snippets stay strictly synced with wrangler.jsonc, Worker v1.2.3 & foundry-x402@0.4.5",
+    "Docs, MCP Registry 2025-12-11 schema, & TypeScript snippets stay strictly synced with wrangler.jsonc, Worker v1.2.4 & foundry-x402@0.4.6",
     { timeout: 25_000 },
     async () => {
     const tsModSpec = "typescript";
@@ -1901,8 +1901,8 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       },
     };
 
-    expect(rootPkg.version).toBe("1.2.3");
-    expect(sdkPkg.version).toBe("0.4.5");
+    expect(rootPkg.version).toBe("1.2.4");
+    expect(sdkPkg.version).toBe("0.4.6");
     expect(serverJson.version).toBe(rootPkg.version);
     expect(serverJson.websiteUrl).toBe(prodConfig.origin);
 

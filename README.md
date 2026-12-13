@@ -2,14 +2,14 @@
 
 [![Machine Utility Foundry (x402 + ICP Trust & Safety Oracles) MCP on mcprush](https://mcprush.com/badge/machine-utility-foundry-x402-icp-trust-safety-mcp/score.svg)](https://mcprush.com/to/machine-utility-foundry-x402-icp-trust-safety-mcp?ref=badge)
 
-**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.3` / `foundry-x402@0.4.5`).**
+**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.4` / `foundry-x402@0.4.6`).**
 
 Autonomous agents and desktop AI clients face three blockers when consuming **x402** paid APIs on Base Mainnet (`eip155:8453` USDC):
 1. **Desktop MCP clients cannot sign EIP-3009 payments natively.**
 2. **External x402 catalogs contain wash-traded bots, price bait-and-switch endpoints, and post-payment `402` honeypots.**
 3. **Network drops or client crashes after signing can cause accidental double-payments on retries or fallback routes.**
 
-`foundry-x402@0.4.5` solves all three: a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + automatic on-chain slashing backed by **Internet Computer (ICP)** and **Cloudflare Edge KV**.
+`foundry-x402@0.4.6` solves all three: a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + automatic on-chain slashing backed by **Internet Computer (ICP)** and **Cloudflare Edge KV**.
 
 ---
 
@@ -26,7 +26,7 @@ Gives your AI assistant:
 - **`foundry_wallet_status`** — Live Base USDC balance, remaining session budget, unresolved WAL count, and optional `{ reconcile: true }` on-chain L2 reconciliation (`$0` free local check).
 - **All Foundry Discovery & Failover Oracles** — Automatic `$0` zero-charge empty checks and seamless micro-USDC settlement when verified routes exist.
 
-## 2. Quick Start: TypeScript / Node / Cloudflare Workers SDK (`v0.4.5`)
+## 2. Quick Start: TypeScript / Node / Cloudflare Workers SDK (`v0.4.6`)
 
 ```bash
 npm install foundry-x402
@@ -70,7 +70,7 @@ try {
 }
 ```
 
-### `v0.4.5` Crash-Safe & L2 Guarantees
+### `v0.4.6` Crash-Safe & L2 Guarantees
 - **`OUTCOME_UNKNOWN` Fail-Closed Failover & Automatic Dedup**: `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before calling fallback providers whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default and force `redirect: "manual"` on signed settlement requests.
 - **Stale-RPC-Resilient Base L2 Block-Pinned Auto-Reconciliation**: `reconcileBaseUsdcAuthorization` pins `eth_getBlockByNumber("latest")` and `USDC.authorizationState` to the exact same hex block on the same RPC node, skips stale replicas (`maxBlockAgeSec`, default `120s`), caps future clock drift at `120s`, and fails over across `rpcUrls` before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`). Both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries on retry (with a `120s` cooldown guard when `RECONCILED_SETTLED`).
 - **Pre-Send `fsync` WAL**: `FileWriteAheadPaymentStore` (enabled automatically in `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH` resolving `LOCALAPPDATA` / `XDG_STATE_HOME` / `~/.foundry-x402/wal.jsonl`; `'off'` or `'none'` disables) persists `SIGNED_IN_FLIGHT` across process crashes/restarts before outbound socket I/O.
@@ -119,7 +119,7 @@ All oracle verdicts include offline-verifiable **Ed25519 signatures** (`/.well-k
 - `GET /v1/x402/recommend-preview?need={task}` — Free match count, masked host hint, and price range preview before paying.
 - `GET /v1/oracle/reputation-stats` — Live 2-hour autonomous Bazaar crawl stats, wash-trade counts, & IC Mainnet anchor receipt.
 - `POST /v1/oracle/delivery-feedback` — Free EIP-191 payer-signed & Base Mainnet `eth_getTransactionReceipt`-verified post-payment slashing endpoint.
-- [`llms.txt`](./llms.txt) · `GET /llms.txt` — LLM-readable endpoint, SDK `v0.4.5`, and provider snippet index.
+- [`llms.txt`](./llms.txt) · `GET /llms.txt` — LLM-readable endpoint, SDK `v0.4.6`, and provider snippet index.
 - `GET /v1/verify/:receiptId` · `GET /.well-known/jwks.json` · `GET /.well-known/x402` · `GET /.well-known/mcp.json` · `GET /openapi.json` · `POST /mcp`
 
 ### Secondary Deterministic Guardrails & Attestation Utilities
