@@ -4,6 +4,8 @@
 
 Pre-settlement **x402** safety gate, parallel failover client, crash-safe write-ahead payment log, and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with offline Ed25519 verdict verification & automatic on-chain slashing.
 
+> **Security notice (0.4.6).** 0.4.0 through 0.4.5 can sign the same paid call twice; use 0.4.6. In the SDK, 0.4.6 protects only calls made through one reused createSafeX402Fetch instance with a paymentAdapter. Every foundry-x402 mcp server of the same OS user shares one WAL file unless FOUNDRY_WAL_PATH is set, and 0.4.6 does not yet protect processes that share it: keep one process per wallet and per WAL file, and if your app starts a server per window or terminal, use foundry-x402 in only one of them. Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade to 0.4.5.
+
 ## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.6`)
 
 Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Generate an isolated micro-wallet in memory (not written to disk), fund it with `$1–$3` Base Mainnet USDC (**0 ETH gas needed**), and paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
@@ -121,6 +123,8 @@ try {
 For Cloudflare Workers or edge runtimes without local filesystem access, `createSafeX402Fetch` already uses `InMemoryPaymentAttemptStore` out of the box (or pass `new InMemoryPaymentAttemptStore()` explicitly).
 
 ## 4. Wrapping an Existing `paidFetch`
+
+> **Note:** used directly like this, wrapFetchWithSafeX402 keeps no attempt record and does not serialize identical calls, so identical calls made at the same time can both be signed. For paid calls, use one reused createSafeX402Fetch instance with a paymentAdapter.
 
 ```ts
 import { wrapFetchWithSafeX402, type FetchLike } from "foundry-x402";
