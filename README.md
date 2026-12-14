@@ -11,6 +11,8 @@ Autonomous agents and desktop AI clients face three blockers when consuming **x4
 
 `foundry-x402@0.4.6` solves all three: a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + automatic on-chain slashing backed by **Internet Computer (ICP)** and **Cloudflare Edge KV**.
 
+> **Security notice (0.4.6).** 0.4.0 through 0.4.5 can sign the same paid call twice; use 0.4.6. Every foundry-x402 mcp server of the same OS user shares one WAL file unless FOUNDRY_WAL_PATH is set, and 0.4.6 does not yet protect processes that share it: keep one process per wallet and per WAL file, and if your app starts a server per window, use foundry-x402 in only one window. Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade to 0.4.5.
+
 ---
 
 ## 1. Quick Start: Claude Desktop / Cursor / Windsurf (Zero-ETH Gasless Auto-Pay)
