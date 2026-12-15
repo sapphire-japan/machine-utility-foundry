@@ -43,6 +43,10 @@ export interface InMemoryAttemptStoreOptions {
 
 const DEFAULT_MAX_IN_MEMORY_ENTRIES = 500;
 const COMPACT_RETAIN_SETTLED_MS = 10 * 60 * 1000;
+/** Upper bound for `lockWaitMs`: well under COMPACT_RETAIN_SETTLED_MS (05c F4). */
+const MAX_LOCK_WAIT_MS = 60_000;
+/** After a compaction whose rename failed twice, automatic compaction pauses this long (05c F5). */
+const AUTO_COMPACT_PAUSE_AFTER_RENAME_FAILURE_MS = 60_000;
 
 /** The latest settled attempt of `requestDigest` recorded at or after `sinceMs` (see `findSettledSince`). */
 function pickSettledSince(
@@ -169,9 +173,8 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     return latest;
   }
 
-  public findSettledSince(requestDigest: string, sinceMs: number): PaymentAttemptRecord | null {
-    return pickSettledSince(this.records.values(), requestDigest, sinceMs);
-  }
+  // No findSettledSince here (05c F3): this store is not shared between processes, and inside one process
+  // the digest mutex already hands a duplicate the settled record. It adds no new limit (00i 3-7).
 
   public getAll(): PaymentAttemptRecord[] {
     return Array.from(this.records.values(), (r) => ({ ...r }));
@@ -198,6 +201,7 @@ interface StructuralFsPromises {
   stat(path: string): Promise<{ size: number }>;
   rename(oldPath: string, newPath: string): Promise<void>;
   unlink(path: string): Promise<void>;
+  realpath(path: string): Promise<string>;
 }
 
 interface StructuralPathMod {
@@ -296,7 +300,8 @@ export interface FileWriteAheadStoreOptions {
   maxBytesBeforeCompact?: number;
   /**
    * How long a paid call waits for ANOTHER process holding this WAL's payment lock before it is refused
-   * without signing (default 5000 ms). Calls inside one process always queue without a limit.
+   * without signing (default 5000 ms, at most 60000 ms: larger values use 60000 and leave a diagnostic).
+   * Calls inside one process always queue without a limit.
    */
   lockWaitMs?: number;
 }
@@ -409,8 +414,21 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         ? Math.floor(maxB)
         : DEFAULT_MAX_WAL_BYTES;
     const wait = options?.lockWaitMs;
-    this.lockWaitMs = typeof wait === "number" && Number.isFinite(wait) && wait >= 0 ? wait : undefined;
+    let lockWaitMs = typeof wait === "number" && Number.isFinite(wait) && wait >= 0 ? wait : undefined;
+    if (lockWaitMs !== undefined && lockWaitMs > MAX_LOCK_WAIT_MS) {
+      // 05c F4: a wait must stay well under the 10 minutes settled records are kept through compaction, or a
+      // call that waited could miss the attempt that settled meanwhile (findSettledSince).
+      recordSdkDiagnostic(
+        "wal_lock_wait_capped",
+        new RangeError(`lockWaitMs ${lockWaitMs} is above ${MAX_LOCK_WAIT_MS}; ${MAX_LOCK_WAIT_MS} is used`),
+      );
+      lockWaitMs = MAX_LOCK_WAIT_MS;
+    }
+    this.lockWaitMs = lockWaitMs;
   }
+
+  /** Automatic compaction is skipped until then (after a compaction whose rename failed twice; 05c F5). */
+  private autoCompactPausedUntilMs = 0;
 
   private async loadNodeModules(): Promise<{
     fs: StructuralFsPromises;
@@ -450,12 +468,27 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return withWalLock(this.filePath, (ctx) => this.enqueueOp(() => fn(ctx)), this.lockOptions());
   }
 
+  /**
+   * The WAL's real path (symlinks followed) for a read outside the lock; `this.filePath` if it cannot be
+   * resolved (no file yet). Inside the lock, every step uses `ctx.realWalPath`: the lock is taken on the real
+   * path, so the file it guards must be that same file. A rename onto a symlink would replace the link
+   * itself and split the WAL and its lock in two (05c F1).
+   */
+  private async readPath(fs: StructuralFsPromises): Promise<string> {
+    try {
+      return await fs.realpath(this.filePath);
+    } catch {
+      return this.filePath;
+    }
+  }
+
   /** Checks the last byte on every append (another process may have died mid-line; 03-design 4.4). */
   private async ensureTailBarrier(fs: StructuralFsPromises, ctx: WalLockContext): Promise<void> {
+    const file = ctx.realWalPath;
     try {
-      const info = await fs.stat(this.filePath);
+      const info = await fs.stat(file);
       if (info.size > 0) {
-        const rh = await fs.open(this.filePath, "r");
+        const rh = await fs.open(file, "r");
         let lastByte = 0x0a;
         try {
           const buf = new Uint8Array(1);
@@ -466,7 +499,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         }
         if (lastByte !== 0x0a) {
           await ctx.assertHeld();
-          const ah = await fs.open(this.filePath, "a", 0o600);
+          const ah = await fs.open(file, "a", 0o600);
           try {
             await writeFullAndSync(ah, '\n{"op":"tail_barrier"}\n');
           } finally {
@@ -481,10 +514,10 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     }
   }
 
-  private async readUnresolvedUnlocked(fs: StructuralFsPromises): Promise<PaymentAttemptRecord[]> {
+  private async readUnresolvedUnlocked(fs: StructuralFsPromises, file: string): Promise<PaymentAttemptRecord[]> {
     let raw: string;
     try {
-      raw = await fs.readFile(this.filePath, "utf8");
+      raw = await fs.readFile(file, "utf8");
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       if (code === "ENOENT") return [];
@@ -495,10 +528,11 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
 
   private async readAllRecordsUnlocked(
     fs: StructuralFsPromises,
+    file: string,
   ): Promise<Map<string, PaymentAttemptRecord>> {
     let raw: string;
     try {
-      raw = await fs.readFile(this.filePath, "utf8");
+      raw = await fs.readFile(file, "utf8");
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       if (code === "ENOENT") return new Map();
@@ -513,7 +547,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     ctx: WalLockContext,
   ): Promise<void> {
     if (!this.dirEnsured) {
-      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      await fs.mkdir(path.dirname(ctx.realWalPath), { recursive: true });
       this.dirEnsured = true;
     }
     // 03-design 5: if the rename fails (Windows: a reader or AV has the WAL open), drop the temp file, wait
@@ -529,8 +563,11 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
           continue;
         }
         recordSdkDiagnostic("wal_compact_rename_failed", err.cause ?? err);
+        // 05c F5: an outside reader that keeps the file open would make every later patch rewrite the WAL
+        // and fail again, under the lock. Automatic compaction pauses for a while in this instance.
+        this.autoCompactPausedUntilMs = Date.now() + AUTO_COMPACT_PAUSE_AFTER_RENAME_FAILURE_MS;
         // Throws (and so stops signing) only if the original WAL cannot be replayed.
-        replayWal(await fs.readFile(this.filePath, "utf8"));
+        replayWal(await fs.readFile(ctx.realWalPath, "utf8"));
         return;
       }
     }
@@ -538,9 +575,10 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
 
   /** One compaction: read, write a temp file of our own, check the lock, rename. Removes its temp file on error. */
   private async compactOnce(fs: StructuralFsPromises, ctx: WalLockContext): Promise<void> {
+    const file = ctx.realWalPath;
     let raw: string;
     try {
-      raw = await fs.readFile(this.filePath, "utf8");
+      raw = await fs.readFile(file, "utf8");
     } catch (err) {
       if ((err as { code?: string } | null)?.code === "ENOENT") raw = "";
       else throw err;
@@ -560,8 +598,9 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         }
       }
     }
-    // A name of its own: a stale writer can never rename another process's half-written file.
-    const tmpPath = `${this.filePath}.${getWalLockInstanceId()}.${crypto.randomUUID()}.compact.tmp`;
+    // A name of its own: a stale writer can never rename another process's half-written file. Beside the real
+    // file, so the rename stays in one folder and replaces the file itself, never a link to it.
+    const tmpPath = `${file}.${getWalLockInstanceId()}.${crypto.randomUUID()}.compact.tmp`;
     const lines = retained.map((record) => JSON.stringify({ op: "insert", record }));
     // Orphan patches still inside their window stay, so the pause they cause survives compaction (03-design 5).
     for (const o of liveOrphans(orphans, nowMs)) lines.push(JSON.stringify(o.entry));
@@ -579,7 +618,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       }
       await ctx.assertHeld(); // never replace the WAL after losing the lock
       try {
-        await fs.rename(tmpPath, this.filePath);
+        await fs.rename(tmpPath, file);
       } catch (err) {
         throw new CompactRenameError(err);
       }
@@ -598,14 +637,14 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     {
       const { fs, path } = await this.loadNodeModules();
       if (!this.dirEnsured) {
-        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+        await fs.mkdir(path.dirname(ctx.realWalPath), { recursive: true });
         this.dirEnsured = true;
       }
       await this.ensureTailBarrier(fs, ctx);
 
       const line = `${JSON.stringify(entry)}\n`;
       await ctx.assertHeld(); // never append after losing the lock
-      const handle = await fs.open(this.filePath, "a", 0o600);
+      const handle = await fs.open(ctx.realWalPath, "a", 0o600);
       let fileSize = 0;
       try {
         await writeFullAndSync(handle, line);
@@ -615,7 +654,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         await handle.close();
       }
 
-      if (fileSize >= this.maxBytesBeforeCompact && entry.op === "patch") {
+      if (fileSize >= this.maxBytesBeforeCompact && entry.op === "patch" && Date.now() >= this.autoCompactPausedUntilMs) {
         try {
           await this.compactUnlocked(fs, path, ctx);
         } catch (err) {
@@ -646,7 +685,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       let ref = this.ownRefs.get(attemptId);
       if (!ref) {
         const { fs } = await this.loadNodeModules();
-        const cur = (await this.readAllRecordsUnlocked(fs)).get(attemptId);
+        const cur = (await this.readAllRecordsUnlocked(fs, ctx.realWalPath)).get(attemptId);
         if (cur) ref = refOf(cur);
       }
       await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: { ...patch }, ...(ref ? { ref } : {}) });
@@ -666,7 +705,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   ): Promise<boolean> {
     return this.underLock(async (ctx) => {
       const { fs } = await this.loadNodeModules();
-      const cur = (await this.readAllRecordsUnlocked(fs)).get(attemptId);
+      const cur = (await this.readAllRecordsUnlocked(fs, ctx.realWalPath)).get(attemptId);
       if (!cur || cur.state !== expected.state || (cur.nonce ?? null) !== (expected.nonce ?? null)) return false;
       await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: { ...patch }, ref: refOf(cur) });
       return true;
@@ -676,7 +715,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   public listUnresolved(): Promise<PaymentAttemptRecord[]> {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
-      return this.readUnresolvedUnlocked(fs);
+      return this.readUnresolvedUnlocked(fs, await this.readPath(fs));
     });
   }
 
@@ -688,7 +727,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return this.enqueueOp(async () => {
       if (!Number.isFinite(withinMs) || withinMs <= 0) return null;
       const { fs } = await this.loadNodeModules();
-      const allById = await this.readAllRecordsUnlocked(fs);
+      const allById = await this.readAllRecordsUnlocked(fs, await this.readPath(fs));
       let latest: PaymentAttemptRecord | null = null;
       let latestMs = -1;
       for (const r of allById.values()) {
@@ -706,7 +745,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   public findSettledSince(requestDigest: string, sinceMs: number): Promise<PaymentAttemptRecord | null> {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
-      const allById = await this.readAllRecordsUnlocked(fs);
+      const allById = await this.readAllRecordsUnlocked(fs, await this.readPath(fs));
       return pickSettledSince(allById.values(), requestDigest, sinceMs);
     });
   }

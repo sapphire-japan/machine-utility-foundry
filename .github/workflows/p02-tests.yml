@@ -33,6 +33,8 @@ jobs:
     env:
       # test (l) builds 0.4.6 from its commit; it must run here, not be skipped.
       P02_REQUIRE_046: "1"
+      # test (F1) needs a file symlink (runners can make one; a Windows PC without Developer Mode cannot).
+      P02_REQUIRE_SYMLINK: "1"
     steps:
       - uses: actions/checkout@v4
         with:

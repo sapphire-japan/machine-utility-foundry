@@ -661,6 +661,16 @@ export class FoundryLocalMcpBridge {
       effectiveCallCapMicro < remainingSessionMicro ? effectiveCallCapMicro : remainingSessionMicro;
 
     let settledThisCallMicro = 0n;
+    // 05c F2: debited for a signed payment that has not been sent yet. If the payment lock is lost before
+    // the send (WAL_LOCK_LOST), nothing left this process, so this part is given back to the session budget
+    // (as the Foundry paid tools do). The oracle's paid probe and the target's payment are counted apart:
+    // a payment that was sent stays spent.
+    let unsentDebitMicro = 0n;
+    const meteredRawFetch: FetchLike = (input, init) => {
+      const h = new Headers(init?.headers);
+      if (h.has("PAYMENT-SIGNATURE") || h.has("X-PAYMENT")) unsentDebitMicro = 0n; // the signed request leaves now
+      return this.rawFetch(input, init);
+    };
     const baseAdapter = createBaseUsdcPaymentAdapter(this.privateKeyHex);
     const meteredAdapter = {
       signMessage: baseAdapter.signMessage,
@@ -687,6 +697,7 @@ export class FoundryLocalMcpBridge {
         // request later fails, because the counterparty may still settle it on-chain.
         this.debitOrThrow(cost);
         settledThisCallMicro += cost;
+        unsentDebitMicro += cost;
         return baseAdapter.createPaymentHeaders(challengeRes, parsed);
       },
     };
@@ -699,7 +710,7 @@ export class FoundryLocalMcpBridge {
         : 0;
 
     const safeFetch = createSafeX402Fetch({
-      rawFetch: this.rawFetch,
+      rawFetch: meteredRawFetch,
       foundryOrigin: this.foundryOrigin,
       trustedFoundryOrigins: this.trustedFoundryOrigins,
       paymentAdapter: meteredAdapter,
@@ -800,6 +811,11 @@ export class FoundryLocalMcpBridge {
         !res.ok,
       );
     } catch (err) {
+      if ((err as { code?: unknown } | null)?.code === "WAL_LOCK_LOST" && unsentDebitMicro > 0n) {
+        this.sessionSpentMicro -= unsentDebitMicro;
+        settledThisCallMicro -= unsentDebitMicro;
+        unsentDebitMicro = 0n;
+      }
       if (err instanceof X402OutcomeUnknownError) {
         return toolResultPayload(
           {

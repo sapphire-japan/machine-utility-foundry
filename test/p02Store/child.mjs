@@ -26,6 +26,25 @@ if (scenario === "compact") {
   out.tmpLeft = tmpLeft();
   out.unresolved = await store.listUnresolved().then((u) => u.map((r) => r.attemptId), (e) => `threw: ${e?.message ?? e}`);
   out.diags = diags();
+} else if (scenario === "autocompact") {
+  // 05c F5: every rename fails (an outside reader keeps the WAL open). Many patches over a small threshold:
+  // only the first automatic compaction tries the rename (twice); later patches skip compaction for 60 s.
+  const store = new sdk.FileWriteAheadPaymentStore(wal, { maxBytesBeforeCompact: 1024 });
+  const now = new Date().toISOString();
+  out.writes = "ok";
+  try {
+    for (let i = 0; i < 30; i++) {
+      const rec = { attemptId: `a${i}`, requestDigest: `d${i}`, targetUrl: "https://api.example.test/x", method: "POST", authorizer: null, payTo: null, asset: null, amountAtomic: null, nonce: null, validBefore: null, state: "SIGNED_IN_FLIGHT", createdAtUtc: now, updatedAtUtc: now };
+      await store.recordSignedInFlight(rec);
+      await store.updateAttemptState(`a${i}`, { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: now });
+    }
+  } catch (e) {
+    out.writes = `threw: ${e?.message ?? e}`;
+  }
+  out.renameCalls = globalThis.__p02RenameCalls ?? null;
+  out.tmpLeft = tmpLeft();
+  out.unresolved = await store.listUnresolved().then((u) => u.length, (e) => `threw: ${e?.message ?? e}`);
+  out.diags = diags();
 } else if (scenario === "free") {
   // (g): free paths of the bridge never take the lock, start a pipe or a child process.
   const sent = [];

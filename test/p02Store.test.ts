@@ -96,7 +96,7 @@ function rec(id: string, over: Partial<PaymentAttemptRecord> = {}): PaymentAttem
     asset: OFFICIAL_BASE_USDC,
     amountAtomic: "2000",
     nonce: `0x${id.padStart(64, "0").replace(/[^0-9a-f]/gi, "a")}`,
-    validBefore: nowSec() + 300,
+    validBefore: String(nowSec() + 300), // PaymentAttemptRecord.validBefore is a string (seconds)
     state: "SIGNED_IN_FLIGHT",
     createdAtUtc: iso(),
     updatedAtUtc: iso(),
@@ -250,7 +250,7 @@ describe("P0-2 stage 3 (h): orphan patches pause signing only while their author
     const wal = newWal("h2");
     const a = new FileWriteAheadPaymentStore(wal);
     const b = new FileWriteAheadPaymentStore(wal);
-    const r = rec("late", { validBefore: nowSec() - 30 }); // B could only prove it unsettled after its window
+    const r = rec("late", { validBefore: String(nowSec() - 30) }); // B could only prove it unsettled after its window
     await a.recordSignedInFlight(r);
     await b.updateAttemptState("late", { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: iso() });
     await b.compact();
@@ -281,6 +281,42 @@ describe("P0-2 stage 3 (k)(m): results of reconciliation are written only over a
     expect(states).toEqual(["OUTCOME_UNKNOWN", "SETTLED_CONFIRMED"]); // nothing written over it
   });
 
+  // 05c F6: the second pass must also stop on a NEW attempt of the same request that appeared during the RPC
+  // (paidSection.ts: the remaining unresolved records, then the settled-together / cooldown check).
+  it("(m) a new unresolved attempt of the same request appears during the RPC -> refused, nothing sent", async () => {
+    const wal = newWal("m3");
+    const first = client(wal, { paid: async () => { throw new Error("socket hang up"); } });
+    await expect(pay(first)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expireValidBefore(wal);
+    const [{ record }] = walLines(wal);
+    const other = new FileWriteAheadPaymentStore(wal);
+    const rpc = fakeRpc({
+      onAuthState: async () =>
+        void (await other.recordSignedInFlight({ ...record, attemptId: "late-1", nonce: `0x${"cd".repeat(32)}`, validBefore: nowSec() + 300, state: "SIGNED_IN_FLIGHT", updatedAtUtc: iso() })),
+    });
+    const dup = client(wal, { rpc });
+    await expect(pay(dup)).rejects.toThrow(/unresolved signed attempt late-1/);
+    expect(dup.counters.sends).toBe(0);
+  });
+
+  it("(m) a new attempt of the same request appears AND settles during the RPC -> refused (settled together)", async () => {
+    const wal = newWal("m4");
+    const first = client(wal, { paid: async () => { throw new Error("socket hang up"); } });
+    await expect(pay(first)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    expireValidBefore(wal);
+    const [{ record }] = walLines(wal);
+    const other = new FileWriteAheadPaymentStore(wal);
+    const rpc = fakeRpc({
+      onAuthState: async () => {
+        await other.recordSignedInFlight({ ...record, attemptId: "late-2", nonce: `0x${"ce".repeat(32)}`, validBefore: nowSec() + 300, state: "SIGNED_IN_FLIGHT", updatedAtUtc: iso() });
+        await other.updateAttemptState("late-2", { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() });
+      },
+    });
+    const dup = client(wal, { rpc });
+    await expect(pay(dup)).rejects.toThrow(/late-2 .*settled \(SETTLED_CONFIRMED\) while this call was waiting/);
+    expect(dup.counters.sends).toBe(0);
+  });
+
   it("(m) every seen record proven CONFIRMED_NOT_SETTLED and written -> the duplicate signs", async () => {
     const wal = newWal("m2");
     const first = client(wal, { paid: async () => { throw new Error("socket hang up"); } });
@@ -297,8 +333,8 @@ describe("P0-2 stage 3 (k)(m): results of reconciliation are written only over a
   it("(k) reconcile:true never writes over another process's SETTLED_CONFIRMED, and survives a compaction meanwhile", async () => {
     const wal = newWal("k");
     const seed = new FileWriteAheadPaymentStore(wal);
-    await seed.recordSignedInFlight(rec("s1", { validBefore: nowSec() - 120 }));
-    await seed.recordSignedInFlight(rec("s2", { validBefore: nowSec() - 120 }));
+    await seed.recordSignedInFlight(rec("s1", { validBefore: String(nowSec() - 120) }));
+    await seed.recordSignedInFlight(rec("s2", { validBefore: String(nowSec() - 120) }));
     const other = new FileWriteAheadPaymentStore(wal);
     let n = 0;
     const rpc = fakeRpc({
@@ -451,6 +487,15 @@ describe("P0-2 stage 3 (i)(g): compaction rename failures, and paths that must n
     expect(out.compact).toMatch(/^threw: Corrupted WAL entry/);
     expect(out.tmpLeft).toEqual([]);
     expect(String(out.unresolved)).toMatch(/^threw: Corrupted WAL entry/);
+  });
+
+  it("(F5) after two failed renames, automatic compaction pauses: later patches neither rewrite the WAL nor retry the rename", () => {
+    const out = runChild("autocompact", { P02_RENAME_FAILS: "1000" }, RENAME_FAIL);
+    expect(out.writes).toBe("ok");
+    expect(out.renameCalls).toBe(2); // the first automatic compaction only (one try and one retry)
+    expect(out.diags.filter((d: string) => d.startsWith("wal_compact_rename_failed:"))).toHaveLength(1);
+    expect(out.tmpLeft).toEqual([]);
+    expect(out.unresolved).toBe(0);
   });
 
   it("(g) ping, tools/list, status without reconcile and a free tool make no lock folder, no pipe, no child process", () => {

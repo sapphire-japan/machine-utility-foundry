@@ -193,7 +193,7 @@ function errCode(err: unknown): string | undefined {
 
 function randomHex(bytes: number): string {
   const b = new Uint8Array(bytes);
-  globalThis.crypto.getRandomValues(b);
+  crypto.getRandomValues(b); // the global Web Crypto (Node 20+), typed by both the SDK and the repo tsconfig
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
