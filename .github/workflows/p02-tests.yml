@@ -3,7 +3,8 @@ name: P0-2 tests only (cross-process WAL lock; no deploy, no secrets, no network
 # Runs only on a push to a preview branch (preview/...) or by hand. Never on main, never on a schedule.
 # It uses no secrets, deploys nothing, publishes nothing and calls no Foundry, RPC or registry endpoint:
 # every payee and RPC in these tests is a fake on 127.0.0.1 or a function in the test.
-# Network use is limited to checkout, setup-node and npm ci.
+# Network use is limited to checkout, setup-node and npm ci, and (natural-diagnostic only) uploading the raw
+# evidence of a double-signed round as an artifact of this run.
 on:
   push:
     branches: ["preview/**"]
@@ -58,11 +59,64 @@ jobs:
         run: npx vitest run
       - name: Reproduction of GHSA-c6hv (two real CLI processes, one WAL)
         run: node test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      # 05v: these run even when the step before failed (the job still fails), so one failure hides nothing.
       - name: (n5) five real CLI processes x 20 different calls, one WAL
+        if: ${{ !cancelled() }}
         run: node test/p02Repro/n5-five-processes.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       - name: Stress (05l, 05r) 10 real CLI processes x 8 shared calls x 30 rounds, calls arriving mid-send, random SIGKILLs, one WAL
+        if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --seed "$(( ${{ strategy.job-index }} + 1 ))"
+
+  natural-diagnostic:
+    # 05v: the natural-timing repro (the same call to two real CLI processes at once) 200 times, with the
+    # evidence trace on (test/p02Repro/trace-preload.mjs: records only). A round that signs twice prints its
+    # evidence in the log (lines starting with P02EVIDENCE) and leaves its raw trace as an artifact.
+    name: natural x200 with evidence (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ["22", "24"]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: "npm"
+      - run: npm ci
+      - name: No mutation marker left in the SDK source
+        run: "! grep -rn 'MUTATION' packages/x402-safe-fetch/src"
+      - name: Typecheck and build the SDK (packages/x402-safe-fetch/dist)
+        run: npm run typecheck
+      - name: Natural timing x200, two real CLI processes, one WAL, evidence on
+        # Ends well inside the job's limit, so the evidence upload below still runs if this step hangs.
+        timeout-minutes: 35
+        env:
+          P02_TRACE: "1"
+          P02_NATURAL_ROUNDS: "200"
+          P02_EVIDENCE_DIR: ${{ runner.temp }}/p02-evidence
+        run: node --test-name-pattern="natural timing" test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: (n5) five real CLI processes x 20 different calls, one WAL
+        if: ${{ !cancelled() }}
+        run: node test/p02Repro/n5-five-processes.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: Stress (05l, 05r) 10 real CLI processes x 8 shared calls x 30 rounds, calls arriving mid-send, random SIGKILLs, one WAL
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --seed "$(( ${{ strategy.job-index }} + 11 ))"
+      - name: Evidence of rounds that signed twice (raw trace)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p02-evidence-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/p02-evidence
+          if-no-files-found: ignore
+          retention-days: 14
 
   clock:
     # The lock after the wall clock moves by +2 hours (03-design 8). Only the runner's clock is moved.

@@ -16,10 +16,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { classify, evidenceLines, processView } from "./evidence.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DIST =
@@ -27,6 +28,14 @@ const DIST =
     ? process.argv[2]
     : join(HERE, "..", "..", "packages", "x402-safe-fetch", "dist"); // the build of this checkout
 const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
+// 05v: with P02_TRACE=1 each process also loads trace-preload.mjs (records only; see that file), and the natural
+// test prints the evidence of every round that signed twice (lines starting with P02EVIDENCE). Without it,
+// nothing changes. P02_NATURAL_ROUNDS sets the natural test's rounds (default 20); P02_EVIDENCE_DIR, if set,
+// also gets the raw trace of those rounds as JSON.
+const TRACE = process.env.P02_TRACE === "1";
+const TRACE_PRELOAD = pathToFileURL(join(HERE, "trace-preload.mjs")).href;
+const NATURAL_ROUNDS = Number(process.env.P02_NATURAL_ROUNDS ?? 20);
+const perfNow = () => performance.timeOrigin + performance.now();
 const THROWAWAY_KEY = "0x" + "88".repeat(32);
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"; // official Base USDC (what the bridge requires)
 const FAKE_PAYEE = "0x" + "55".repeat(20);
@@ -75,7 +84,7 @@ function startFakes() {
       }
       const sig = JSON.parse(Buffer.from(String(sigB64), "base64").toString("utf8"));
       const au = sig?.payload?.authorization ?? {};
-      const rec = { tool: body.params?.name, args: JSON.stringify(body.params?.arguments), nonce: au.nonce, validBefore: Number(au.validBefore), atMs: Date.now() };
+      const rec = { tool: body.params?.name, args: JSON.stringify(body.params?.arguments), nonce: au.nonce, validBefore: Number(au.validBefore), atMs: Date.now(), atPerf: perfNow() };
       paid.push(rec);
       if (holdNextFor && rec.tool === holdNextFor) {
         holdNextFor = null;
@@ -117,8 +126,10 @@ function startCli(label, { origin, walPath, pauseCompactRename, pauseArmedAppend
     P02_LOCAL_ORIGIN: origin,
     P02_PAUSE_COMPACT_RENAME: pauseCompactRename ? "1" : "0",
     P02_PAUSE_ARMED_APPEND: pauseArmedAppend ? "1" : "0",
+    P02_DIST: DIST,
   });
-  const child = spawn(process.execPath, ["--import", PRELOAD, join(DIST, "cli.js"), "mcp"], {
+  const imports = TRACE ? ["--import", PRELOAD, "--import", TRACE_PRELOAD] : ["--import", PRELOAD];
+  const child = spawn(process.execPath, [...imports, join(DIST, "cli.js"), "mcp"], {
     env,
     stdio: ["pipe", "pipe", "pipe", "ipc"],
   });
@@ -168,6 +179,17 @@ function startCli(label, { origin, walPath, pauseCompactRename, pauseArmedAppend
         const w = (m) => (m.t === type ? r(m) : ipcWaiters.push(w));
         ipcWaiters.push(w);
       });
+    },
+    /** 05v: this process's trace since the last dump (only with P02_TRACE=1). */
+    dumpTrace() {
+      const got = new Promise((r) => {
+        const w = (m) => (m.t === "trace" ? r(m) : ipcWaiters.push(w));
+        ipcWaiters.push(w);
+        child.send({ t: "trace-dump" });
+      });
+      // Never wait for ever on a lost process: no trace is a finding, not a hang.
+      const none = new Promise((r) => setTimeout(() => r({ t: "trace", pid: null, inst: null, events: [], lost: true }), 10_000).unref());
+      return Promise.race([got, none]);
     },
     kill: () => child.kill(),
   };
@@ -329,9 +351,9 @@ test("P0-2 (1): the same paid call reaching two processes on one WAL together mu
   );
 });
 
-// Path (1) with NO ordering control at all (no preload pause): 20 rounds, each round sends one fresh
-// identical call to A and B at the same moment. Natural timing only. Must be 0 double-signed rounds.
-test("P0-2 (1), natural timing, no pause: 20 rounds of the same call to two processes at once", async (t) => {
+// Path (1) with NO ordering control at all (no preload pause): 20 rounds (P02_NATURAL_ROUNDS), each round sends
+// one fresh identical call to A and B at the same moment. Natural timing only. Must be 0 double-signed rounds.
+test(`P0-2 (1), natural timing, no pause: ${NATURAL_ROUNDS} rounds of the same call to two processes at once`, async (t) => {
   const fakes = await startFakes();
   const dir = mkdtempSync(join(tmpdir(), "p02n-"));
   const walPath = join(dir, "wal.jsonl");
@@ -348,15 +370,44 @@ test("P0-2 (1), natural timing, no pause: 20 rounds of the same call to two proc
   await withTimeout(A.call("fill_tool", { warm: 1 }).response, 20_000, "warm A");
   await withTimeout(B.call("fill_tool", { warm: 2 }).response, 20_000, "warm B");
   let doubled = 0;
-  const ROUNDS = 20;
+  const ROUNDS = NATURAL_ROUNDS;
+  // 05v: with P02_TRACE=1, how the other call's ARRIVAL stood to the first payment, over every round that paid.
+  const arrivals = {};
+  const evidenceDir = process.env.P02_EVIDENCE_DIR;
+  if (TRACE) await Promise.all([A.dumpTrace(), B.dumpTrace()]); // drop the warm-up calls' trace
   for (let r = 0; r < ROUNDS; r++) {
     const args = { round: r };
+    const t0 = perfNow();
     const a = A.call("same_tool", args);
     const b = B.call("same_tool", args);
     await withTimeout(Promise.all([a.response, b.response]), 30_000, `round ${r}`);
-    const n = fakes.paid.filter((p) => p.tool === "same_tool" && p.args === JSON.stringify(args)).length;
+    const sigs = fakes.paid.filter((p) => p.tool === "same_tool" && p.args === JSON.stringify(args));
+    const n = sigs.length;
     if (n >= 2) doubled++;
+    if (!TRACE) continue;
+    const [ta, tb] = await Promise.all([A.dumpTrace(), B.dumpTrace()]);
+    const views = [processView("A", ta.events, ta.inst), processView("B", tb.events, tb.inst)];
+    const firstSent = views.filter((v) => v.paidSend).sort((x, y) => x.paidSend.t - y.paidSend.t)[0];
+    // A double is printed even when no paid send is in the trace (then the trace itself is the finding).
+    if (firstSent || n >= 2) {
+      const c = firstSent ? classify(firstSent, views.find((v) => v !== firstSent)) : { arrival: "? (no paid send in either trace)", settledAt: null };
+      const key = `${n >= 2 ? "signed twice" : "signed once"}; other arrived ${c.arrival}`;
+      arrivals[key] = (arrivals[key] ?? 0) + 1;
+      if (r < Number(process.env.P02_TRACE_PRINT_ROUNDS ?? 0) && n < 2) {
+        console.log(`P02EVIDENCE r${r} (sample) ${n} signature(s); the other caller arrived ${c.arrival}`);
+        for (const line of evidenceLines(r, t0, views, sigs, walPath)) console.log(line);
+      }
+      if (n >= 2) {
+        console.log(`P02EVIDENCE r${r} DOUBLE:${n} signatures; the later caller arrived ${c.arrival} (first settled in the WAL ${c.settledAt ? `at +${(c.settledAt - t0).toFixed(1)}ms` : "-"})`);
+        for (const line of evidenceLines(r, t0, views, sigs, walPath)) console.log(line);
+        if (evidenceDir) {
+          mkdirSync(evidenceDir, { recursive: true });
+          writeFileSync(join(evidenceDir, `natural-r${r}-${process.platform}-node${process.versions.node}.json`), JSON.stringify({ round: r, t0, signatures: sigs, A: ta, B: tb }, null, 1));
+        }
+      }
+    }
   }
+  if (TRACE) for (const [k, v] of Object.entries(arrivals)) console.log(`P02EVIDENCE summary: ${v}/${ROUNDS} rounds: ${k}`);
   console.log(`  natural: rounds with two signatures for the same call = ${doubled}/${ROUNDS}`);
   assert.equal(doubled, 0, `P0-2 (1) natural timing: ${doubled}/${ROUNDS} rounds signed the same call twice`);
 });
