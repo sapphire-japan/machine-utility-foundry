@@ -8,7 +8,7 @@
  * (F5 is in p02Store.test.ts, which has the child process it needs.)
  * No outside network: every payee, RPC and oracle is a function in this file.
  */
-import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -20,6 +20,7 @@ import {
   FoundryLocalMcpBridge,
   InMemoryPaymentAttemptStore,
   OFFICIAL_BASE_USDC,
+  WalLockError,
   clearSdkDiagnostics,
   createBaseUsdcPaymentAdapter,
   createSafeX402Fetch,
@@ -231,14 +232,20 @@ async function signedVerdict(targetUrl: string, amountAtomic: string) {
   };
 }
 
-/** A bridge whose WAL loses the lock right after the SIGNED_IN_FLIGHT record of `loseFor` is durable. */
-async function bridgeLosingLockFor(loseFor: string, sends: Record<string, number>) {
+type RecordHook = (r: PaymentAttemptRecord, wal: string, inner: FileWriteAheadPaymentStore) => Promise<void>;
+
+/**
+ * A bridge whose WAL loses the lock right after the SIGNED_IN_FLIGHT record of `loseFor` is durable, or,
+ * with `onRecord`, that runs `onRecord` in place of recording the attempt of `loseFor`.
+ */
+async function bridgeLosingLockFor(loseFor: string, sends: Record<string, number>, onRecord?: RecordHook) {
   const dir = mkdtempSync(join(tmpdir(), "p02-f2-"));
   const wal = join(dir, "wal.jsonl");
   const inner = new FileWriteAheadPaymentStore(wal);
   const store: PaymentAttemptStore = {
     withPaymentLock: (fn) => inner.withPaymentLock(fn),
     recordSignedInFlight: async (r: PaymentAttemptRecord) => {
+      if (onRecord && r.targetUrl === loseFor) return onRecord(r, wal, inner);
       await inner.recordSignedInFlight(r);
       if (r.targetUrl === loseFor) loseLock(wal);
     },
@@ -420,6 +427,195 @@ describe("P0-2 F6: lock checks before signing and before the tail barrier", { ti
       }),
     ).rejects.toMatchObject({ code: "WAL_LOCK_LOST" });
     expect(fs.readFileSync(wal, "utf8")).toBe(before);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// 05g G1-G3
+const walLines = (file: string) =>
+  existsSync(file)
+    ? readFileSync(file, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { op: string; record?: PaymentAttemptRecord })
+    : [];
+
+function removeLink(p: string) {
+  try {
+    fs.unlinkSync(p); // a file symlink, a dir symlink, or (on Windows) a junction
+  } catch {
+    fs.rmdirSync(p); // a Windows directory link that unlink refuses; never removes a non-empty real folder
+  }
+}
+
+type LinkKind = "dir" | "file";
+/** A WAL reached through a link to folder A (dir) or to A's WAL file (file), and a second target B. */
+function linkedWal(kind: LinkKind) {
+  const dir = mkdtempSync(join(tmpdir(), `p02-g1-${kind}-`));
+  const realA = join(dir, "A");
+  const realB = join(dir, "B");
+  mkdirSync(realA);
+  mkdirSync(realB);
+  const dirType = process.platform === "win32" ? "junction" : "dir";
+  if (kind === "dir") {
+    const via = join(dir, "via");
+    symlinkSync(realA, via, dirType);
+    return {
+      walPath: join(via, "wal.jsonl"),
+      walA: join(realA, "wal.jsonl"),
+      walB: join(realB, "wal.jsonl"),
+      cut: () => removeLink(via),
+      repoint: () => (removeLink(via), symlinkSync(realB, via, dirType)),
+    };
+  }
+  const link = join(dir, "link.jsonl");
+  writeFileSync(join(realA, "wal.jsonl"), "");
+  symlinkSync(join(realA, "wal.jsonl"), link, "file");
+  return {
+    walPath: link,
+    walA: join(realA, "wal.jsonl"),
+    walB: join(realB, "wal.jsonl"),
+    cut: () => removeLink(link),
+    repoint: () => (removeLink(link), writeFileSync(join(realB, "wal.jsonl"), ""), symlinkSync(join(realB, "wal.jsonl"), link, "file")),
+  };
+}
+
+/**
+ * The first call reaches the payee, which drops the connection (OUTCOME_UNKNOWN is recorded in A). Then the
+ * link is cut or pointed at B right after the duplicate takes the payment lock. The duplicate must still read
+ * A, see the unresolved attempt and stop (no RPC here, so it cannot prove it unsettled): one signature only.
+ */
+async function duplicateAfterLinkChange(kind: LinkKind, change: "cut" | "repoint") {
+  const w = linkedWal(kind);
+  const inner = new FileWriteAheadPaymentStore(w.walPath);
+  let changeOnNextLock = false;
+  const store: PaymentAttemptStore = {
+    withPaymentLock: (fn) =>
+      inner.withPaymentLock(async (lock) => {
+        if (changeOnNextLock) {
+          changeOnNextLock = false;
+          w[change]();
+        }
+        return fn(lock);
+      }),
+    recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
+    updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
+    listUnresolved: () => inner.listUnresolved(),
+    findRecentReconciledSettled: (d, ms, n) => inner.findRecentReconciledSettled(d, ms, n),
+    findSettledSince: (d, s) => inner.findSettledSince(d, s),
+  };
+  let sends = 0;
+  const fetch = createSafeX402Fetch({
+    foundryOrigin: ORIGIN,
+    policy: "canary-observe-only",
+    paidProbeThresholdUsd: 999,
+    rpcUrls: [RPC],
+    paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
+    attemptStore: store,
+    telemetry: { enabled: false },
+    rawFetch: async (url, init) => {
+      if (String(url).startsWith(RPC)) throw new Error("no RPC in this test");
+      if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) return challenge();
+      sends += 1;
+      throw new Error("socket hang up");
+    },
+  });
+  await expect(fetch(TARGET, { method: "POST", body: "{}" })).rejects.toThrow();
+  expect(sends).toBe(1);
+  expect(walLines(w.walA).map((l) => l.op)).toEqual(["insert", "patch"]); // SIGNED_IN_FLIGHT, OUTCOME_UNKNOWN
+  changeOnNextLock = true;
+  const dup = await fetch(TARGET, { method: "POST", body: "{}" }).then(
+    (r) => `status ${r.status}`,
+    (e: Error) => `refused: ${e.message}`,
+  );
+  expect(changeOnNextLock).toBe(false); // the link was changed inside the duplicate's lock
+  expect(dup).toMatch(/^refused/);
+  expect(sends).toBe(1);
+  expect(walLines(w.walA).filter((l) => l.op === "insert")).toHaveLength(1);
+  expect(walLines(w.walB).filter((l) => l.op === "insert")).toHaveLength(0);
+}
+
+describe("P0-2 G1: inside the lock, only the real file the lock was taken on", { timeout: 60_000 }, () => {
+  it("(G1) folder link cut right after the duplicate takes the lock -> it still reads A and stops; one signature", async () => {
+    await duplicateAfterLinkChange("dir", "cut");
+  });
+
+  it("(G1) folder link pointed at B right after the duplicate takes the lock -> it still reads A and stops; one signature", async () => {
+    await duplicateAfterLinkChange("dir", "repoint");
+  });
+
+  it.skipIf(!RUN_SYMLINK)("(G1) file symlink cut after the lock is taken -> one signature", async () => {
+    await duplicateAfterLinkChange("file", "cut");
+  });
+
+  it.skipIf(!RUN_SYMLINK)("(G1) file symlink pointed at another file after the lock is taken -> one signature", async () => {
+    await duplicateAfterLinkChange("file", "repoint");
+  });
+
+  it("(G1) the lock folder is removed while a paid call holds the lock -> WAL_LOCK_LOST, nothing written or sent, budget back", async () => {
+    const sends: Record<string, number> = {};
+    let walFile = "";
+    const { bridge, ext } = await bridgeLosingLockFor("https://external-api.example/v1/weather", sends, async (r, wal, inner) => {
+      walFile = realpathSync.native(wal);
+      rmSync(`${walFile}.lock.d`, { recursive: true, force: true });
+      await inner.recordSignedInFlight(r); // must not take a new lock and write
+    });
+    const resp = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: ext, skipOracleForMicroUsdBelow: 0.01 } },
+    })) as ToolResp;
+    expect(String(resp.result.structuredContent.error)).toMatch(/payment lock was lost/);
+    expect(walFile).not.toBe("");
+    expect(walLines(walFile).filter((l) => l.op === "insert")).toEqual([]); // nothing written under a second lock
+    expect(sends.target ?? 0).toBe(0);
+    expect(bridge.sessionSpentMicroUsdc).toBe(0n);
+    expect(resp.result.structuredContent.signedUsdThisCall).toBe(0);
+  });
+
+  it("(G1) a store that writes from inside a held lock (any spelling of the same WAL) reuses that lock and creates nothing", async () => {
+    const base = mkdtempSync(join(tmpdir(), "p02-g1-same-"));
+    const dir = join(base, "real");
+    mkdirSync(dir);
+    symlinkSync(dir, join(base, "alias"), process.platform === "win32" ? "junction" : "dir");
+    const wal = join(dir, "wal.jsonl");
+    const a = new FileWriteAheadPaymentStore(wal);
+    const b = new FileWriteAheadPaymentStore(join(base, "alias", "wal.jsonl")); // another spelling of the same WAL
+    await a.withPaymentLock(async () => {
+      await b.recordSignedInFlight(rec("same-1")); // would throw WAL_LOCK_BUSY (5 s) if it took a second lock
+    });
+    expect(walLines(wal).map((l) => l.record?.attemptId)).toEqual(["same-1"]);
+  });
+});
+
+describe("P0-2 G2 G3", { timeout: 60_000 }, () => {
+  // The P0-2 workflow sets P02_REQUIRE_SYMLINK=1: on CI this runs (a Windows PC without Developer Mode cannot).
+  it.skipIf(!RUN_SYMLINK)("(G2) first start through a symlink to a WAL file that does not exist yet -> it is created and the call pays", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "p02-g2-"));
+    mkdirSync(join(dir, "real"));
+    const real = join(dir, "real", "wal.jsonl");
+    const link = join(dir, "link.jsonl");
+    symlinkSync(real, link, "file"); // dangling
+    const counters = { sends: 0 };
+    expect((await payClient(link, counters)()).status).toBe(200);
+    expect(counters.sends).toBe(1);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(walLines(real).map((l) => l.op)).toEqual(["insert", "patch"]);
+  });
+
+  it("(G3) any payment-lock error after signing (here WAL_LOCK_BUSY) gives the unsent payment back to the budget", async () => {
+    const sends: Record<string, number> = {};
+    const { bridge, ext } = await bridgeLosingLockFor("https://external-api.example/v1/weather", sends, async () => {
+      throw new WalLockError("WAL_LOCK_BUSY", "The payment lock is held by another process (test).");
+    });
+    const resp = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: ext, skipOracleForMicroUsdBelow: 0.01 } },
+    })) as ToolResp;
+    expect(resp.result.isError).toBe(true);
+    expect(sends.target ?? 0).toBe(0);
+    expect(bridge.sessionSpentMicroUsdc).toBe(0n);
+    expect(resp.result.structuredContent.signedUsdThisCall).toBe(0);
   });
 });
 

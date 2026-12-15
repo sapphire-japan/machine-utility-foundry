@@ -469,12 +469,15 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   }
 
   /**
-   * The WAL's real path (symlinks followed) for a read outside the lock; `this.filePath` if it cannot be
-   * resolved (no file yet). Inside the lock, every step uses `ctx.realWalPath`: the lock is taken on the real
-   * path, so the file it guards must be that same file. A rename onto a symlink would replace the link
-   * itself and split the WAL and its lock in two (05c F1).
+   * The file a read uses. Inside the payment lock (a paid call's passes): the real path the lock was taken
+   * on, even if the link was cut or pointed elsewhere since, so reads and writes inside one lock see one
+   * file (05g G1). Outside the lock: the WAL's real path now (symlinks followed), or `this.filePath` if it
+   * cannot be resolved (no file yet). Every write uses `ctx.realWalPath`: a rename onto a symlink would
+   * replace the link itself and split the WAL and its lock in two (05c F1).
    */
   private async readPath(fs: StructuralFsPromises): Promise<string> {
+    const held = await currentWalLock(this.filePath);
+    if (held) return held.realWalPath;
     try {
       return await fs.realpath(this.filePath);
     } catch {

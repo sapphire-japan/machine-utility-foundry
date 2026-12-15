@@ -30,7 +30,12 @@ export class WalLockError extends Error {
 }
 
 export interface WalLockContext {
-  /** Resolved real path of the WAL file (symlinks followed). All writes must use this path. */
+  /** The WAL path as the caller passed it to `withWalLock` (may be a link). Used only to find this lock again. */
+  readonly walPath: string;
+  /**
+   * Real path of the WAL file (symlinks followed) when the lock was taken. Every read and write inside the
+   * lock uses this path, even if the link is later cut or pointed elsewhere (05g G1).
+   */
   readonly realWalPath: string;
   /** Generation number of the ticket this call holds. */
   readonly gen: number;
@@ -796,13 +801,25 @@ export async function resolveWalLockPaths(walPath: string): Promise<ResolvedWalL
   } catch {
     // Create the WAL only if it is missing. It is never opened for append here: the store appends under the lock.
     await mods.fs.mkdir(mods.path.dirname(walPath), { recursive: true });
+    let existed = false;
     try {
       const h = await mods.fs.open(walPath, "wx", 0o600);
       await h.close();
     } catch (err) {
       if (errCode(err) !== "EEXIST") throw err;
+      existed = true;
     }
-    realWalPath = await mods.fs.realpath(walPath);
+    try {
+      realWalPath = await mods.fs.realpath(walPath);
+    } catch (err) {
+      // A symlink to a file that does not exist yet: "wx" met the link itself (EEXIST) and the target is still
+      // missing. Open it once for append, which follows the link and creates the target as 0.4.6 did; nothing
+      // is written (05g G2).
+      if (!existed || errCode(err) !== "ENOENT") throw err;
+      const h = await mods.fs.open(walPath, "a", 0o600);
+      await h.close();
+      realWalPath = await mods.fs.realpath(walPath);
+    }
   }
   const lockDir = `${realWalPath}.lock.d`;
   await mods.fs.mkdir(lockDir, { recursive: true });
@@ -827,14 +844,17 @@ export async function withWalLock<T>(
   options?: WalLockOptions,
 ): Promise<T> {
   const mods = await loadMods();
-  const { realWalPath, lockDir, key } = await resolveWalLockPaths(walPath);
-  const held = mods.als.getStore();
-  if (held?.has(key)) {
-    throw new WalLockError(
+  const reentrant = () =>
+    new WalLockError(
       "WAL_LOCK_REENTRANT",
       "A paid call tried to take the payment lock it is already inside (for example from a payment adapter); no payment was signed.",
     );
-  }
+  // Found without touching the disk first, so a removed lock directory is not re-created and taken again
+  // from inside the call that holds it (05g G1).
+  if (await currentWalLock(walPath)) throw reentrant();
+  const { realWalPath, lockDir, key } = await resolveWalLockPaths(walPath);
+  const held = mods.als.getStore();
+  if (held?.has(key)) throw reentrant();
   const diskWaitMs =
     typeof options?.diskWaitMs === "number" && options.diskWaitMs >= 0 ? options.diskWaitMs : DEFAULT_DISK_WAIT_MS;
 
@@ -858,6 +878,7 @@ export async function withWalLock<T>(
       throw err;
     }
     const ctx: WalLockContext = {
+      walPath,
       realWalPath,
       gen,
       isHeld: () => isHeldOnDisk(mods, lockDir, gen),
@@ -882,14 +903,25 @@ export async function withWalLock<T>(
 
 /**
  * The lock of the WAL at `walPath` if the CURRENT async call chain holds it (it runs inside `withWalLock`
- * for that WAL), else null. The store uses it so that writes made inside a paid call reuse that call's lock.
+ * for that WAL), else null. The store uses it so that reads and writes made inside a paid call use that call's
+ * lock and the real file it was taken on.
+ * It creates nothing on disk (05g G1): first the same path string, then the real path of `walPath` against the
+ * real path each held lock was taken on. If the lock directory was removed meanwhile, the lock found here
+ * still fails `assertHeld()` with WAL_LOCK_LOST, so nothing is written.
  */
 export async function currentWalLock(walPath: string): Promise<WalLockContext | null> {
   const mods = await loadMods();
   const held = mods.als.getStore();
   if (!held || held.size === 0) return null;
-  const { key } = await resolveWalLockPaths(walPath);
-  return held.get(key) ?? null;
+  for (const ctx of held.values()) if (ctx.walPath === walPath) return ctx;
+  let real: string;
+  try {
+    real = await mods.fs.realpath(walPath);
+  } catch {
+    return null;
+  }
+  for (const ctx of held.values()) if (ctx.realWalPath === real) return ctx;
+  return null;
 }
 
 /** Test hook: whether a Windows liveness pipe is currently held open by this process. */

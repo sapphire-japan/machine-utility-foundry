@@ -8,6 +8,7 @@ import {
   reconcileBaseUsdcAuthorization,
 } from "./evmSigner.js";
 import { runGuardedPaidSection } from "./paidSection.js";
+import { WalLockError } from "./walLock.js";
 import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
@@ -811,7 +812,8 @@ export class FoundryLocalMcpBridge {
         !res.ok,
       );
     } catch (err) {
-      if ((err as { code?: unknown } | null)?.code === "WAL_LOCK_LOST" && unsentDebitMicro > 0n) {
+      // Any payment-lock error (lost, busy, re-entrant, ...): the signed payment was not sent (05g G3).
+      if (err instanceof WalLockError && unsentDebitMicro > 0n) {
         this.sessionSpentMicro -= unsentDebitMicro;
         settledThisCallMicro -= unsentDebitMicro;
         unsentDebitMicro = 0n;
