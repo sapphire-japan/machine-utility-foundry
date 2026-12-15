@@ -36,6 +36,9 @@ jobs:
       # test (F1) needs a file symlink (runners can make one; a Windows PC without Developer Mode cannot).
       P02_REQUIRE_SYMLINK: "1"
     steps:
+      # 05n 2 / 05r J8: keep LF line endings on the Windows runner (a CRLF checkout broke test/safeFetch.test.ts:44).
+      # Only the runner's git setting changes; the repository content does not.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # test (l) reads the 0.4.6 commit (6a39f9b)
@@ -45,6 +48,10 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: "npm"
       - run: npm ci
+      # The mutation runs (relay repro/run-mutations-*.mjs) put a broken line marked "MUTATION" in src/ for one
+      # test run and restore it; a marker left behind must never be tested or shipped as the fix.
+      - name: No mutation marker left in the SDK source
+        run: "! grep -rn 'MUTATION' packages/x402-safe-fetch/src"
       - name: Typecheck and build the SDK (packages/x402-safe-fetch/dist)
         run: npm run typecheck
       - name: All repository tests (vitest)
@@ -53,9 +60,9 @@ jobs:
         run: node test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       - name: (n5) five real CLI processes x 20 different calls, one WAL
         run: node test/p02Repro/n5-five-processes.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
-      - name: Stress (05l) 10 real CLI processes x 8 shared calls x 30 rounds, random SIGKILLs, one WAL
+      - name: Stress (05l, 05r) 10 real CLI processes x 8 shared calls x 30 rounds, calls arriving mid-send, random SIGKILLs, one WAL
         timeout-minutes: 25
-        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --seed "$(( ${{ strategy.job-index }} + 1 ))"
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --seed "$(( ${{ strategy.job-index }} + 1 ))"
 
   clock:
     # The lock after the wall clock moves by +2 hours (03-design 8). Only the runner's clock is moved.
@@ -67,6 +74,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
+      # 05n 2 / 05r J8: keep LF line endings on the Windows runner (a CRLF checkout broke test/safeFetch.test.ts:44).
+      # Only the runner's git setting changes; the repository content does not.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

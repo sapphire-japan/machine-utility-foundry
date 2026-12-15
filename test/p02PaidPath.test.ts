@@ -9,7 +9,7 @@
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   FileWriteAheadPaymentStore,
   FoundryLocalMcpBridge,
@@ -117,7 +117,8 @@ describe("P0-2 stage 2: no WAL write and no send after the payment lock is lost"
       updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
       listUnresolved: () => inner.listUnresolved(),
       findRecentReconciledSettled: (d, w, n) => inner.findRecentReconciledSettled(d, w, n),
-      findSettledSince: (d, s) => inner.findSettledSince(d, s),
+      listAttemptsOfRequest: (d) => inner.listAttemptsOfRequest(d),
+      isPaymentLockHeld: () => inner.isPaymentLockHeld(),
     };
     const origin = "https://foundry.example.test";
     const challengeB64 = btoa(
@@ -248,7 +249,8 @@ function paidClient(wal: string, counters: { sends: number }, lockGate?: Promise
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
     findRecentReconciledSettled: (d, w, n) => inner.findRecentReconciledSettled(d, w, n),
-    findSettledSince: (d, s) => inner.findSettledSince(d, s),
+    listAttemptsOfRequest: (d) => inner.listAttemptsOfRequest(d),
+    isPaymentLockHeld: () => inner.isPaymentLockHeld(),
   };
   return createSafeX402Fetch({
     foundryOrigin: "https://foundry.example.test",
@@ -292,9 +294,29 @@ describe("P0-2 stage 2: a call that waited for another process's lock is not a n
     const a = paidClient(wal, counters);
     const b = paidClient(wal, counters);
     expect((await a(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
-    await new Promise((r) => setTimeout(r, 5)); // B arrives strictly after A's settlement was recorded
+    // No pause (05q 6): B arrives right after A's settlement was recorded, possibly in the same millisecond.
     expect((await b(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
     expect(counters.sends).toBe(2);
+  });
+
+  it("(J1) no clock is compared: one after another in the same millisecond, and after the clock moved back, both are paid", async () => {
+    const wal = newWal("clock");
+    const counters = { sends: 0 };
+    const a = paidClient(wal, counters);
+    const b = paidClient(wal, counters);
+    vi.useFakeTimers({ toFake: ["Date"] }); // only Date: timers and the lock's waits run as usual
+    try {
+      const t = Date.now();
+      vi.setSystemTime(t);
+      expect((await a(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
+      vi.setSystemTime(t); // the second call sees the very same millisecond as the first one's settlement
+      expect((await b(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
+      vi.setSystemTime(t - 30_000); // the clock moved back by 30 s (NTP)
+      expect((await a(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(counters.sends).toBe(3);
   });
 
   it("(o) a settled record survives compaction long enough for a waiting process to find it", async () => {
@@ -319,7 +341,9 @@ describe("P0-2 stage 2: a call that waited for another process's lock is not a n
     });
     await store.updateAttemptState("k1", { state: "SETTLED_CONFIRMED", updatedAtUtc: iso });
     await store.compact();
-    expect(await store.findSettledSince("dk", t0)).toMatchObject({ attemptId: "k1", state: "SETTLED_CONFIRMED" });
-    expect(await store.findSettledSince("dk", t0 + 1)).toBeNull();
+    expect(await store.listAttemptsOfRequest("dk")).toEqual([
+      expect.objectContaining({ attemptId: "k1", state: "SETTLED_CONFIRMED" }),
+    ]);
+    expect(await store.listAttemptsOfRequest("other")).toEqual([]);
   });
 });

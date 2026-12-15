@@ -178,7 +178,7 @@ describe("P0-2 F1: a WAL reached through a link stays one WAL with one lock", { 
       }
       await store.compact();
       expect(await store.listUnresolved()).toEqual([]);
-      await store.findSettledSince("x", 0);
+      await store.listAttemptsOfRequest("x");
     } finally {
       Object.assign(p, orig);
       syncBuiltinESMExports();
@@ -252,7 +252,8 @@ async function bridgeLosingLockFor(loseFor: string, sends: Record<string, number
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
     findRecentReconciledSettled: (d, w, n) => inner.findRecentReconciledSettled(d, w, n),
-    findSettledSince: (d, s) => inner.findSettledSince(d, s),
+    listAttemptsOfRequest: (d) => inner.listAttemptsOfRequest(d),
+    isPaymentLockHeld: () => inner.isPaymentLockHeld(),
   };
   const jwks = await getFoundryPublicJwks(SIGNING_SECRET);
   const ext = "https://external-api.example/v1/weather";
@@ -340,9 +341,9 @@ describe("P0-2 F2: safe_x402_request gives back the budget of a payment the lost
 // ---------------------------------------------------------------------------------------------------------
 // F3 / F4
 describe("P0-2 F3 F4: the in-memory store and the lock wait", () => {
-  it("(F3) the in-memory store has no findSettledSince; a retry right after a settled call is paid as in 0.4.6", async () => {
+  it("(F3) the in-memory store has no listAttemptsOfRequest; a retry right after a settled call is paid as in 0.4.6", async () => {
     const mem = new InMemoryPaymentAttemptStore();
-    expect("findSettledSince" in mem).toBe(false);
+    expect("listAttemptsOfRequest" in mem).toBe(false);
     let sends = 0;
     const fetch = createSafeX402Fetch({
       foundryOrigin: ORIGIN,
@@ -357,7 +358,7 @@ describe("P0-2 F3 F4: the in-memory store and the lock wait", () => {
         return Response.json({ ok: true });
       },
     });
-    // No pause between the two: with findSettledSince on this store, the second could land in the same ms.
+    // No pause between the two (0.4.6 behaviour).
     expect((await fetch(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
     expect((await fetch(TARGET, { method: "POST", body: "{}" })).status).toBe(200);
     expect(sends).toBe(2);
@@ -499,7 +500,8 @@ async function duplicateAfterLinkChange(kind: LinkKind, change: "cut" | "repoint
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
     findRecentReconciledSettled: (d, ms, n) => inner.findRecentReconciledSettled(d, ms, n),
-    findSettledSince: (d, s) => inner.findSettledSince(d, s),
+    listAttemptsOfRequest: (d) => inner.listAttemptsOfRequest(d),
+    isPaymentLockHeld: () => inner.isPaymentLockHeld(),
   };
   let sends = 0;
   const fetch = createSafeX402Fetch({
@@ -611,7 +613,10 @@ describe("P0-2 G2 G3", { timeout: 60_000 }, () => {
       p.open = origOpen;
       syncBuiltinESMExports();
     }
-    expect(opensOnLink).toEqual(["wx", "a"]);
+    // 05n 3 / 05r J8: on Windows, "wx" through a file symlink already follows the link and creates the target,
+    // so the "a" step is not needed; on Linux and macOS "wx" meets the link itself (EEXIST) and "a" creates it.
+    expect(opensOnLink).toEqual(process.platform === "win32" ? ["wx"] : ["wx", "a"]);
+    expect(existsSync(real)).toBe(true);
     expect(counters.sends).toBe(1);
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(walLines(real).map((l) => l.op)).toEqual(["insert", "patch"]);
@@ -660,12 +665,15 @@ describe("P0-2 H1 H2: the held lock, found by path", { timeout: 30_000 }, () => 
     symlinkSync(realDir, via, process.platform === "win32" ? "junction" : "dir");
     const walAbs = join(via, "wal.jsonl");
     const walRel = relative(process.cwd(), walAbs);
-    expect(isAbsolute(walRel)).toBe(false); // same drive as the working folder
+    // 05n 4 / 05r J8: on the Windows runner the temp folder is on another drive than the working folder, so no
+    // relative spelling exists there; the relative check then is skipped (it runs on Linux, macOS and this PC).
+    const relativeExists = !isAbsolute(walRel);
     await withWalLock(walAbs, async (ctx) => {
       removeLink(via); // no realpath to fall back on from here
       expect(await currentWalLock(walAbs)).toBe(ctx);
-      expect(await currentWalLock(walRel)).toBe(ctx);
+      if (relativeExists) expect(await currentWalLock(walRel)).toBe(ctx);
     });
+    if (!relativeExists) console.info(`(H2) relative check skipped: ${tmpdir()} is on another drive than ${process.cwd()}`);
   });
 });
 

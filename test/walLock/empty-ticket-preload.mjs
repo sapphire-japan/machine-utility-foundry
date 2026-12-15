@@ -14,6 +14,10 @@ fs.promises.open = async (path, flags, mode) => {
     handle.writeFile = async () => {
       throw fail("ENOSPC: no space left on device, write");
     };
+    // 05r J9: the ticket body is written with positional writes from byte 0.
+    handle.write = async () => {
+      throw fail("ENOSPC: no space left on device, write");
+    };
   }
   return handle;
 };

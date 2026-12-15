@@ -422,11 +422,6 @@ export interface PaymentAttemptStore {
     nowMs?: number,
   ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
   /**
-   * A settled attempt (`SETTLED_CONFIRMED` / `RECONCILED_SETTLED`) of the same request whose settlement was
-   * recorded at or after `sinceMs`. A call that arrived before that moment ran together with that attempt,
-   * so it is a duplicate, never a new call (P0-2: the same rule the in-process mutex gives one process).
-   */
-  /**
    * Writes `patch` only if the record is still in `expected.state` with the same nonce, re-reading under the
    * store's lock; returns whether it wrote (03-design 4.3). Stores without it get a plain update.
    */
@@ -435,10 +430,19 @@ export interface PaymentAttemptStore {
     expected: Pick<PaymentAttemptRecord, "state" | "nonce">,
     patch: Partial<Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">>,
   ): Promise<boolean> | boolean;
-  findSettledSince?(
-    requestDigest: string,
-    sinceMs: number,
-  ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
+  /**
+   * Every record of `requestDigest` in the store, in any state (P0-2, 05r J1). A paid call reads it once when it
+   * arrives (outside the lock) and again inside the lock: an attempt that was in flight when it arrived, or that
+   * appeared after it arrived, and is settled now ran together with this call, so this call is not signed.
+   * No clock is compared. Only stores shared between processes (with `withPaymentLock`) need it.
+   */
+  listAttemptsOfRequest?(requestDigest: string): Promise<PaymentAttemptRecord[]>;
+  /**
+   * True if the current async call chain already holds this store's payment lock (P0-2, 05r J3). A paid call
+   * started from inside a paid call of the same store is refused at once (`WAL_LOCK_REENTRANT`), before it
+   * waits for anything.
+   */
+  isPaymentLockHeld?(): Promise<boolean>;
 }
 
 export type BaseUsdcReconciliationStatus =

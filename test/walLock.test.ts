@@ -500,7 +500,7 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
   }, 30_000);
 
-  it("(e3, Fable 1-3) a view read before a person deleted .lock.d: the late ticket is not held, and never two holders", async () => {
+  it("(e3, Fable 1-3, 05r J4) a view read before a person deleted .lock.d: the late ticket is taken back, the new chain's holder keeps the lock, never two holders", async () => {
     const wal = newWal("stale-deleted");
     const a = await startChild();
     const c = await startChild();
@@ -513,13 +513,16 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     const cHold = startLock(c, { wal, waitRelease: true });
     expect((await cHold.held()).gen).toBe(1); // C starts a new chain and holds g-1
     s.resume();
-    const r = await bLock.done;
-    // B's late g-4 had no basis (g-3 is gone), so B released it at once and then took g-5 in order.
-    expect(r).toMatchObject({ ok: true, gen: 5, stillHeld: true });
-    expect(existsSync(join(lockDirOf(wal), `g-4.${s.c.instanceId}.rel`))).toBe(true);
+    // B's late g-4 was placed over a g-3 that is gone (C's g-1 of the new chain is below it). Before 05r J4, B
+    // released g-4 and took g-5 over it while C still held g-1 (C only learned afterwards: 05q 4). Now B takes
+    // g-4 back and judges C's g-1 like any ticket: alive, so B waits.
+    const early = await Promise.race([bLock.done.then(() => "B finished"), sleep(2000).then(() => "B waiting")]);
+    expect(early).toBe("B waiting");
+    expect(existsSync(join(lockDirOf(wal), "g-4"))).toBe(false);
+    expect(existsSync(join(lockDirOf(wal), `g-4.${s.c.instanceId}.rel`))).toBe(false);
     c.release(cHold.id);
-    // C learns it lost the lock (its callers must not write or send: stage 2 checks assertHeld).
-    expect(await cHold.done).toMatchObject({ ok: true, stillHeld: false });
+    expect(await cHold.done).toMatchObject({ ok: true, stillHeld: true }); // C never lost it
+    expect(await bLock.done).toMatchObject({ ok: true, gen: 2, stillHeld: true }); // then B, in order
   }, 30_000);
 
   it("(k1) every refusal leaves exactly one diagnostic in the refusing process, with its code", async () => {

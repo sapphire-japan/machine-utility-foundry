@@ -2,17 +2,23 @@
 // processes, many rounds, and processes killed (SIGKILL) at random moments. Everything runs on 127.0.0.1
 // (preload.mjs blocks every other host); the key is the repo tests' never-funded key.
 //
-//   node stress-kill.repro.mjs <dist> [--procs 10] [--keys 8] [--rounds 30] [--kill 0.6] [--seed 1]
+//   node stress-kill.repro.mjs <dist> [--procs 10] [--keys 8] [--rounds 30] [--kill 0.6] [--late 0.4] [--seed 1]
 //
-// Each round, every live process makes one call per key (args {k}), in a random order, all at once. The same
-// key from two processes in one round is the same call. The payee holds each paid request 200-600 ms, so
-// every call of a round has its unpaid 402 answered long before the first payment of the round is answered.
+// Each round, every live process makes one call per key (args {k}), in a random order. The same key from two
+// processes in one round is the same call. The payee holds each paid request 200-600 ms. Most calls start at
+// once; a share (--late, 05r) starts 100-1300 ms later, i.e. while other calls of the same key are being sent,
+// answered, or having their settlement written (stress-preload.mjs holds 1 in 3 SETTLED_CONFIRMED writes for
+// 500 ms: 05q 1, the payee has answered but the WAL still says SIGNED_IN_FLIGHT).
 // In some rounds 1-2 processes are killed after a random delay; they are restarted for the next round.
 // "Settled on chain" = the payee received the payment (the fake RPC answers authorizationState from that).
 //
 // Counted and checked:
-//  1. doubles = 0: two payments of the same call (same round and key) where the later call's 402 was answered
-//     before the earlier payment was answered (both in flight together).
+//  1. doubles = 0: two payments of the same call (same round and key) where the later call ARRIVED (05r J1: its
+//     first WAL read for the request, outside the lock, as the process reports it) before the earlier payment
+//     was first written as settled (its own SETTLED_CONFIRMED, or RECONCILED_SETTLED by another process). Such a call saw the earlier one unresolved or not at all, so it must not
+//     sign. A call whose read overlaps that write is counted as "ambiguous", not judged. For a build that does not
+//     report arrivals (0.4.6, 9180caa), the server's answer to its unpaid request stands for the arrival (earlier
+//     than the real arrival, so a stricter test).
 //  2. crash-retry doubles = 0: a payment of a key while an earlier payment of that key, whose process was
 //     killed and which settled on chain, was still unresolved in the WAL, or within 115 s of its
 //     reconciliation as RECONCILED_SETTLED (the CLI's cooldown is 120 s).
@@ -43,6 +49,7 @@ const PROCS = opt("procs", 10);
 const KEYS = opt("keys", 8);
 const ROUNDS = opt("rounds", 30);
 const KILL_RATE = opt("kill", 0.6);
+const LATE = opt("late", 0.4);
 const SEED = opt("seed", 1);
 
 const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
@@ -135,7 +142,7 @@ function startFakes() {
 }
 
 // ---------- a real `cli.js mcp` process ----------
-function startCli(label, { origin, walPath }) {
+function startCli(label, { origin, walPath, events }) {
   const env = { ...process.env };
   delete env.MAX_PAYMENT_USD;
   delete env.SESSION_BUDGET_USD;
@@ -145,6 +152,7 @@ function startCli(label, { origin, walPath }) {
     FOUNDRY_WAL_PATH: walPath,
     P02_LOCAL_ORIGIN: origin,
     P02_PROC_LABEL: label,
+    P02_DIST: DIST,
     P02_PAUSE_COMPACT_RENAME: "0",
     P02_PAUSE_ARMED_APPEND: "0",
   });
@@ -175,6 +183,7 @@ function startCli(label, { origin, walPath }) {
     }
   });
   child.stderr.on("data", (d) => (stderr += d));
+  child.on("message", (m) => events?.push({ ...m, proc: label }));
   child.stdin.on("error", () => {});
   let nextId = 1;
   const api = {
@@ -236,6 +245,7 @@ function classify(msg) {
   const e = String(sc.error ?? "");
   let m;
   if ((m = /unresolved attempt (\S+) /.exec(e))) return { kind: "unresolved", id: m[1] };
+  if (/in flight when this call arrived and is no longer in the WAL/.test(e)) return { kind: "gone" };
   if (/while this call was waiting/.test(e)) return { kind: "settledTogether" };
   if (/automatic retry paused during cooldown/.test(e)) return { kind: "cooldown" };
   if (/\(RECONCILED_SETTLED\), response was lost/.test(e)) return { kind: "reconciledSettled" };
@@ -244,19 +254,20 @@ function classify(msg) {
   return { kind: "other", error: e.slice(0, 300) };
 }
 
-test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, random kills -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
+test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, late calls ${LATE}, random kills -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
   const fakes = await startFakes();
   const st = fakes.st;
   const dir = mkdtempSync(join(tmpdir(), "p02stress-"));
   const walPath = join(dir, "wal.jsonl");
-  const opts = { origin: fakes.origin, walPath };
+  const events = []; // from stress-preload.mjs: {t:"arrival"|"settled", proc, ...}
+  const opts = { origin: fakes.origin, walPath, events };
   const procs = [];
   t.after(async () => {
     for (const p of procs) if (p && !p.dead) p.kill();
     await fakes.close();
   });
 
-  const counts = { calls: 0, paid: 0, killed: 0, unresolved: 0, settledTogether: 0, cooldown: 0, reconciledSettled: 0, lockRefused: 0, orphanPause: 0, other: 0 };
+  const counts = { calls: 0, late: 0, paid: 0, killed: 0, unresolved: 0, settledTogether: 0, gone: 0, cooldown: 0, reconciledSettled: 0, lockRefused: 0, orphanPause: 0, other: 0 };
   const others = [];
   const kills = [];
   // Every attempt seen in the WAL (scanned after each round): where it came from and how it ended. A live
@@ -269,7 +280,7 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   const scanWal = (round, killedThisRound) => {
     const wal = replayWal(walPath);
     for (const [id, r] of wal) {
-      if (!seen.has(id)) seen.set(id, { round, killRound: killedThisRound, digest: r.requestDigest, nonce: String(r.nonce).toLowerCase(), validBefore: Number(r.validBefore) });
+      if (!seen.has(id)) seen.set(id, { round, killRound: killedThisRound, digest: r.requestDigest, nonce: String(r.nonce).toLowerCase(), validBefore: Number(r.validBefore), createdAt: Date.parse(r.createdAtUtc) });
     }
     return wal;
   };
@@ -282,7 +293,13 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
     const calls = [];
     for (const p of procs) {
       const keys = Array.from({ length: KEYS }, (_, k) => k).sort(() => rand() - 0.5);
-      for (const k of keys) calls.push({ round, proc: p.label, key: k, res: p.call("stress_tool", { k }) });
+      for (const k of keys) {
+        // 05r: some calls arrive while others of the same key are being sent or settled.
+        const late = rand() < LATE ? 100 + Math.floor(rand() * 1200) : 0;
+        if (late) counts.late += 1;
+        const res = late ? sleep(late).then(() => p.call("stress_tool", { k })) : p.call("stress_tool", { k });
+        calls.push({ round, proc: p.label, key: k, late, res });
+      }
     }
     counts.calls += calls.length;
     let killedThisRound = [];
@@ -353,22 +370,55 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   const leftoversWithoutKill = [...leftovers.values()].filter((l) => !l.killRound).length;
   const blockedByLeftover = counts.unresolved + counts.reconciledSettled + counts.cooldown;
 
-  // 1. doubles within a round
+  // 1. doubles within a round, judged by what the later call could see when it arrived (05r J1)
   const doubles = [];
+  const ambiguous = [];
   const byRoundKey = new Map();
   for (const p of st.paid) {
     const k = `${p.round}:${p.key}`;
     if (!byRoundKey.has(k)) byRoundKey.set(k, []);
     byRoundKey.get(k).push(p);
   }
+  const attemptOfNonce = new Map([...seen].map(([id, s]) => [s.nonce, { id, ...s }]));
+  // The first write that made each attempt settled in the WAL, by whichever process wrote it: from then on a
+  // newly arriving call sees it settled and is a new call (05r J1).
+  const settledEv = new Map();
+  for (const e of events) if (e.t === "settled" && !(settledEv.get(e.attemptId)?.writeStart <= e.writeStart)) settledEv.set(e.attemptId, e);
+  const arrivals = events.filter((e) => e.t === "arrival");
+  const arrivalMode = arrivals.length > 0 ? "reported arrival" : "402 answer (no arrival reported by this build)";
+  // Calls that arrived while an attempt of the same request was in flight: its record already written, its
+  // settlement not yet (05q 1). Every one of them must end without a payment of its own (check 1).
+  const midSend = arrivals.filter((e) =>
+    [...seen].some(([id, s]) => {
+      const w = settledEv.get(id);
+      return s.digest === e.digest && s.createdAt <= e.readStart && w && e.readDone < w.writeStart;
+    }),
+  ).length;
+  let byLeftover = 0;
+  let settledUnseen = 0;
   for (const pays of byRoundKey.values()) {
     pays.sort((a, b) => a.recvAt - b.recvAt);
     for (let j = 1; j < pays.length; j++) {
       const p2 = pays[j];
+      const a2 = attemptOfNonce.get(p2.nonce);
+      const arr = arrivals.filter((e) => e.proc === p2.proc && a2 && e.digest === a2.digest && e.readDone <= p2.recvAt).pop();
       const u2 = st.unpaid.filter((u) => u.round === p2.round && u.proc === p2.proc && u.key === p2.key && u.at <= p2.recvAt).pop();
+      const from = arr ? arr.readStart : u2?.at; // when its view of the WAL may start
+      const to = arr ? arr.readDone : u2?.at; // when it is complete
       for (let i = 0; i < j; i++) {
         const p1 = pays[i];
-        if (!u2 || p1.respAt === null || u2.at < p1.respAt) doubles.push({ round: p1.round, key: p1.key, first: p1, second: p2, secondUnpaidAt: u2?.at ?? null });
+        const a1 = attemptOfNonce.get(p1.nonce);
+        const s1 = a1 ? settledEv.get(a1.id) : undefined;
+        if (!s1) {
+          // p1 never wrote SETTLED_CONFIRMED itself: a leftover of a killed process (judged by check 2), or a
+          // write whose report was lost with a kill.
+          if (a1 && leftovers.has(a1.id)) byLeftover += 1;
+          else settledUnseen += 1;
+          continue;
+        }
+        const pair = { round: p1.round, key: p1.key, first: p1, second: p2, arrival: arr ?? null, unpaidAt: u2?.at ?? null, settledWrite: s1 };
+        if (from === undefined || to < s1.writeStart) doubles.push(pair);
+        else if (from < s1.writtenAt) ambiguous.push(pair);
       }
     }
   }
@@ -410,6 +460,13 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
     resolvedAtEnd,
     unresolvedAtEnd: unresolvedEnd.length,
     statusUnresolvedCount: statusSc.unresolvedOutcomeUnknownCount ?? null,
+    doubleCheckBy: arrivalMode,
+    arrivalsReported: arrivals.length,
+    settledWritesReported: settledEv.size,
+    laterPaymentsOverLeftover: byLeftover,
+    laterPaymentsOverUnreportedSettle: settledUnseen,
+    arrivalsMidSend: midSend,
+    ambiguous: ambiguous.length,
     doubles: doubles.length,
     crashRetryDoubles: crashRetryDoubles.length,
     wrongResolution: wrongResolution.length,
@@ -431,4 +488,5 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   assert.equal(wrongResolution.length, 0, "a leftover was reconciled to the wrong state");
   assert.ok(counts.paid > 0, "nothing was paid");
   if (KILL_RATE > 0 && ROUNDS >= 3) assert.ok(kills.length > 0, "no process was killed");
+  if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) assert.ok(midSend > 0, "no call arrived while another of its request was in flight");
 });

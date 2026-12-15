@@ -11,6 +11,9 @@ import { recordSdkDiagnostic } from "./diagnostics.js";
  * Nobody ever deletes or rewrites another process's live ticket. Taking over means placing the next
  * generation, and `link` / `open(wx)` lets exactly one process place it. A holder is passed over only
  * when it is released, or when its death is proven by OS evidence (never by time).
+ * After placing `g-<n+1>`, the placer checks that `g-<n>` is still the very ticket it judged (same writer, and its
+ * release marker if it was "released"). If not, it removes its own `g-<n+1>` again, so the `g-<n>` holder holds
+ * again and is judged like any ticket (05r J4).
  */
 
 export type WalLockErrorCode =
@@ -18,7 +21,9 @@ export type WalLockErrorCode =
   | "WAL_LOCK_HOLDER_UNVERIFIABLE"
   | "WAL_LOCK_RELEASE_STUCK"
   | "WAL_LOCK_REENTRANT"
-  | "WAL_LOCK_LOST";
+  | "WAL_LOCK_LOST"
+  /** The WAL file has more than one hard link: each path would get its own lock (05r J5). Nothing is signed. */
+  | "WAL_LOCK_HARD_LINKED";
 
 export class WalLockError extends Error {
   public readonly code: WalLockErrorCode;
@@ -92,10 +97,13 @@ const LSTART_RE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}
 interface FsStat {
   dev: bigint | number;
   ino: bigint | number;
+  nlink: bigint | number;
   mtimeMs: number;
 }
 interface FsHandle {
   writeFile(data: string): Promise<void>;
+  truncate(len?: number): Promise<void>;
+  write(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesWritten: number }>;
   close(): Promise<void>;
 }
 interface FsMod {
@@ -463,7 +471,12 @@ function probeWindowsPipe(mods: Mods, pipe: string): Promise<"enoent" | "connect
   });
 }
 
-const psCache = new Map<string, { atMs: number; verdict: Verdict }>();
+/**
+ * macOS: what `ps` said about a pid, read at most once per PS_MIN_INTERVAL_MS. Only the reading is kept, never a
+ * verdict: every ticket is judged against it on the spot, so two tickets with the same pid and instanceId but
+ * different evidence never share an answer (05n 1, 05r J6).
+ */
+const psCache = new Map<number, { atMs: number; ps: { stat: string; lstart: string } | null }>();
 
 async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
   if (t.instanceId === INSTANCE_ID) return "alive";
@@ -497,18 +510,23 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
     return "alive";
   }
   if (platform === "darwin") {
-    const key = `${t.pid}:${t.instanceId}`;
-    const cached = psCache.get(key);
-    if (cached && Date.now() - cached.atMs < PS_MIN_INTERVAL_MS) return cached.verdict;
-    const ps = await readPsStatLstart(mods, t.pid);
-    let verdict: Verdict = "unknown";
-    if (ps) {
-      if (ps.stat.startsWith("Z")) verdict = "dead";
-      else if (t.lstart !== undefined && ps.lstart !== t.lstart) verdict = "dead";
-      else verdict = "alive";
+    const judgePs = (ps: { stat: string; lstart: string } | null): Verdict => {
+      if (!ps) return "unknown";
+      if (ps.stat.startsWith("Z")) return "dead";
+      if (t.lstart !== undefined && ps.lstart !== t.lstart) return "dead";
+      return "alive";
+    };
+    const cached = psCache.get(t.pid);
+    if (cached && Date.now() - cached.atMs < PS_MIN_INTERVAL_MS) {
+      const v = judgePs(cached.ps);
+      // A cached reading may only hold a ticket back. "dead" is said only from a fresh reading: within the
+      // interval the pid may have been reused by the process that wrote this ticket.
+      if (v !== "dead") return v;
     }
-    psCache.set(key, { atMs: Date.now(), verdict });
-    return verdict;
+    const ps = await readPsStatLstart(mods, t.pid);
+    if (psCache.size > 256) psCache.clear();
+    psCache.set(t.pid, { atMs: Date.now(), ps });
+    return judgePs(ps);
   }
   if (platform === "win32") {
     if (!t.pipe) return "unknown";
@@ -599,13 +617,24 @@ async function placeTicket(mods: Mods, lockDir: string, gen: number, json: strin
   } catch {
     return false;
   }
+  // Always the whole ticket from byte 0 of an emptied file: a second try after a partial write must replace the
+  // first bytes, never append after them (05r J9).
+  const writeWhole = async () => {
+    const bytes = new TextEncoder().encode(json);
+    await handle.truncate(0);
+    for (let off = 0; off < bytes.length; ) {
+      const { bytesWritten } = await handle.write(bytes, off, bytes.length - off, off);
+      if (!(bytesWritten > 0)) throw new Error("lock ticket write made no progress");
+      off += bytesWritten;
+    }
+  };
   try {
-    await handle.writeFile(json);
+    await writeWhole();
   } catch (err) {
     // The ticket exists but may be partial; others will treat it as unreadable and wait.
     recordSdkDiagnostic("wal_lock_ticket_write_failed", err);
     try {
-      await handle.writeFile(json);
+      await writeWhole();
     } catch {}
   } finally {
     try {
@@ -703,6 +732,8 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
     const view = await readDir(mods, lockDir);
     const n = view.maxGen;
     let proceed = n === 0;
+    // The ticket a "pass over g-n" decision was based on (05r J4): its writer and why it was passed over.
+    let basis: { instanceId: string; verdict: "released" | "dead" } | null = null;
     if (!proceed) {
       const t = await readTicket(mods, lockDir, n);
       let verdict: Verdict;
@@ -710,8 +741,9 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
       else if (!t) verdict = "unverifiable";
       else verdict = await judgeHolder(mods, t);
       lastVerdict = verdict;
-      if (verdict === "released" || verdict === "dead") {
+      if ((verdict === "released" || verdict === "dead") && t) {
         proceed = true;
+        basis = { instanceId: t.instanceId, verdict };
       } else {
         const blockId = { gen: n, instanceId: t ? t.instanceId : null };
         if (!firstBlock) firstBlock = blockId;
@@ -730,7 +762,42 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
       const ticket = await buildTicket(mods, gen);
       if (await placeTicket(mods, lockDir, gen, JSON.stringify(ticket))) {
         const after = await readDir(mods, lockDir);
-        const ok = after.maxGen === gen && (n === 0 || after.tickets.has(n) || hasRelFor(after, n));
+        // Taken only if nothing newer appeared AND g-n is still the very ticket the decision was based on: the
+        // same writer, and for "released" its own release marker. A same-numbered g-n of a new series (the folder
+        // was removed and refilled meanwhile) is a different ticket and may be live: not taken (05q 4, 05r J4).
+        let ok = after.maxGen === gen;
+        let basisGone = false;
+        if (ok && basis) {
+          const still = await readTicket(mods, lockDir, n);
+          ok =
+            still !== null &&
+            still.instanceId === basis.instanceId &&
+            (basis.verdict === "dead" || after.rels.has(relName(n, basis.instanceId)));
+          basisGone = !ok;
+        }
+        if (basisGone) {
+          // Our ticket is on top, but it was placed over a g-n we never judged (it may be live). A release marker
+          // would let us, or anyone, pass over it next and hold while that g-n's holder is still between its last
+          // check and its write. Take our own ticket away instead: the g-n holder holds again, and it is judged
+          // like any other ticket (05r J4). If removing fails, fall back to the release marker.
+          recordSdkDiagnostic(
+            "wal_lock_basis_changed",
+            new WalLockError("WAL_LOCK_BUSY", "the ticket this decision was based on changed; not taken"),
+          );
+          try {
+            await mods.fs.unlink(mods.path.join(lockDir, `g-${gen}`));
+            backoff = 10;
+            firstBlock = null;
+            sameUnverifiableThroughout = true;
+            if (Date.now() < deadline) continue;
+            throw new WalLockError(
+              "WAL_LOCK_BUSY",
+              `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+            );
+          } catch (err) {
+            if (err instanceof WalLockError) throw err;
+          }
+        }
         // The ticket must read back as ours (the O_EXCL fallback may leave it empty or partial).
         const mine = ok && (await readTicket(mods, lockDir, gen))?.instanceId === INSTANCE_ID;
         if (ok && mine) {
@@ -780,12 +847,6 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
     await sleep(Math.min(backoff, Math.max(1, deadline - Date.now())) + jitter);
     backoff = Math.min(100, backoff * 2);
   }
-}
-
-function hasRelFor(view: DirView, gen: number): boolean {
-  const prefix = `g-${gen}.`;
-  for (const r of view.rels) if (r.startsWith(prefix)) return true;
-  return false;
 }
 
 /* ---------------------------------------------------------------- in-process queue + public API */
@@ -857,6 +918,17 @@ export async function withWalLock<T>(
   // from inside the call that holds it (05g G1).
   if (await currentWalLock(walPath)) throw reentrant();
   const { realWalPath, lockDir, key } = await resolveWalLockPaths(walPath);
+  // 05r J5: realpath does not join hard links. Two hard-linked paths of one file would get two lock folders and
+  // two holders at once, so a WAL with more than one link is never used to pay.
+  const links = Number((await mods.fs.stat(realWalPath)).nlink);
+  if (links > 1) {
+    const err = new WalLockError(
+      "WAL_LOCK_HARD_LINKED",
+      `The WAL file ${realWalPath} has ${links} hard links, so another path could take a second payment lock for it; no payment was signed. Keep one path to the WAL and do not hard-link it.`,
+    );
+    recordSdkDiagnostic("wal_lock_refused", err);
+    throw err;
+  }
   const held = mods.als.getStore();
   if (held?.has(key)) throw reentrant();
   const diskWaitMs =

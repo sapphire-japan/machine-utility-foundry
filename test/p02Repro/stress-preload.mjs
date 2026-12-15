@@ -1,21 +1,92 @@
 // Preload for stress-kill.repro.mjs, loaded AFTER preload.mjs (which keeps every request on 127.0.0.1).
-//  1. Tags each request to the test's own server with this process's label (header x-p02-proc), so the test
-//     can tell which process made which call.
+//  1. Tags each request to the test's own server with this process's label (header x-p02-proc), so the
+//     test can tell which process made which call.
 //  2. Holds about 1 in 3 signed payments for 400 ms before sending them. The attempt is already durable in
 //     the WAL then, so a kill in that time leaves a record whose payment never left: the case a later RPC check
 //     must resolve as not settled. Only WHEN changes, not what is sent.
+//  3. (05r) Holds about 1 in 3 SETTLED_CONFIRMED writes for 500 ms: the payee has answered and the call has
+//     taken its settlement time, but the WAL still says SIGNED_IN_FLIGHT (05q 1: a slow disk, or a wait for the
+//     lock). Only WHEN changes, not what is written.
+//  4. (05r) Tells the test (IPC) two moments it cannot see from outside:
+//     - {t:"arrival", digest, readStart, readDone}: a paid call's first read of the WAL for its request, outside
+//       the lock (the moment the call ARRIVED, 05r J1);
+//     - {t:"settled", attemptId, state, writeStart, writtenAt}: when a patch that makes an attempt settled
+//       (its own SETTLED_CONFIRMED, or RECONCILED_SETTLED by any process's RPC check) was written and synced.
+//     With them a "double" is judged by what the call could see, not guessed from the server's times.
 // Nothing is written to stdout.
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
 const LOCAL = process.env.P02_LOCAL_ORIGIN;
 const LABEL = process.env.P02_PROC_LABEL ?? "?";
+const WAL = process.env.FOUNDRY_WAL_PATH;
+const DIST = process.env.P02_DIST;
 const inner = globalThis.fetch;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const realOf = (p) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+};
+const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
 
 globalThis.fetch = async (input, init) => {
   const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   if (LOCAL && new URL(href).origin === new URL(LOCAL).origin && !(input instanceof Request)) {
     const headers = new Headers(init?.headers);
     headers.set("x-p02-proc", LABEL);
-    if (headers.has("payment-signature") && Math.random() < 1 / 3) await new Promise((r) => setTimeout(r, 400));
+    if (headers.has("payment-signature") && Math.random() < 1 / 3) await sleep(400);
     return inner(input, { ...init, headers });
   }
   return inner(input, init);
 };
+
+// 3 + 4b: the WAL append handle. A SETTLED_CONFIRMED patch line may wait before it is written; once synced,
+// the test is told.
+if (WAL) {
+  const origOpen = fs.promises.open;
+  fs.promises.open = async function patchedOpen(p, flags, mode) {
+    const handle = await origOpen.call(this, p, flags, mode);
+    if (flags !== "a" || !same(realOf(String(p)), realOf(WAL))) return handle;
+    let settled = null;
+    const origWrite = handle.write.bind(handle);
+    const origSync = handle.sync.bind(handle);
+    handle.write = async (buf, ...rest) => {
+      const text = typeof buf === "string" ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).toString("utf8");
+      const m = /"op":"patch","attemptId":"([^"]+)","patch":\{[^}]*"state":"(SETTLED_CONFIRMED|RECONCILED_SETTLED)"/.exec(text);
+      if (m && !settled) {
+        if (m[2] === "SETTLED_CONFIRMED" && Math.random() < 1 / 3) await sleep(500);
+        settled = { attemptId: m[1], state: m[2], writeStart: Date.now() };
+      }
+      return origWrite(buf, ...rest);
+    };
+    handle.sync = async () => {
+      const r = await origSync();
+      if (settled) process.send?.({ t: "settled", ...settled, writtenAt: Date.now() });
+      settled = null;
+      return r;
+    };
+    return handle;
+  };
+  syncBuiltinESMExports();
+}
+
+// 4a: arrival. The same module instance the CLI uses (same file URL), so its store class is the one patched.
+if (DIST) {
+  const mod = await import(pathToFileURL(join(DIST, "walStore.js")).href);
+  const proto = mod.FileWriteAheadPaymentStore?.prototype;
+  if (proto && typeof proto.listAttemptsOfRequest === "function" && typeof proto.isPaymentLockHeld === "function") {
+    const orig = proto.listAttemptsOfRequest;
+    proto.listAttemptsOfRequest = async function (digest) {
+      const outside = !(await this.isPaymentLockHeld());
+      const readStart = Date.now();
+      const out = await orig.call(this, digest);
+      if (outside) process.send?.({ t: "arrival", digest, readStart, readDone: Date.now() });
+      return out;
+    };
+  }
+}

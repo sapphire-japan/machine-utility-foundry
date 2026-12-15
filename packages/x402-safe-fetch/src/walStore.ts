@@ -1,19 +1,58 @@
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { PaymentAttemptRecord, PaymentAttemptStore, PaymentLock } from "./types.js";
-import { currentWalLock, getWalLockInstanceId, withWalLock, type WalLockContext } from "./walLock.js";
+import {
+  WalLockError,
+  currentWalLock,
+  getWalLockInstanceId,
+  withWalLock,
+  type WalLockContext,
+} from "./walLock.js";
 
 export interface KeyedMutex {
   runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T>;
 }
 
+interface KeyAls {
+  getStore(): ReadonlySet<string> | undefined;
+  run<R>(store: ReadonlySet<string>, fn: () => R): R;
+}
+let keyAlsPromise: Promise<KeyAls | null> | null = null;
+/** The keys the current async call chain holds, where AsyncLocalStorage exists (Node); else null. */
+function keyAls(): Promise<KeyAls | null> {
+  keyAlsPromise ??= (async () => {
+    try {
+      const spec = "node:async_hooks";
+      const ah = (await import(spec)) as { AsyncLocalStorage: new () => KeyAls };
+      return new ah.AsyncLocalStorage();
+    } catch {
+      return null; // a browser or Worker: no re-entry check, as in 0.4.6
+    }
+  })();
+  return keyAlsPromise;
+}
+let mutexSeq = 0;
+
 /**
  * Per-key FIFO async mutex (`Map<string, Promise<void>>`) that serializes critical sections
  * sharing a `requestDigest` and automatically deletes map entries once idle.
+ * Entering a key again from inside its own critical section (the same async call chain) throws
+ * `WAL_LOCK_REENTRANT` at once instead of waiting for itself forever (P0-2, 05r J3). Needs Node's
+ * AsyncLocalStorage; without it the mutex behaves as in 0.4.6.
  */
 export function createKeyedMutex(): KeyedMutex {
   const locks = new Map<string, Promise<void>>();
+  const id = `m${(mutexSeq += 1)}`;
   return {
     async runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+      const als = await keyAls();
+      const token = `${id}\u0000${key}`;
+      const held = als?.getStore();
+      if (held?.has(token)) {
+        throw new WalLockError(
+          "WAL_LOCK_REENTRANT",
+          "A paid call for the same request was started again from inside its own payment step (for example from a payment adapter); no payment was signed.",
+        );
+      }
       const prev = locks.get(key) ?? Promise.resolve();
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
@@ -23,7 +62,10 @@ export function createKeyedMutex(): KeyedMutex {
       locks.set(key, tail);
       await prev;
       try {
-        return await fn();
+        if (!als) return await fn();
+        const next = new Set(held ?? []);
+        next.add(token);
+        return await als.run(next, fn);
       } finally {
         release();
         if (locks.get(key) === tail) {
@@ -47,27 +89,6 @@ const COMPACT_RETAIN_SETTLED_MS = 10 * 60 * 1000;
 const MAX_LOCK_WAIT_MS = 60_000;
 /** After a compaction whose rename failed twice, automatic compaction pauses this long (05c F5). */
 const AUTO_COMPACT_PAUSE_AFTER_RENAME_FAILURE_MS = 60_000;
-
-/** The latest settled attempt of `requestDigest` recorded at or after `sinceMs` (see `findSettledSince`). */
-function pickSettledSince(
-  records: Iterable<PaymentAttemptRecord>,
-  requestDigest: string,
-  sinceMs: number,
-): PaymentAttemptRecord | null {
-  if (!Number.isFinite(sinceMs)) return null;
-  let latest: PaymentAttemptRecord | null = null;
-  let latestMs = -1;
-  for (const r of records) {
-    if (r.requestDigest !== requestDigest) continue;
-    if (r.state !== "SETTLED_CONFIRMED" && r.state !== "RECONCILED_SETTLED") continue;
-    const ts = Date.parse(r.updatedAtUtc);
-    if (Number.isFinite(ts) && ts >= sinceMs && ts > latestMs) {
-      latest = { ...r };
-      latestMs = ts;
-    }
-  }
-  return latest;
-}
 
 /**
  * Bounded in-memory `PaymentAttemptStore` safe for Cloudflare Workers, browsers, and long-lived processes.
@@ -173,8 +194,8 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     return latest;
   }
 
-  // No findSettledSince here (05c F3): this store is not shared between processes, and inside one process
-  // the digest mutex already hands a duplicate the settled record. It adds no new limit (00i 3-7).
+  // No listAttemptsOfRequest here (05c F3, 05r J1): this store is not shared between processes, and inside one
+  // process the digest mutex already hands a duplicate the in-flight record. It adds no new limit (00i 3-7).
 
   public getAll(): PaymentAttemptRecord[] {
     return Array.from(this.records.values(), (r) => ({ ...r }));
@@ -290,8 +311,14 @@ class CompactRenameError extends Error {
 
 /** Thrown by `listUnresolved` while an orphan patch may still point at a live authorization. */
 function orphanPauseError(o: { entry: PatchEntry; untilMs: number }): Error {
+  // 05r J9: a validBefore past what Date can show (an "until forever" uint256/uint64) must not turn this
+  // message into a RangeError.
+  const until =
+    Math.abs(o.untilMs) <= 8.64e15
+      ? new Date(o.untilMs).toISOString()
+      : `far in the future (validBefore ${String(o.entry.ref?.validBefore)})`;
   return new Error(
-    `WAL has a patch for payment attempt ${o.entry.attemptId} whose record is missing, and that authorization may still be valid until ${new Date(o.untilMs).toISOString()}; no payment is signed until then`,
+    `WAL has a patch for payment attempt ${o.entry.attemptId} whose record is missing, and that authorization may still be valid until ${until}; no payment is signed until then`,
   );
 }
 
@@ -417,7 +444,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     let lockWaitMs = typeof wait === "number" && Number.isFinite(wait) && wait >= 0 ? wait : undefined;
     if (lockWaitMs !== undefined && lockWaitMs > MAX_LOCK_WAIT_MS) {
       // 05c F4: a wait must stay well under the 10 minutes settled records are kept through compaction, or a
-      // call that waited could miss the attempt that settled meanwhile (findSettledSince).
+      // call that waited could miss the attempt that settled meanwhile (listAttemptsOfRequest, 05r J1).
       recordSdkDiagnostic(
         "wal_lock_wait_capped",
         new RangeError(`lockWaitMs ${lockWaitMs} is above ${MAX_LOCK_WAIT_MS}; ${MAX_LOCK_WAIT_MS} is used`),
@@ -594,7 +621,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         retained.push({ ...rec });
       } else if (rec.state === "RECONCILED_SETTLED" || rec.state === "SETTLED_CONFIRMED") {
         // SETTLED_CONFIRMED is kept for a while too: a call of another process that arrived while this one
-        // was settling must still find it (findSettledSince), even if the WAL is compacted meanwhile.
+        // was settling must still find it (listAttemptsOfRequest, 05r J1), even if the WAL is compacted meanwhile.
         const updatedMs = Date.parse(rec.updatedAtUtc);
         if (Number.isFinite(updatedMs) && nowMs - updatedMs < COMPACT_RETAIN_SETTLED_MS) {
           retained.push({ ...rec });
@@ -745,12 +772,20 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     });
   }
 
-  public findSettledSince(requestDigest: string, sinceMs: number): Promise<PaymentAttemptRecord | null> {
+  /** Every record of `requestDigest`, in any state (05r J1; see `PaymentAttemptStore.listAttemptsOfRequest`). */
+  public listAttemptsOfRequest(requestDigest: string): Promise<PaymentAttemptRecord[]> {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
       const allById = await this.readAllRecordsUnlocked(fs, await this.readPath(fs));
-      return pickSettledSince(allById.values(), requestDigest, sinceMs);
+      const out: PaymentAttemptRecord[] = [];
+      for (const r of allById.values()) if (r.requestDigest === requestDigest) out.push({ ...r });
+      return out;
     });
+  }
+
+  /** Whether the current async call chain already holds this WAL's payment lock (05r J3). Touches no disk. */
+  public async isPaymentLockHeld(): Promise<boolean> {
+    return (await currentWalLock(this.filePath)) !== null;
   }
 
   public compact(): Promise<void> {

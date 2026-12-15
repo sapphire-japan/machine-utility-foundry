@@ -316,6 +316,17 @@ function deriveMcpAttemptOutcomeFields(attempt: PaymentAttemptRecord) {
       attempt,
     };
   }
+  // 05r J2: an attempt the payee confirmed as settled (another process's call of the same request) is paid;
+  // the caller must not pay again, and reconciling has nothing to resolve.
+  if (attempt.state === "SETTLED_CONFIRMED") {
+    return {
+      code: "SETTLED_CONFIRMED" as const,
+      outcomeState: "SETTLED_CONFIRMED" as const,
+      settled: true as const,
+      doNotRetry: true as const,
+      attempt,
+    };
+  }
   return {
     code: "OUTCOME_UNKNOWN" as const,
     outcomeState: "OUTCOME_UNKNOWN" as const,
@@ -1038,7 +1049,9 @@ export class FoundryLocalMcpBridge {
         if (block.kind === "settledTogether") {
           return blocked(
             block.record,
-            `Blocked duplicate paid MCP retry: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same call settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
+            block.gone
+              ? `Blocked duplicate paid MCP retry: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same call was in flight when this call arrived and is no longer in the WAL; not signed, to prevent double payment`
+              : `Blocked duplicate paid MCP retry: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same call settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
           );
         }
         if (block.kind === "reconciledSettled") {

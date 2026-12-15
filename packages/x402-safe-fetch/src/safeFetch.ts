@@ -582,6 +582,7 @@ export function wrapFetchWithSafeX402(
       params.challengeRes.body?.cancel().catch((cancelErr) => {
         recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
       });
+    // 05r J9: the 402 body is closed on every way out, also when the section throws (lock refused, orphan pause).
     const { paymentHeaders, attemptId, inFlightRecord } = await runGuardedPaidSection({
       store: attemptStore,
       digestMutex,
@@ -628,7 +629,9 @@ export function wrapFetchWithSafeX402(
           throw new X402OutcomeUnknownError({
             targetUrl: params.url,
             attempt: block.record,
-            message: `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
+            message: block.gone
+              ? `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request was in flight when this call arrived and is no longer in the WAL; not signed, to prevent double payment`
+              : `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
           });
         }
         if (block.kind === "reconciledSettled") {
@@ -688,6 +691,9 @@ export function wrapFetchWithSafeX402(
           inFlightRecord: nextInFlightRecord,
         };
       },
+    }).catch(async (sectionErr: unknown) => {
+      await cancelChallenge();
+      throw sectionErr;
     });
     await cancelChallenge();
 
@@ -1434,7 +1440,12 @@ export async function fetchWithSafeFailover(params: {
           outcomeState: "OUTCOME_UNKNOWN",
           attemptRecord: err.attempt,
         });
-        if (!allowFailoverOnUnknown || err.attempt.state === "RECONCILED_SETTLED") {
+        // 05r J2: a settled attempt (by the payee's answer or on chain) is never paid again at another URL.
+        if (
+          !allowFailoverOnUnknown ||
+          err.attempt.state === "RECONCILED_SETTLED" ||
+          err.attempt.state === "SETTLED_CONFIRMED"
+        ) {
           throw err;
         }
         continue;
