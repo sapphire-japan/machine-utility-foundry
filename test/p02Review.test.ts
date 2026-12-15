@@ -11,7 +11,7 @@
 import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { canonicalHash as serverCanonicalHash } from "../src/engines/canonical";
 import { getFoundryPublicJwks, signFoundryVerdictDigest } from "../src/security";
@@ -28,7 +28,7 @@ import {
   type PaymentAttemptRecord,
   type PaymentAttemptStore,
 } from "../packages/x402-safe-fetch/src/index.js";
-import { parseProcStat, parsePsStatLstart } from "../packages/x402-safe-fetch/src/walLock.js";
+import { currentWalLock, parseProcStat, parsePsStatLstart, withWalLock } from "../packages/x402-safe-fetch/src/walLock.js";
 
 const THROWAWAY_KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
 const ORIGIN = "https://foundry.example.test";
@@ -594,17 +594,34 @@ describe("P0-2 G2 G3", { timeout: 60_000 }, () => {
     const real = join(dir, "real", "wal.jsonl");
     const link = join(dir, "link.jsonl");
     symlinkSync(real, link, "file"); // dangling
+    // 05l H1 (a): the open that creates the target through the link must be "a" (follows the link, never
+    // truncates), after "wx" met the link itself.
+    const opensOnLink: string[] = [];
+    const p = fs.promises as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const origOpen = p.open!;
+    p.open = function (this: unknown, ...args: unknown[]) {
+      if (String(args[0]) === link) opensOnLink.push(String(args[1]));
+      return origOpen.apply(this, args);
+    };
+    syncBuiltinESMExports();
     const counters = { sends: 0 };
-    expect((await payClient(link, counters)()).status).toBe(200);
+    try {
+      expect((await payClient(link, counters)()).status).toBe(200);
+    } finally {
+      p.open = origOpen;
+      syncBuiltinESMExports();
+    }
+    expect(opensOnLink).toEqual(["wx", "a"]);
     expect(counters.sends).toBe(1);
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(walLines(real).map((l) => l.op)).toEqual(["insert", "patch"]);
   });
 
-  it("(G3) any payment-lock error after signing (here WAL_LOCK_BUSY) gives the unsent payment back to the budget", async () => {
+  // 05l H1 (b): WAL_LOCK_REENTRANT too.
+  it.each(["WAL_LOCK_BUSY", "WAL_LOCK_REENTRANT"] as const)("(G3) any payment-lock error after signing (here %s) gives the unsent payment back to the budget", async (code) => {
     const sends: Record<string, number> = {};
     const { bridge, ext } = await bridgeLosingLockFor("https://external-api.example/v1/weather", sends, async () => {
-      throw new WalLockError("WAL_LOCK_BUSY", "The payment lock is held by another process (test).");
+      throw new WalLockError(code, `A payment-lock error (${code}, test).`);
     });
     const resp = (await bridge.handleRpcMessage({
       jsonrpc: "2.0",
@@ -616,6 +633,39 @@ describe("P0-2 G2 G3", { timeout: 60_000 }, () => {
     expect(sends.target ?? 0).toBe(0);
     expect(bridge.sessionSpentMicroUsdc).toBe(0n);
     expect(resp.result.structuredContent.signedUsdThisCall).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// 05l H1 (c), H2: finding the held lock without touching the disk
+describe("P0-2 H1 H2: the held lock, found by path", { timeout: 30_000 }, () => {
+  it("(H1c) lock folder removed while held, then withWalLock on the same path -> WAL_LOCK_REENTRANT; the folder is not re-created", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "p02-h1c-"));
+    const wal = join(dir, "wal.jsonl");
+    let innerRan = false;
+    await withWalLock(wal, async (ctx) => {
+      const lockDir = `${ctx.realWalPath}.lock.d`;
+      rmSync(lockDir, { recursive: true, force: true });
+      await expect(withWalLock(wal, async () => void (innerRan = true))).rejects.toMatchObject({ code: "WAL_LOCK_REENTRANT" });
+      expect(existsSync(lockDir)).toBe(false);
+    });
+    expect(innerRan).toBe(false);
+  });
+
+  it("(H2) a held lock is found by its absolute path, also from a relative spelling after the link is cut", async () => {
+    const base = mkdtempSync(join(tmpdir(), "p02-h2-"));
+    const realDir = join(base, "real");
+    mkdirSync(realDir);
+    const via = join(base, "via");
+    symlinkSync(realDir, via, process.platform === "win32" ? "junction" : "dir");
+    const walAbs = join(via, "wal.jsonl");
+    const walRel = relative(process.cwd(), walAbs);
+    expect(isAbsolute(walRel)).toBe(false); // same drive as the working folder
+    await withWalLock(walAbs, async (ctx) => {
+      removeLink(via); // no realpath to fall back on from here
+      expect(await currentWalLock(walAbs)).toBe(ctx);
+      expect(await currentWalLock(walRel)).toBe(ctx);
+    });
   });
 });
 

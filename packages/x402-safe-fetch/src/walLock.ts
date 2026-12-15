@@ -30,7 +30,10 @@ export class WalLockError extends Error {
 }
 
 export interface WalLockContext {
-  /** The WAL path as the caller passed it to `withWalLock` (may be a link). Used only to find this lock again. */
+  /**
+   * The WAL path the caller passed to `withWalLock`, made absolute (`path.resolve`; it may be a link). Used
+   * only to find this lock again.
+   */
   readonly walPath: string;
   /**
    * Real path of the WAL file (symlinks followed) when the lock was taken. Every read and write inside the
@@ -110,6 +113,7 @@ interface FsMod {
 interface PathMod {
   dirname(p: string): string;
   join(...p: string[]): string;
+  resolve(...p: string[]): string;
 }
 interface OsMod {
   uptime(): number;
@@ -878,7 +882,7 @@ export async function withWalLock<T>(
       throw err;
     }
     const ctx: WalLockContext = {
-      walPath,
+      walPath: mods.path.resolve(walPath), // 05l H2: absolute, so a relative path and a later chdir never mix two WALs
       realWalPath,
       gen,
       isHeld: () => isHeldOnDisk(mods, lockDir, gen),
@@ -905,7 +909,7 @@ export async function withWalLock<T>(
  * The lock of the WAL at `walPath` if the CURRENT async call chain holds it (it runs inside `withWalLock`
  * for that WAL), else null. The store uses it so that reads and writes made inside a paid call use that call's
  * lock and the real file it was taken on.
- * It creates nothing on disk (05g G1): first the same path string, then the real path of `walPath` against the
+ * It creates nothing on disk (05g G1): first the same absolute path (05l H2), then the real path of `walPath` against the
  * real path each held lock was taken on. If the lock directory was removed meanwhile, the lock found here
  * still fails `assertHeld()` with WAL_LOCK_LOST, so nothing is written.
  */
@@ -913,7 +917,8 @@ export async function currentWalLock(walPath: string): Promise<WalLockContext | 
   const mods = await loadMods();
   const held = mods.als.getStore();
   if (!held || held.size === 0) return null;
-  for (const ctx of held.values()) if (ctx.walPath === walPath) return ctx;
+  const absolute = mods.path.resolve(walPath);
+  for (const ctx of held.values()) if (ctx.walPath === absolute) return ctx;
   let real: string;
   try {
     real = await mods.fs.realpath(walPath);

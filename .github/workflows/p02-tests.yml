@@ -24,7 +24,7 @@ jobs:
   tests:
     name: tests (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +53,9 @@ jobs:
         run: node test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       - name: (n5) five real CLI processes x 20 different calls, one WAL
         run: node test/p02Repro/n5-five-processes.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: Stress (05l) 10 real CLI processes x 8 shared calls x 30 rounds, random SIGKILLs, one WAL
+        timeout-minutes: 25
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --seed "$(( ${{ strategy.job-index }} + 1 ))"
 
   clock:
     # The lock after the wall clock moves by +2 hours (03-design 8). Only the runner's clock is moved.
