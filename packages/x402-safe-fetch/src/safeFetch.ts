@@ -20,6 +20,7 @@ import {
   X402BlockedError,
   X402OutcomeUnknownError,
 } from "./types.js";
+import { runGuardedPaidSection } from "./paidSection.js";
 import {
   InMemoryPaymentAttemptStore,
   createKeyedMutex,
@@ -574,112 +575,76 @@ export function wrapFetchWithSafeX402(
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
-    // Serialize [cooldown check -> listUnresolved/reconcile -> sign -> recordSignedInFlight] per requestDigest
+    // [cooldown check -> listUnresolved / reconcile -> sign -> recordSignedInFlight], serialized per requestDigest
+    // in this process AND, with a file WAL, across every process sharing it (P0-2: the WAL payment lock),
     // so concurrent identical calls can never race past the pre-sign WAL guard and double-sign.
-    const { paymentHeaders, attemptId, inFlightRecord } = await digestMutex.runExclusive(
+    const cancelChallenge = () =>
+      params.challengeRes.body?.cancel().catch((cancelErr) => {
+        recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
+      });
+    const { paymentHeaders, attemptId, inFlightRecord } = await runGuardedPaidSection({
+      store: attemptStore,
+      digestMutex,
       requestDigest,
-      async () => {
-        // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
-        // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
-        if (settledRetryCooldownMs > 0) {
-          const nowMs = Date.now();
-          let recentSettled = attemptStore?.findRecentReconciledSettled
-            ? await attemptStore.findRecentReconciledSettled(
-                requestDigest,
-                settledRetryCooldownMs,
-                nowMs,
-              )
-            : null;
-          if (!recentSettled) {
-            const memHit = localSettledCooldowns.get(requestDigest);
-            if (memHit && nowMs - memHit.atMs < settledRetryCooldownMs) {
-              recentSettled = memHit.record;
-            } else if (memHit) {
-              localSettledCooldowns.delete(requestDigest);
-            }
-          }
-          if (recentSettled) {
-            await params.challengeRes.body?.cancel().catch((cancelErr) => {
-              recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
-            });
-            throw new X402OutcomeUnknownError({
-              targetUrl: params.url,
-              attempt: recentSettled,
-              message: `Blocked duplicate retry for ${params.url}: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain (RECONCILED_SETTLED); automatic retry paused during cooldown to prevent double payment`,
-            });
-          }
+      // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
+      // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
+      settledRetryCooldownMs,
+      localCooldownGet: (nowMs) => {
+        const memHit = localSettledCooldowns.get(requestDigest);
+        if (memHit && nowMs - memHit.atMs < settledRetryCooldownMs) return memHit.record;
+        if (memHit) localSettledCooldowns.delete(requestDigest);
+        return null;
+      },
+      localCooldownSet: (record) => {
+        if (settledRetryCooldownMs > 0) localSettledCooldowns.set(requestDigest, { atMs: Date.now(), record });
+      },
+      // [B] Pre-sign duplicate guard + automatic Base L2 reconciliation:
+      // never sign a fresh EIP-3009 nonce while an unresolved attempt for the same requestDigest exists in WAL,
+      // UNLESS block-pinned Base L2 reconciliation proves `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
+      reconcile: (dup) => {
+        const canReconcileBaseUsdc =
+          Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
+          (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
+        if (!canReconcileBaseUsdc) return null;
+        return reconcileBaseUsdcAuthorization({
+          authorizer: dup.authorizer!,
+          nonce: dup.nonce!,
+          validBefore: dup.validBefore!,
+          rpcUrls: options?.rpcUrls,
+          maxBlockAgeSec: options?.maxBlockAgeSec,
+          rawFetch,
+        });
+      },
+      onBlocked: async (block) => {
+        await cancelChallenge();
+        if (block.kind === "cooldown") {
+          throw new X402OutcomeUnknownError({
+            targetUrl: params.url,
+            attempt: block.record,
+            message: `Blocked duplicate retry for ${params.url}: previous attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) already settled on-chain (RECONCILED_SETTLED); automatic retry paused during cooldown to prevent double payment`,
+          });
         }
-
-        // [B] Pre-sign duplicate guard + automatic Base L2 reconciliation:
-        // never sign a fresh EIP-3009 nonce while an unresolved attempt for the same requestDigest exists in WAL,
-        // UNLESS block-pinned Base L2 reconciliation proves `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`).
-        if (attemptStore?.listUnresolved) {
-          const unresolved = await attemptStore.listUnresolved();
-          const matching = unresolved.filter(
-            (u) =>
-              u.requestDigest === requestDigest &&
-              (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
-          );
-          for (const dup of matching) {
-            const canReconcileBaseUsdc =
-              Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
-              (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
-
-            if (canReconcileBaseUsdc) {
-              const recon = await reconcileBaseUsdcAuthorization({
-                authorizer: dup.authorizer!,
-                nonce: dup.nonce!,
-                validBefore: dup.validBefore!,
-                rpcUrls: options?.rpcUrls,
-                maxBlockAgeSec: options?.maxBlockAgeSec,
-                rawFetch,
-              });
-              const reconIso = new Date().toISOString();
-              if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
-                await attemptStore.updateAttemptState(dup.attemptId, {
-                  state: "RECONCILED_NOT_SETTLED",
-                  updatedAtUtc: reconIso,
-                });
-                continue;
-              }
-              if (recon.status === "SETTLED") {
-                const settledRecord: PaymentAttemptRecord = {
-                  ...dup,
-                  state: "RECONCILED_SETTLED",
-                  updatedAtUtc: reconIso,
-                };
-                await attemptStore.updateAttemptState(dup.attemptId, {
-                  state: "RECONCILED_SETTLED",
-                  updatedAtUtc: reconIso,
-                });
-                if (settledRetryCooldownMs > 0) {
-                  localSettledCooldowns.set(requestDigest, {
-                    atMs: Date.now(),
-                    record: settledRecord,
-                  });
-                }
-                await params.challengeRes.body?.cancel().catch((cancelErr) => {
-                  recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
-                });
-                throw new X402OutcomeUnknownError({
-                  targetUrl: params.url,
-                  attempt: settledRecord,
-                  message: `Blocked duplicate retry for ${params.url}: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
-                });
-              }
-            }
-
-            await params.challengeRes.body?.cancel().catch((cancelErr) => {
-              recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
-            });
-            throw new X402OutcomeUnknownError({
-              targetUrl: params.url,
-              attempt: dup,
-              message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
-            });
-          }
+        if (block.kind === "settledTogether") {
+          throw new X402OutcomeUnknownError({
+            targetUrl: params.url,
+            attempt: block.record,
+            message: `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
+          });
         }
-
+        if (block.kind === "reconciledSettled") {
+          throw new X402OutcomeUnknownError({
+            targetUrl: params.url,
+            attempt: block.record,
+            message: `Blocked duplicate retry for ${params.url}: previous attempt ${block.dup.attemptId} (nonce=${String(block.dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+          });
+        }
+        throw new X402OutcomeUnknownError({
+          targetUrl: params.url,
+          attempt: block.record,
+          message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) exists in WAL`,
+        });
+      },
+      signAndRecord: async (lock) => {
         let signedHeaders: Record<string, string> | null = null;
         if (options?.paymentAdapter) {
           signedHeaders = await options.paymentAdapter.createPaymentHeaders(
@@ -713,6 +678,9 @@ export function wrapFetchWithSafeX402(
         if (attemptStore) {
           await attemptStore.recordSignedInFlight(nextInFlightRecord);
         }
+        // P0-2 (D2): send only if the payment lock is still ours after the record is durable. If not, nothing
+        // is sent; the SIGNED_IN_FLIGHT record stays and blocks the same call until it is reconciled.
+        await lock?.assertHeld();
 
         return {
           paymentHeaders: signedHeaders,
@@ -720,10 +688,8 @@ export function wrapFetchWithSafeX402(
           inFlightRecord: nextInFlightRecord,
         };
       },
-    );
-    await params.challengeRes.body?.cancel().catch((cancelErr) => {
-      recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
     });
+    await cancelChallenge();
 
     let res: Response;
     try {

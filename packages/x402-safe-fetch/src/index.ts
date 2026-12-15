@@ -26,6 +26,7 @@ export {
   type PaymentAttemptRecord,
   type PaymentAttemptState,
   type PaymentAttemptStore,
+  type PaymentLock,
   type QuarantinedCandidateSummary,
   type RecommendPick,
   type RecommendX402Result,
@@ -99,6 +100,8 @@ export {
   type InMemoryAttemptStoreOptions,
   type KeyedMutex,
 } from "./walStore.js";
+
+export { WalLockError, type WalLockErrorCode } from "./walLock.js";
 
 export {
   FoundryLocalMcpBridge,

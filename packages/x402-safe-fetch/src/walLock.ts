@@ -1,0 +1,898 @@
+import { recordSdkDiagnostic } from "./diagnostics.js";
+
+/**
+ * Cross-process lock for one JSONL WAL file (P0-2).
+ *
+ * Disk protocol (`<real WAL path>.lock.d/`):
+ *  - `g-<n>`: generation ticket (one JSON line). The holder is the writer of the highest `g-<n>`.
+ *  - `g-<n>.<instanceId>.rel`: release marker. A ticket counts as released only when the marker's
+ *    instanceId matches the instanceId inside the ticket.
+ *  - `t-<instanceId>-<rand>`: temporary file used to place a ticket atomically with `link`.
+ * Nobody ever deletes or rewrites another process's live ticket. Taking over means placing the next
+ * generation, and `link` / `open(wx)` lets exactly one process place it. A holder is passed over only
+ * when it is released, or when its death is proven by OS evidence (never by time).
+ */
+
+export type WalLockErrorCode =
+  | "WAL_LOCK_BUSY"
+  | "WAL_LOCK_HOLDER_UNVERIFIABLE"
+  | "WAL_LOCK_RELEASE_STUCK"
+  | "WAL_LOCK_REENTRANT"
+  | "WAL_LOCK_LOST";
+
+export class WalLockError extends Error {
+  public readonly code: WalLockErrorCode;
+  constructor(code: WalLockErrorCode, message: string) {
+    super(message);
+    this.name = "WalLockError";
+    this.code = code;
+  }
+}
+
+export interface WalLockContext {
+  /** Resolved real path of the WAL file (symlinks followed). All writes must use this path. */
+  readonly realWalPath: string;
+  /** Generation number of the ticket this call holds. */
+  readonly gen: number;
+  /** True while this call is still the holder on disk. */
+  isHeld(): Promise<boolean>;
+  /** Throws `WalLockError("WAL_LOCK_LOST")` unless this call is still the holder on disk. */
+  assertHeld(): Promise<void>;
+}
+
+export interface WalLockOptions {
+  /** Maximum wait for the on-disk lock held by another process (default 5000 ms). */
+  diskWaitMs?: number;
+}
+
+export interface WalLockTicket {
+  v: 1;
+  gen: number;
+  instanceId: string;
+  pid: number;
+  platform: string;
+  acquiredAtMs: number;
+  kernelId?: string;
+  pidNs?: string;
+  startTicks?: string;
+  lstart?: string;
+  machineGuid?: string;
+  bootSec?: number;
+  pipe?: string;
+}
+
+type Verdict = "released" | "dead" | "alive" | "unknown" | "unverifiable";
+
+const DEFAULT_DISK_WAIT_MS = 5000;
+const CHILD_TIMEOUT_MS = 1000;
+/** Reading this process's own identity happens once per process; reg.exe can take over 2 s on a busy Windows PC. */
+const IDENTITY_TIMEOUT_MS = 5000;
+/** An incomplete own identity is read again at most this often. */
+const IDENTITY_RETRY_MS = 60_000;
+const PS_MIN_INTERVAL_MS = 1000;
+const TMP_GARBAGE_AGE_MS = 60_000;
+const WIN_BOOT_TOLERANCE_SEC = 2;
+const FIXED_CHILD_ENV = { LC_ALL: "C", LANG: "C", TZ: "UTC", PATH: "/usr/bin:/bin" };
+const TICKET_RE = /^g-(\d{1,15})$/;
+const REL_RE = /^g-(\d{1,15})\.([0-9a-f]{32})\.rel$/;
+const TMP_RE = /^t-[0-9a-f]{32}-[0-9a-f]{8,}$/;
+const INSTANCE_RE = /^[0-9a-f]{32}$/;
+const LSTART_RE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
+
+/* ---------------------------------------------------------------- node modules (loaded lazily) */
+
+interface FsStat {
+  dev: bigint | number;
+  ino: bigint | number;
+  mtimeMs: number;
+}
+interface FsHandle {
+  writeFile(data: string): Promise<void>;
+  close(): Promise<void>;
+}
+interface FsMod {
+  open(path: string, flags: string, mode?: number): Promise<FsHandle>;
+  readFile(path: string, encoding: "utf8"): Promise<string>;
+  writeFile(path: string, data: string, options: { flag: string; mode?: number }): Promise<void>;
+  mkdir(path: string, options: { recursive: boolean }): Promise<unknown>;
+  stat(path: string, options?: { bigint?: boolean }): Promise<FsStat>;
+  readdir(path: string): Promise<string[]>;
+  readlink(path: string): Promise<string>;
+  realpath(path: string): Promise<string>;
+  link(existing: string, target: string): Promise<void>;
+  unlink(path: string): Promise<void>;
+}
+interface PathMod {
+  dirname(p: string): string;
+  join(...p: string[]): string;
+}
+interface OsMod {
+  uptime(): number;
+}
+interface SocketLike {
+  on(ev: string, cb: (arg?: unknown) => void): unknown;
+  destroy(): void;
+}
+interface ServerLike {
+  on(ev: string, cb: (arg?: unknown) => void): unknown;
+  listen(path: string, cb: () => void): unknown;
+  unref(): unknown;
+}
+interface NetMod {
+  createServer(onConn: (s: SocketLike) => void): ServerLike;
+  connect(path: string): SocketLike;
+}
+interface CpMod {
+  execFile(
+    file: string,
+    args: string[],
+    options: Record<string, unknown>,
+    cb: (err: unknown, stdout: string) => void,
+  ): unknown;
+}
+interface AlsLike<T> {
+  getStore(): T | undefined;
+  run<R>(store: T, fn: () => R): R;
+}
+interface AsyncHooksMod {
+  AsyncLocalStorage: new <T>() => AlsLike<T>;
+}
+interface ProcessLike {
+  pid: number;
+  platform: string;
+  env: Record<string, string | undefined>;
+  kill(pid: number, signal: number): boolean;
+}
+interface Mods {
+  fs: FsMod;
+  path: PathMod;
+  os: OsMod;
+  net: NetMod;
+  cp: CpMod;
+  als: AlsLike<ReadonlyMap<string, WalLockContext>>;
+}
+
+let modsPromise: Promise<Mods> | null = null;
+function loadMods(): Promise<Mods> {
+  if (!modsPromise) {
+    modsPromise = (async () => {
+      const imp = (spec: string) => import(spec) as Promise<unknown>;
+      const [fs, path, os, net, cp, ah] = await Promise.all([
+        imp("node:fs/promises"),
+        imp("node:path"),
+        imp("node:os"),
+        imp("node:net"),
+        imp("node:child_process"),
+        imp("node:async_hooks"),
+      ]);
+      const AsyncLocalStorage = (ah as AsyncHooksMod).AsyncLocalStorage;
+      return {
+        fs: fs as FsMod,
+        path: path as PathMod,
+        os: os as OsMod,
+        net: net as NetMod,
+        cp: cp as CpMod,
+        als: new AsyncLocalStorage<ReadonlyMap<string, WalLockContext>>(),
+      };
+    })();
+    modsPromise.catch(() => {
+      modsPromise = null;
+    });
+  }
+  return modsPromise;
+}
+
+function proc(): ProcessLike {
+  return (globalThis as unknown as { process: ProcessLike }).process;
+}
+
+function errCode(err: unknown): string | undefined {
+  const c = (err as { code?: unknown } | null)?.code;
+  return typeof c === "string" ? c : undefined;
+}
+
+function randomHex(bytes: number): string {
+  const b = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/* ---------------------------------------------------------------- identity of this process */
+
+const INSTANCE_ID = randomHex(16);
+
+export function getWalLockInstanceId(): string {
+  return INSTANCE_ID;
+}
+
+interface StaticIdentity {
+  kernelId?: string;
+  pidNs?: string;
+  startTicks?: string;
+  lstart?: string;
+  machineGuid?: string;
+  pipe?: string;
+}
+
+let staticIdentityCache: { id: StaticIdentity; complete: boolean; atMs: number } | null = null;
+let staticIdentityInFlight: Promise<StaticIdentity> | null = null;
+const PIPE_NAME = `\\\\.\\pipe\\foundry-x402-${INSTANCE_ID}`;
+let pipeServer: ServerLike | null = null;
+
+function runChild(
+  mods: Mods,
+  file: string,
+  args: string[],
+  env?: Record<string, string>,
+  timeoutMs = CHILD_TIMEOUT_MS,
+) {
+  return new Promise<string | null>((resolve) => {
+    try {
+      mods.cp.execFile(
+        file,
+        args,
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          shell: false,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024,
+          ...(env ? { env } : {}),
+        },
+        (err, stdout) => resolve(err ? null : typeof stdout === "string" ? stdout : null),
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/** Parses `/proc/<pid>/stat`, counting fields after the LAST `)` (comm may contain spaces/parens). */
+export function parseProcStat(raw: string): { state: string; startTicks: string } | null {
+  const i = raw.lastIndexOf(")");
+  if (i < 0) return null;
+  const f = raw.slice(i + 1).trim().split(/\s+/);
+  // field 3 (state) is f[0]; field 22 (starttime) is f[19]
+  if (f.length < 20 || !f[0] || !/^\d+$/.test(f[19] ?? "")) return null;
+  return { state: f[0], startTicks: f[19]! };
+}
+
+/** Parses `ps -o stat= -o lstart=` output. Returns null unless it has the exact expected shape. */
+export function parsePsStatLstart(out: string): { stat: string; lstart: string } | null {
+  const line = out.trim();
+  const m = /^(\S+)\s+(.+)$/.exec(line);
+  if (!m) return null;
+  const lstart = m[2]!.replace(/\s+/g, " ").trim();
+  if (!LSTART_RE.test(lstart)) return null;
+  return { stat: m[1]!, lstart };
+}
+
+async function readPsStatLstart(mods: Mods, pid: number, timeoutMs = CHILD_TIMEOUT_MS) {
+  const args = ["-o", "stat=", "-o", "lstart=", "-p", String(pid)];
+  const out = await runChild(mods, "/bin/ps", args, FIXED_CHILD_ENV, timeoutMs);
+  return out ? parsePsStatLstart(out) : null;
+}
+
+function windowsBootSec(mods: Mods): number {
+  return Math.round((Date.now() - mods.os.uptime() * 1000) / 1000);
+}
+
+function ensureWindowsPipe(mods: Mods): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const name = PIPE_NAME;
+    let listening = false;
+    let server: ServerLike;
+    try {
+      server = mods.net.createServer((s) => {
+        s.on("error", () => {});
+        s.destroy();
+      });
+    } catch {
+      resolve(undefined);
+      return;
+    }
+    server.on("error", (err) => {
+      if (!listening) {
+        resolve(undefined);
+      } else {
+        // Never close a pipe that has been written into a ticket: a missing pipe means "dead".
+        recordSdkDiagnostic("wal_lock_pipe_error", err);
+      }
+    });
+    server.listen(name, () => {
+      listening = true;
+      server.unref();
+      pipeServer = server;
+      resolve(name);
+    });
+  });
+}
+
+async function gatherStaticIdentity(mods: Mods): Promise<StaticIdentity> {
+  const p = proc();
+  const id: StaticIdentity = {};
+  if (p.platform === "linux") {
+    try {
+      const bootId = (await mods.fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+      if (bootId) id.kernelId = bootId;
+    } catch {}
+    try {
+      id.pidNs = await mods.fs.readlink("/proc/self/ns/pid");
+    } catch {}
+    try {
+      const st = parseProcStat(await mods.fs.readFile(`/proc/${p.pid}/stat`, "utf8"));
+      if (st) id.startTicks = st.startTicks;
+    } catch {}
+  } else if (p.platform === "darwin") {
+    const sysctl = ["-n", "kern.bootsessionuuid"];
+    const uuid = (await runChild(mods, "/usr/sbin/sysctl", sysctl, FIXED_CHILD_ENV, IDENTITY_TIMEOUT_MS))?.trim();
+    if (uuid && /^[0-9A-Fa-f-]{36}$/.test(uuid)) id.kernelId = uuid;
+    const ps = await readPsStatLstart(mods, p.pid, IDENTITY_TIMEOUT_MS);
+    if (ps) id.lstart = ps.lstart;
+  } else if (p.platform === "win32") {
+    const root = p.env.SystemRoot || p.env.SYSTEMROOT || "C:\\Windows";
+    const regArgs = ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"];
+    const out = await runChild(mods, `${root}\\System32\\reg.exe`, regArgs, undefined, IDENTITY_TIMEOUT_MS);
+    const m = out ? /MachineGuid\s+REG_SZ\s+([0-9A-Fa-f-]{36})/.exec(out) : null;
+    if (m) id.machineGuid = m[1]!.toLowerCase();
+    // One pipe per process for its whole life (never closed once named in a ticket).
+    id.pipe = pipeServer ? PIPE_NAME : await ensureWindowsPipe(mods);
+  }
+  return id;
+}
+
+function identityComplete(id: StaticIdentity): boolean {
+  const platform = proc().platform;
+  if (platform === "linux") return Boolean(id.kernelId && id.pidNs && id.startTicks);
+  if (platform === "darwin") return Boolean(id.kernelId && id.lstart);
+  if (platform === "win32") return Boolean(id.machineGuid && id.pipe);
+  return true;
+}
+
+/**
+ * This process's own identity. A complete one is kept for the life of the process. An incomplete one
+ * (a child process timed out or could not start) is used as it is, and read again after IDENTITY_RETRY_MS,
+ * so one slow moment does not leave every later ticket of this process without its identity.
+ */
+function getStaticIdentity(mods: Mods): Promise<StaticIdentity> {
+  const c = staticIdentityCache;
+  if (c && (c.complete || Date.now() - c.atMs < IDENTITY_RETRY_MS)) return Promise.resolve(c.id);
+  if (!staticIdentityInFlight) {
+    staticIdentityInFlight = gatherStaticIdentity(mods)
+      .then((id) => {
+        const complete = identityComplete(id);
+        staticIdentityCache = { id, complete, atMs: Date.now() };
+        if (!complete) {
+          recordSdkDiagnostic("wal_lock_identity_incomplete", new WalLockError("WAL_LOCK_BUSY", "own identity incomplete"));
+        }
+        return id;
+      })
+      .finally(() => {
+        staticIdentityInFlight = null;
+      });
+  }
+  return staticIdentityInFlight;
+}
+
+async function buildTicket(mods: Mods, gen: number): Promise<WalLockTicket> {
+  const p = proc();
+  const s = await getStaticIdentity(mods);
+  const t: WalLockTicket = {
+    v: 1,
+    gen,
+    instanceId: INSTANCE_ID,
+    pid: p.pid,
+    platform: p.platform,
+    acquiredAtMs: Date.now(),
+    ...s,
+  };
+  if (p.platform === "win32") t.bootSec = windowsBootSec(mods);
+  return t;
+}
+
+/* ---------------------------------------------------------------- judging another holder */
+
+function parseTicket(raw: string): WalLockTicket | null {
+  try {
+    const t = JSON.parse(raw) as WalLockTicket;
+    if (
+      !t ||
+      t.v !== 1 ||
+      typeof t.gen !== "number" ||
+      typeof t.instanceId !== "string" ||
+      !INSTANCE_RE.test(t.instanceId) ||
+      typeof t.platform !== "string"
+    ) {
+      return null;
+    }
+    return t;
+  } catch {
+    return null;
+  }
+}
+
+/** Same running kernel (and pid namespace) as this process? Only then can pids be checked. */
+function samePlace(mods: Mods, me: StaticIdentity, t: WalLockTicket): boolean {
+  const p = proc();
+  if (t.platform !== p.platform) return false;
+  if (p.platform === "linux") {
+    return Boolean(me.kernelId && me.pidNs && t.kernelId === me.kernelId && t.pidNs === me.pidNs);
+  }
+  if (p.platform === "darwin") {
+    return Boolean(me.kernelId && t.kernelId === me.kernelId);
+  }
+  if (p.platform === "win32") {
+    if (!me.machineGuid || t.machineGuid !== me.machineGuid || typeof t.bootSec !== "number") return false;
+    return Math.abs(t.bootSec - windowsBootSec(mods)) <= WIN_BOOT_TOLERANCE_SEC;
+  }
+  return false;
+}
+
+function probeWindowsPipe(mods: Mods, pipe: string): Promise<"enoent" | "connected" | "other"> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: "enoent" | "connected" | "other", s?: SocketLike) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        s?.destroy();
+      } catch {}
+      resolve(v);
+    };
+    let sock: SocketLike | undefined;
+    const timer = setTimeout(() => finish("other", sock), CHILD_TIMEOUT_MS);
+    try {
+      sock = mods.net.connect(pipe);
+      sock.on("connect", () => finish("connected", sock));
+      sock.on("error", (e) => finish(errCode(e) === "ENOENT" ? "enoent" : "other", sock));
+    } catch {
+      finish("other");
+    }
+  });
+}
+
+const psCache = new Map<string, { atMs: number; verdict: Verdict }>();
+
+async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
+  if (t.instanceId === INSTANCE_ID) return "alive";
+  const me = await getStaticIdentity(mods);
+  if (!samePlace(mods, me, t)) return "unverifiable";
+  if (!Number.isInteger(t.pid) || t.pid <= 0) return "unverifiable";
+
+  let exists = false;
+  try {
+    proc().kill(t.pid, 0);
+    exists = true;
+  } catch (err) {
+    const code = errCode(err);
+    if (code === "ESRCH") return "dead";
+    if (code === "EPERM") exists = true;
+    else return "unknown";
+  }
+  if (!exists) return "unknown";
+
+  const platform = proc().platform;
+  if (platform === "linux") {
+    let st: ReturnType<typeof parseProcStat> = null;
+    try {
+      st = parseProcStat(await mods.fs.readFile(`/proc/${t.pid}/stat`, "utf8"));
+    } catch {
+      return "unknown";
+    }
+    if (!st) return "unknown";
+    if (st.state === "Z") return "dead";
+    if (t.startTicks !== undefined && st.startTicks !== t.startTicks) return "dead";
+    return "alive";
+  }
+  if (platform === "darwin") {
+    const key = `${t.pid}:${t.instanceId}`;
+    const cached = psCache.get(key);
+    if (cached && Date.now() - cached.atMs < PS_MIN_INTERVAL_MS) return cached.verdict;
+    const ps = await readPsStatLstart(mods, t.pid);
+    let verdict: Verdict = "unknown";
+    if (ps) {
+      if (ps.stat.startsWith("Z")) verdict = "dead";
+      else if (t.lstart !== undefined && ps.lstart !== t.lstart) verdict = "dead";
+      else verdict = "alive";
+    }
+    psCache.set(key, { atMs: Date.now(), verdict });
+    return verdict;
+  }
+  if (platform === "win32") {
+    if (!t.pipe) return "unknown";
+    const r = await probeWindowsPipe(mods, t.pipe);
+    if (r === "enoent") return "dead";
+    if (r === "connected") return "alive";
+    return "unknown";
+  }
+  return "unknown";
+}
+
+/* ---------------------------------------------------------------- disk protocol */
+
+interface DirView {
+  maxGen: number;
+  tickets: Set<number>;
+  rels: Set<string>;
+  tmps: string[];
+}
+
+async function readDir(mods: Mods, lockDir: string): Promise<DirView> {
+  const names = await mods.fs.readdir(lockDir);
+  const view: DirView = { maxGen: 0, tickets: new Set(), rels: new Set(), tmps: [] };
+  for (const name of names) {
+    const tm = TICKET_RE.exec(name);
+    if (tm) {
+      const g = Number(tm[1]);
+      view.tickets.add(g);
+      if (g > view.maxGen) view.maxGen = g;
+      continue;
+    }
+    if (REL_RE.test(name)) view.rels.add(name);
+    else if (TMP_RE.test(name)) view.tmps.push(name);
+  }
+  return view;
+}
+
+async function readTicket(mods: Mods, lockDir: string, gen: number): Promise<WalLockTicket | null> {
+  try {
+    return parseTicket(await mods.fs.readFile(mods.path.join(lockDir, `g-${gen}`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+const relName = (gen: number, instanceId: string) => `g-${gen}.${instanceId}.rel`;
+
+async function writeOwnRel(mods: Mods, lockDir: string, gen: number): Promise<boolean> {
+  try {
+    await mods.fs.writeFile(mods.path.join(lockDir, relName(gen, INSTANCE_ID)), "", {
+      flag: "wx",
+      mode: 0o600,
+    });
+    return true;
+  } catch (err) {
+    return errCode(err) === "EEXIST";
+  }
+}
+
+const LINK_UNSUPPORTED = new Set(["EPERM", "ENOTSUP", "ENOSYS", "EXDEV", "EOPNOTSUPP"]);
+
+/** Places `g-<gen>` holding `json`. True only if THIS call created it. */
+async function placeTicket(mods: Mods, lockDir: string, gen: number, json: string): Promise<boolean> {
+  const target = mods.path.join(lockDir, `g-${gen}`);
+  const tmp = mods.path.join(lockDir, `t-${INSTANCE_ID}-${randomHex(4)}`);
+  let linkCode: string | undefined;
+  let tmpWritten = false;
+  try {
+    await mods.fs.writeFile(tmp, json, { flag: "wx", mode: 0o600 });
+    tmpWritten = true;
+    await mods.fs.link(tmp, target);
+    return true;
+  } catch (err) {
+    linkCode = tmpWritten ? errCode(err) : "TMP_FAILED";
+  } finally {
+    if (tmpWritten) {
+      try {
+        await mods.fs.unlink(tmp);
+      } catch {}
+    }
+  }
+  if (linkCode === "EEXIST" || linkCode === undefined) return false;
+  if (!LINK_UNSUPPORTED.has(linkCode) && linkCode !== "TMP_FAILED") return false;
+  // Fallback for file systems without hard links: O_EXCL create, then write.
+  let handle: FsHandle;
+  try {
+    handle = await mods.fs.open(target, "wx", 0o600);
+  } catch {
+    return false;
+  }
+  try {
+    await handle.writeFile(json);
+  } catch (err) {
+    // The ticket exists but may be partial; others will treat it as unreadable and wait.
+    recordSdkDiagnostic("wal_lock_ticket_write_failed", err);
+    try {
+      await handle.writeFile(json);
+    } catch {}
+  } finally {
+    try {
+      await handle.close();
+    } catch {}
+  }
+  return true;
+}
+
+async function cleanup(mods: Mods, lockDir: string, myGen: number): Promise<void> {
+  let view: DirView;
+  try {
+    view = await readDir(mods, lockDir);
+  } catch {
+    return;
+  }
+  const limit = myGen - 2;
+  for (const g of view.tickets) {
+    if (g <= limit) {
+      try {
+        await mods.fs.unlink(mods.path.join(lockDir, `g-${g}`));
+      } catch {}
+    }
+  }
+  for (const r of view.rels) {
+    const g = Number(REL_RE.exec(r)![1]);
+    if (g <= limit) {
+      try {
+        await mods.fs.unlink(mods.path.join(lockDir, r));
+      } catch {}
+    }
+  }
+  for (const t of view.tmps) {
+    const p = mods.path.join(lockDir, t);
+    try {
+      const st = await mods.fs.stat(p);
+      if (Date.now() - st.mtimeMs > TMP_GARBAGE_AGE_MS) await mods.fs.unlink(p);
+    } catch {}
+  }
+}
+
+async function isHeldOnDisk(mods: Mods, lockDir: string, gen: number): Promise<boolean> {
+  try {
+    const view = await readDir(mods, lockDir);
+    if (view.maxGen !== gen) return false;
+    if (view.rels.has(relName(gen, INSTANCE_ID))) return false;
+    const t = await readTicket(mods, lockDir, gen);
+    return t !== null && t.instanceId === INSTANCE_ID;
+  } catch {
+    return false;
+  }
+}
+
+const stuckReleases = new Set<string>();
+
+function scheduleBackgroundRelease(mods: Mods, lockDir: string, gen: number): void {
+  const key = `${lockDir}#${gen}`;
+  if (stuckReleases.has(key)) return;
+  stuckReleases.add(key);
+  const attempt = () => {
+    const timer = setTimeout(async () => {
+      if (await writeOwnRel(mods, lockDir, gen)) {
+        stuckReleases.delete(key);
+      } else {
+        attempt(); // strictly serial: the next try is scheduled only after this one finished
+      }
+    }, 1000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+  attempt();
+}
+
+async function releaseDisk(mods: Mods, lockDir: string, gen: number): Promise<void> {
+  if (await writeOwnRel(mods, lockDir, gen)) return;
+  await sleep(50);
+  if (await writeOwnRel(mods, lockDir, gen)) return;
+  recordSdkDiagnostic("wal_lock_release_stuck", new WalLockError("WAL_LOCK_RELEASE_STUCK", "release marker not written"));
+  scheduleBackgroundRelease(mods, lockDir, gen);
+}
+
+function hasStuckRelease(lockDir: string): boolean {
+  for (const k of stuckReleases) if (k.startsWith(`${lockDir}#`)) return true;
+  return false;
+}
+
+async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWaitMs: number): Promise<number> {
+  const deadline = Date.now() + diskWaitMs;
+  let backoff = 10;
+  // The blocking ticket we saw first, and whether it stayed the same and unverifiable throughout.
+  let firstBlock: { gen: number; instanceId: string | null } | null = null;
+  let sameUnverifiableThroughout = true;
+  let lastVerdict: Verdict | null = null;
+
+  for (;;) {
+    const view = await readDir(mods, lockDir);
+    const n = view.maxGen;
+    let proceed = n === 0;
+    if (!proceed) {
+      const t = await readTicket(mods, lockDir, n);
+      let verdict: Verdict;
+      if (t && view.rels.has(relName(n, t.instanceId))) verdict = "released";
+      else if (!t) verdict = "unverifiable";
+      else verdict = await judgeHolder(mods, t);
+      lastVerdict = verdict;
+      if (verdict === "released" || verdict === "dead") {
+        proceed = true;
+      } else {
+        const blockId = { gen: n, instanceId: t ? t.instanceId : null };
+        if (!firstBlock) firstBlock = blockId;
+        if (
+          verdict !== "unverifiable" ||
+          blockId.gen !== firstBlock.gen ||
+          blockId.instanceId !== firstBlock.instanceId
+        ) {
+          sameUnverifiableThroughout = false;
+        }
+      }
+    }
+
+    if (proceed) {
+      const gen = n + 1;
+      const ticket = await buildTicket(mods, gen);
+      if (await placeTicket(mods, lockDir, gen, JSON.stringify(ticket))) {
+        const after = await readDir(mods, lockDir);
+        const ok = after.maxGen === gen && (n === 0 || after.tickets.has(n) || hasRelFor(after, n));
+        // The ticket must read back as ours (the O_EXCL fallback may leave it empty or partial).
+        const mine = ok && (await readTicket(mods, lockDir, gen))?.instanceId === INSTANCE_ID;
+        if (ok && mine) {
+          await cleanup(mods, lockDir, gen);
+          return gen;
+        }
+        if (ok && !mine) {
+          recordSdkDiagnostic(
+            "wal_lock_ticket_unreadable",
+            new WalLockError("WAL_LOCK_BUSY", "own lock ticket did not read back; not taken"),
+          );
+        }
+        // Not taken (stale view, the lock directory was replaced, or an unreadable ticket):
+        // never leave a live-looking ticket.
+        await writeOwnRel(mods, lockDir, gen);
+      }
+      backoff = 10;
+      firstBlock = null;
+      sameUnverifiableThroughout = true;
+      if (Date.now() < deadline) continue;
+      throw new WalLockError(
+        "WAL_LOCK_BUSY",
+        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+      );
+    }
+
+    if (Date.now() >= deadline) {
+      const own = firstBlock?.instanceId === INSTANCE_ID;
+      if (own && hasStuckRelease(lockDir)) {
+        throw new WalLockError(
+          "WAL_LOCK_RELEASE_STUCK",
+          `This foundry-x402 process could not release its payment lock for ${walLabel}; no payment was signed. Restart this foundry-x402 process.`,
+        );
+      }
+      if (firstBlock && sameUnverifiableThroughout && lastVerdict === "unverifiable") {
+        throw new WalLockError(
+          "WAL_LOCK_HOLDER_UNVERIFIABLE",
+          "No payment was signed. The payment lock is held by a process this process cannot check. A person must follow the lock recovery steps in the foundry-x402 README.",
+        );
+      }
+      throw new WalLockError(
+        "WAL_LOCK_BUSY",
+        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+      );
+    }
+    const jitter = Math.floor(Math.random() * 5);
+    await sleep(Math.min(backoff, Math.max(1, deadline - Date.now())) + jitter);
+    backoff = Math.min(100, backoff * 2);
+  }
+}
+
+function hasRelFor(view: DirView, gen: number): boolean {
+  const prefix = `g-${gen}.`;
+  for (const r of view.rels) if (r.startsWith(prefix)) return true;
+  return false;
+}
+
+/* ---------------------------------------------------------------- in-process queue + public API */
+
+export interface ResolvedWalLockPaths {
+  realWalPath: string;
+  lockDir: string;
+  key: string;
+}
+
+/** Creates the WAL (if missing) and its lock directory, and resolves the real paths and in-process key. */
+export async function resolveWalLockPaths(walPath: string): Promise<ResolvedWalLockPaths> {
+  const mods = await loadMods();
+  let realWalPath: string;
+  try {
+    realWalPath = await mods.fs.realpath(walPath);
+  } catch {
+    // Create the WAL only if it is missing. It is never opened for append here: the store appends under the lock.
+    await mods.fs.mkdir(mods.path.dirname(walPath), { recursive: true });
+    try {
+      const h = await mods.fs.open(walPath, "wx", 0o600);
+      await h.close();
+    } catch (err) {
+      if (errCode(err) !== "EEXIST") throw err;
+    }
+    realWalPath = await mods.fs.realpath(walPath);
+  }
+  const lockDir = `${realWalPath}.lock.d`;
+  await mods.fs.mkdir(lockDir, { recursive: true });
+  const st = await mods.fs.stat(lockDir, { bigint: true });
+  const ino = BigInt(st.ino);
+  const key = ino === 0n ? `path:${lockDir.toLowerCase()}` : `${String(st.dev)}:${String(ino)}`;
+  return { realWalPath, lockDir, key };
+}
+
+const inProcessTails = new Map<string, Promise<void>>();
+
+/**
+ * Runs `fn` while holding the cross-process lock of the WAL at `walPath`.
+ *  - Calls in the same process queue FIFO without a time limit (as 0.4.6's digest mutex did).
+ *  - Waiting for another process is limited to `diskWaitMs` (default 5 s); then `WalLockError` is thrown.
+ *  - Taking the same lock again from inside `fn` throws `WAL_LOCK_REENTRANT` immediately.
+ *  - The lock is always released when `fn` settles.
+ */
+export async function withWalLock<T>(
+  walPath: string,
+  fn: (ctx: WalLockContext) => Promise<T>,
+  options?: WalLockOptions,
+): Promise<T> {
+  const mods = await loadMods();
+  const { realWalPath, lockDir, key } = await resolveWalLockPaths(walPath);
+  const held = mods.als.getStore();
+  if (held?.has(key)) {
+    throw new WalLockError(
+      "WAL_LOCK_REENTRANT",
+      "A paid call tried to take the payment lock it is already inside (for example from a payment adapter); no payment was signed.",
+    );
+  }
+  const diskWaitMs =
+    typeof options?.diskWaitMs === "number" && options.diskWaitMs >= 0 ? options.diskWaitMs : DEFAULT_DISK_WAIT_MS;
+
+  const prev = inProcessTails.get(key) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const gate = new Promise<void>((r) => {
+    releaseQueue = r;
+  });
+  const tail = prev.then(() => gate);
+  inProcessTails.set(key, tail);
+  await prev;
+  try {
+    let gen: number;
+    try {
+      gen = await acquireDisk(mods, realWalPath, lockDir, diskWaitMs);
+    } catch (err) {
+      recordSdkDiagnostic(
+        err instanceof WalLockError && err.code === "WAL_LOCK_RELEASE_STUCK" ? "wal_lock_release_stuck" : "wal_lock_refused",
+        err,
+      );
+      throw err;
+    }
+    const ctx: WalLockContext = {
+      realWalPath,
+      gen,
+      isHeld: () => isHeldOnDisk(mods, lockDir, gen),
+      assertHeld: async () => {
+        if (!(await isHeldOnDisk(mods, lockDir, gen))) {
+          throw new WalLockError("WAL_LOCK_LOST", "The payment lock was lost; nothing more is written or sent.");
+        }
+      },
+    };
+    const nextHeld = new Map(held ?? []);
+    nextHeld.set(key, ctx);
+    try {
+      return await mods.als.run(nextHeld, () => fn(ctx));
+    } finally {
+      await releaseDisk(mods, lockDir, gen);
+    }
+  } finally {
+    releaseQueue();
+    if (inProcessTails.get(key) === tail) inProcessTails.delete(key);
+  }
+}
+
+/**
+ * The lock of the WAL at `walPath` if the CURRENT async call chain holds it (it runs inside `withWalLock`
+ * for that WAL), else null. The store uses it so that writes made inside a paid call reuse that call's lock.
+ */
+export async function currentWalLock(walPath: string): Promise<WalLockContext | null> {
+  const mods = await loadMods();
+  const held = mods.als.getStore();
+  if (!held || held.size === 0) return null;
+  const { key } = await resolveWalLockPaths(walPath);
+  return held.get(key) ?? null;
+}
+
+/** Test hook: whether a Windows liveness pipe is currently held open by this process. */
+export function hasWalLockPipe(): boolean {
+  return pipeServer !== null;
+}

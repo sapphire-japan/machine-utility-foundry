@@ -1,0 +1,694 @@
+/**
+ * P0-2 stage 1: the cross-process WAL lock (packages/x402-safe-fetch/src/walLock.ts).
+ * Every test runs real child processes against one lock directory. Letters follow 03-design.md section 8.
+ */
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = join(HERE, "..");
+const PKG = join(REPO, "packages", "x402-safe-fetch");
+const CHILD = join(HERE, "walLock", "child.mjs");
+const NO_LINK = join(HERE, "walLock", "no-link-preload.mjs");
+const HOLD_FOREVER = join(HERE, "walLock", "hold-forever.mjs");
+const NO_SPAWN = join(HERE, "walLock", "no-spawn-preload.mjs");
+const FAIL_REL = join(HERE, "walLock", "fail-rel-preload.mjs");
+const EMPTY_TICKET = join(HERE, "walLock", "empty-ticket-preload.mjs");
+const STALE = join(HERE, "walLock", "stale-view-preload.mjs");
+const IS_WIN = process.platform === "win32";
+
+let BUILD = "";
+let WORK = "";
+const children: ChildProcess[] = [];
+
+interface Child {
+  proc: ChildProcess;
+  pid: number;
+  instanceId: string;
+  run(op: Record<string, unknown>): Promise<any>;
+  held(id: string): Promise<any>;
+  release(id: string): void;
+  kill(): Promise<void>;
+}
+
+let seq = 0;
+/**
+ * Starts a child and lets it read its own identity once (a lock on a private WAL), as a long-running
+ * process would have, so that timings in the tests measure only the lock. `warm: false` skips that.
+ */
+async function startChild(opts: { env?: Record<string, string>; execArgv?: string[]; warm?: boolean } = {}): Promise<Child> {
+  const c = await spawnChild(opts);
+  if (opts.warm !== false) {
+    const r = await c.run({ op: "lock", wal: newWal("warm"), diskWaitMs: 0 });
+    if (!r.ok) throw new Error(`warm-up lock failed: ${JSON.stringify(r)}`);
+  }
+  return c;
+}
+
+function spawnChild(opts: { env?: Record<string, string>; execArgv?: string[] }): Promise<Child> {
+  const proc = spawn(process.execPath, [...(opts.execArgv ?? []), CHILD, BUILD], {
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+    env: { ...process.env, ...(opts.env ?? {}) },
+  });
+  children.push(proc);
+  const done = new Map<string, (x: any) => void>();
+  const held = new Map<string, (x: any) => void>();
+  const heldSeen = new Map<string, any>();
+  return new Promise((resolve, reject) => {
+    proc.once("error", reject);
+    proc.on("message", (m: any) => {
+      if (m.t === "ready") {
+        resolve({
+          proc,
+          pid: m.pid,
+          instanceId: m.instanceId,
+          run(op) {
+            const id = `op${++seq}`;
+            return new Promise((res) => {
+              done.set(id, res);
+              proc.send({ cmd: "run", id, ...op });
+            }).then((r) => r) as Promise<any>;
+          },
+          held(id) {
+            if (heldSeen.has(id)) return Promise.resolve(heldSeen.get(id));
+            return new Promise((res) => held.set(id, res));
+          },
+          release(id) {
+            proc.send({ cmd: "release", id });
+          },
+          kill() {
+            return new Promise((res) => {
+              if (proc.exitCode !== null || proc.signalCode !== null) return res();
+              proc.once("exit", () => res());
+              proc.kill("SIGKILL");
+            });
+          },
+        });
+      } else if (m.t === "held") {
+        heldSeen.set(m.id, m);
+        held.get(m.id)?.(m);
+      } else if (m.t === "done") {
+        done.get(m.id)?.(m);
+      }
+    });
+  });
+}
+
+/** Starts a lock op and returns its id-bound promises (the op id is assigned inside run()). */
+function startLock(c: Child, op: Record<string, unknown>) {
+  const id = `op${seq + 1}`;
+  const done = c.run({ op: "lock", ...op });
+  return { id, done, held: () => c.held(id) };
+}
+
+function newWal(name: string) {
+  const dir = mkdtempSync(join(WORK, `${name}-`));
+  return join(dir, "wal.jsonl");
+}
+const lockDirOf = (wal: string) => `${wal}.lock.d`;
+const ticketNames = (wal: string) => readdirSync(lockDirOf(wal)).sort();
+const readTicket = (wal: string, gen: number) => JSON.parse(readFileSync(join(lockDirOf(wal), `g-${gen}`), "utf8"));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** A real ticket of this machine (identity fields as a live process writes them). */
+async function realIdentity(): Promise<Record<string, unknown>> {
+  const wal = newWal("identity");
+  const c = await startChild();
+  const r = await c.run({ op: "lock", wal });
+  expect(r.ok).toBe(true);
+  const t = readTicket(wal, r.gen);
+  await c.kill();
+  return t;
+}
+
+/** A pid that certainly does not exist any more. */
+async function deadPid(): Promise<number> {
+  const p = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+  const pid = p.pid!;
+  await new Promise((r) => p.once("exit", r));
+  await sleep(100);
+  return pid;
+}
+
+/**
+ * A child that, once armed, decides which ticket to place and then stops just before placing it
+ * (at "link" or at "tmpwrite") until `resume()`: its view of the folder goes stale in between.
+ */
+async function startStaleChild(wal: string, at: "link" | "tmpwrite") {
+  const flag = join(dirname(wal), "pause.flag");
+  const marker = join(dirname(wal), "paused.json");
+  const c = await startChild({
+    execArgv: ["--import", pathToFileURL(STALE).href],
+    env: { P02_PAUSE_FLAG: flag, P02_PAUSED: marker, P02_PAUSE_AT: at },
+  });
+  return {
+    c,
+    armPause: () => writeFileSync(flag, ""),
+    /** The folder as it was when the child stopped (it has already decided its generation). */
+    async pausedView(): Promise<string[]> {
+      for (let i = 0; i < 250 && !existsSync(marker); i++) await sleep(20);
+      return JSON.parse(readFileSync(marker, "utf8")).names;
+    },
+    resume: () => rmSync(flag, { force: true }),
+  };
+}
+
+async function diagEvents(c: Child, event: string): Promise<{ event: string; exceptionType: string }[]> {
+  const d = await c.run({ op: "diag" });
+  return d.events.filter((e: any) => e.event === event);
+}
+
+function writeTicket(wal: string, gen: number, ticket: Record<string, unknown> | string) {
+  const body = typeof ticket === "string" ? ticket : JSON.stringify({ ...ticket, gen });
+  mkdirSync(lockDirOf(wal), { recursive: true });
+  writeFileSync(join(lockDirOf(wal), `g-${gen}`), body);
+}
+
+beforeAll(() => {
+  WORK = mkdtempSync(join(tmpdir(), "p02-walLock-"));
+  BUILD = join(WORK, "build");
+  execFileSync(process.execPath, [
+    join(REPO, "node_modules", "typescript", "bin", "tsc"),
+    "-p",
+    join(PKG, "tsconfig.build.json"),
+    "--outDir",
+    BUILD,
+  ]);
+  writeFileSync(join(BUILD, "package.json"), JSON.stringify({ type: "module" }));
+}, 120_000);
+
+afterEach(async () => {
+  await Promise.all(
+    children.splice(0).map(
+      (p) =>
+        new Promise<void>((res) => {
+          if (p.exitCode !== null || p.signalCode !== null) return res();
+          p.once("exit", () => res());
+          p.kill("SIGKILL");
+        }),
+    ),
+  );
+});
+
+afterAll(() => {
+  try {
+    rmSync(WORK, { recursive: true, force: true });
+  } catch {}
+});
+
+// Each child reads its identity once (reg.exe alone can take 2 s on a busy Windows PC), so tests get 30 s.
+describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
+  it("(e)(f) sequential use: release markers carry the holder's instanceId; only tickets >= 2 older are cleaned", async () => {
+    const wal = newWal("seq");
+    const a = await startChild();
+    for (let i = 0; i < 5; i++) expect((await a.run({ op: "lock", wal })).ok).toBe(true);
+    const names = ticketNames(wal);
+    expect(names).toEqual([`g-4`, `g-4.${a.instanceId}.rel`, `g-5`, `g-5.${a.instanceId}.rel`].sort());
+    expect(readTicket(wal, 5).instanceId).toBe(a.instanceId);
+  });
+
+  it("(f) an exception inside the lock still releases it", async () => {
+    const wal = newWal("throw");
+    const a = await startChild();
+    const b = await startChild();
+    expect(await a.run({ op: "lock", wal, throwInside: true })).toMatchObject({ ok: false, code: "TEST_BOOM" });
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 300 });
+    expect(r.ok).toBe(true);
+    expect(r.ms).toBeLessThan(1000);
+  });
+
+  it("(j4) taking the same lock from inside it fails at once, and the outer call still releases", async () => {
+    const wal = newWal("reentrant");
+    const a = await startChild();
+    const b = await startChild();
+    const r = await a.run({ op: "lock", wal, reentrant: true });
+    expect(r).toMatchObject({ ok: true, innerCode: "WAL_LOCK_REENTRANT", stillHeld: true });
+    expect(r.ms).toBeLessThan(3000);
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 300 })).ok).toBe(true);
+  });
+
+  it("(b) a live holder is never taken over; the default wait is 5 s, then WAL_LOCK_BUSY", async () => {
+    const wal = newWal("live");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    await hold.held();
+    const r = await b.run({ op: "lock", wal });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    expect(r.ms).toBeGreaterThanOrEqual(4900);
+    a.release(hold.id);
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 300 })).ok).toBe(true);
+  }, 30_000);
+
+  it("(b) a frozen live holder (blocked event loop) is not taken over", async () => {
+    const wal = newWal("frozen");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, freezeMs: 4000 });
+    await hold.held();
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 2500 });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 300 })).ok).toBe(true);
+  }, 30_000);
+
+  it("(a) a holder killed with SIGKILL is detected as dead and the next process takes the next generation", async () => {
+    const wal = newWal("killed");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    await a.kill();
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 5000 });
+    expect(r).toMatchObject({ ok: true, gen: h.gen + 1 });
+  }, 30_000);
+
+  it("(a2) ten processes finding the same dead holder: hold intervals never overlap and generations are unique", async () => {
+    const wal = newWal("race");
+    const a = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    const racers = await Promise.all(Array.from({ length: 10 }, () => startChild()));
+    await a.kill();
+    const results = await Promise.all(racers.map((c) => c.run({ op: "lock", wal, holdMs: 40, diskWaitMs: 30_000 })));
+    expect(results.every((r) => r.ok)).toBe(true);
+    const gens = results.map((r) => r.gen).sort((x, y) => x - y);
+    expect(new Set(gens).size).toBe(10);
+    expect(gens[0]).toBeGreaterThan(h.gen);
+    const iv = results.map((r) => [r.startAt, r.endAt] as const).sort((x, y) => x[0] - y[0]);
+    for (let i = 1; i < iv.length; i++) expect(iv[i]![0]).toBeGreaterThanOrEqual(iv[i - 1]![1]);
+  }, 60_000);
+
+  it("(c) an unreadable ticket is never taken over and is reported as WAL_LOCK_HOLDER_UNVERIFIABLE", async () => {
+    const wal = newWal("unreadable");
+    const b = await startChild();
+    await b.run({ op: "paths", wals: [wal] });
+    writeTicket(wal, 1, "{not json");
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 800 });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    expect(r.ms).toBeGreaterThanOrEqual(800);
+    expect(ticketNames(wal)).toEqual(["g-1"]);
+  });
+
+  it("(c2) tickets from another place (other kernel, platform, or missing identity) are never taken over; a person can clear them", async () => {
+    const id = await realIdentity();
+    const pid = await deadPid();
+    const variants: Record<string, Record<string, unknown>> = {
+      otherPlatform: { ...id, pid, platform: IS_WIN ? "linux" : "win32" },
+      missingKernel: { ...id, pid, kernelId: undefined, machineGuid: undefined, bootSec: undefined },
+      ...(IS_WIN
+        ? {
+            otherMachine: { ...id, pid, machineGuid: "00000000-0000-0000-0000-000000000000" },
+            beforeReboot: { ...id, pid, bootSec: (id.bootSec as number) - 3600 },
+          }
+        : { otherKernel: { ...id, pid, kernelId: "00000000-0000-0000-0000-000000000000" } }),
+    };
+    const b = await startChild();
+    for (const [name, t] of Object.entries(variants)) {
+      const wal = newWal(`other-${name}`);
+      await b.run({ op: "paths", wals: [wal] });
+      writeTicket(wal, 7, { ...t, instanceId: "a".repeat(32) });
+      const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
+      expect(r, name).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+      expect(JSON.stringify(r), name).not.toContain(".lock.d");
+      rmSync(lockDirOf(wal), { recursive: true, force: true }); // the person's recovery step
+      expect((await b.run({ op: "lock", wal, diskWaitMs: 300 })).ok, name).toBe(true);
+    }
+  }, 60_000);
+
+  it("(c2 sanity) the same ticket from THIS place with a dead pid IS taken over", async () => {
+    const id = await realIdentity();
+    const wal = newWal("sameplace-dead");
+    const b = await startChild();
+    await b.run({ op: "paths", wals: [wal] });
+    writeTicket(wal, 3, { ...id, pid: await deadPid(), instanceId: "b".repeat(32) });
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 4 });
+  });
+
+  it("(c3) a process that cannot learn its own identity still pays, but never declares another holder dead", async () => {
+    const id = await realIdentity();
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(NO_SPAWN).href] });
+    const free = newWal("noid-free");
+    expect((await b.run({ op: "lock", wal: free, diskWaitMs: 300 })).ok).toBe(true);
+    const wal = newWal("noid-dead");
+    await b.run({ op: "paths", wals: [wal] });
+    writeTicket(wal, 2, { ...id, pid: await deadPid(), instanceId: "c".repeat(32) });
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
+    if (IS_WIN || process.platform === "darwin") {
+      expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    } else {
+      // Linux reads its identity from /proc without child processes, so it is still known.
+      expect(r.ok).toBe(true);
+    }
+  }, 30_000);
+
+  it("(d) PID reuse: a live unrelated process with the ticket's pid is recognised as not the holder", async () => {
+    const id = await realIdentity();
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(()=>{},60000)"], { stdio: "ignore" });
+    children.push(sleeper);
+    const wal = newWal("pidreuse");
+    const b = await startChild();
+    await b.run({ op: "paths", wals: [wal] });
+    const reuse: Record<string, unknown> = { ...id, pid: sleeper.pid, instanceId: "d".repeat(32) };
+    if (IS_WIN) reuse.pipe = `\\\\.\\pipe\\foundry-x402-${"d".repeat(32)}`;
+    if (process.platform === "linux") reuse.startTicks = "1";
+    if (process.platform === "darwin") reuse.lstart = "Thu Jan 1 00:00:00 1970";
+    writeTicket(wal, 5, reuse);
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 6 });
+
+    // Without the per-OS evidence field the same ticket stays "unknown": not taken over.
+    const wal2 = newWal("pidreuse-noevidence");
+    await b.run({ op: "paths", wals: [wal2] });
+    writeTicket(wal2, 5, { ...reuse, pipe: undefined, startTicks: undefined, lstart: undefined });
+    expect(await b.run({ op: "lock", wal: wal2, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+  });
+
+  it("(e2) a release marker written by another instance does not release the live holder's ticket", async () => {
+    const wal = newWal("foreign-rel");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    writeFileSync(join(lockDirOf(wal), `g-${h.gen}.${"e".repeat(32)}.rel`), "");
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    a.release(hold.id);
+    await hold.done;
+  });
+
+  it("(e4) deleting .lock.d while the holder is alive: the holder sees it lost the lock", async () => {
+    const wal = newWal("deleted");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    await hold.held();
+    rmSync(lockDirOf(wal), { recursive: true, force: true }); // procedure violation
+    const r = await b.run({ op: "lock", wal, waitRelease: false, holdMs: 10, diskWaitMs: 1000 });
+    expect(r).toMatchObject({ ok: true, gen: 1 });
+    const c = await startChild();
+    const cHold = startLock(c, { wal, waitRelease: true });
+    await cHold.held();
+    a.release(hold.id);
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: false });
+    c.release(cHold.id);
+    expect(await cHold.done).toMatchObject({ ok: true, stillHeld: true });
+  });
+
+  it("(e5) when the release marker cannot be written, others are refused, the owner sees RELEASE_STUCK, and a background retry recovers", async () => {
+    const wal = newWal("stuck");
+    const flag = join(dirname(wal), "fail-rel.flag");
+    const a = await startChild({
+      execArgv: ["--import", pathToFileURL(FAIL_REL).href],
+      env: { P02_FAIL_REL_FLAG: flag },
+    });
+    const b = await startChild();
+    writeFileSync(flag, ""); // from now on a's release markers cannot be written
+    const r1 = await a.run({ op: "lock", wal });
+    expect(r1.ok).toBe(true);
+    expect(existsSync(join(lockDirOf(wal), `g-${r1.gen}.${a.instanceId}.rel`))).toBe(false);
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    expect(await a.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_RELEASE_STUCK" });
+    // One from the failed release, one from the refused call.
+    expect((await diagEvents(a, "wal_lock_release_stuck")).map((e) => e.exceptionType)).toEqual([
+      "WalLockError:WAL_LOCK_RELEASE_STUCK",
+      "WalLockError:WAL_LOCK_RELEASE_STUCK",
+    ]);
+    expect((await diagEvents(b, "wal_lock_refused")).map((e) => e.exceptionType)).toEqual(["WalLockError:WAL_LOCK_BUSY"]);
+    rmSync(flag); // the cause goes away
+    await sleep(2500);
+    expect(existsSync(join(lockDirOf(wal), `g-${r1.gen}.${a.instanceId}.rel`))).toBe(true);
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 600 })).ok).toBe(true);
+  }, 30_000);
+
+  it("(e6) without hard links the lock falls back to O_EXCL tickets and still excludes other processes", async () => {
+    const wal = newWal("nolink");
+    const a = await startChild({ execArgv: ["--import", pathToFileURL(NO_LINK).href] });
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    expect(readTicket(wal, h.gen).instanceId).toBe(a.instanceId);
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    a.release(hold.id);
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 600 })).ok).toBe(true);
+  });
+
+  it("(e7) leftover temp files do not confuse generations; only old ones are cleaned by the holder", async () => {
+    const wal = newWal("tmp");
+    const b = await startChild();
+    await b.run({ op: "paths", wals: [wal] });
+    const old = join(lockDirOf(wal), `t-${"f".repeat(32)}-0000aaaa`);
+    const young = join(lockDirOf(wal), `t-${"f".repeat(32)}-0000bbbb`);
+    writeFileSync(old, "{}");
+    writeFileSync(young, "{}");
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(old, past, past);
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 300 })).toMatchObject({ ok: true, gen: 1 });
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(young)).toBe(true);
+  });
+
+  it("(e8) without hard links, a ticket whose body could not be written is not taken: the caller never enters", async () => {
+    const wal = newWal("emptyticket");
+    const a = await startChild({ execArgv: ["--import", pathToFileURL(EMPTY_TICKET).href], warm: false });
+    const r = await a.run({ op: "lock", wal, diskWaitMs: 600 });
+    expect(r.ok).toBe(false); // ok:true would mean the function ran under a ticket nobody can read
+    expect(["WAL_LOCK_BUSY", "WAL_LOCK_HOLDER_UNVERIFIABLE"]).toContain(r.code);
+    expect(readFileSync(join(lockDirOf(wal), "g-1"), "utf8")).toBe("");
+    expect(existsSync(join(lockDirOf(wal), `g-1.${a.instanceId}.rel`))).toBe(true);
+    expect(await diagEvents(a, "wal_lock_ticket_unreadable")).toHaveLength(1);
+    // The empty ticket stays until a person clears it (README recovery steps), for every process.
+    expect(await a.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({
+      ok: false,
+      code: "WAL_LOCK_HOLDER_UNVERIFIABLE",
+    });
+  });
+
+  it("(e3) a stale view: a ticket placed at an already-cleaned low number is not held", async () => {
+    const wal = newWal("stale-low");
+    const a = await startChild();
+    const s = await startStaleChild(wal, "link");
+    expect((await a.run({ op: "lock", wal })).gen).toBe(1);
+    s.armPause();
+    const bLock = startLock(s.c, { wal, diskWaitMs: 4000 });
+    expect(await s.pausedView()).toContain("g-1"); // B saw g-1 released and stopped just before linking g-2
+    for (let i = 0; i < 3; i++) await a.run({ op: "lock", wal }); // g-2..g-4; cleaning at g-4 removes g-1, g-2
+    const hold = startLock(a, { wal, waitRelease: true });
+    expect((await hold.held()).gen).toBe(5);
+    expect(existsSync(join(lockDirOf(wal), "g-2"))).toBe(false);
+    s.resume();
+    const r = await bLock.done;
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" }); // A holds g-5; B did not enter with g-2
+    expect(readTicket(wal, 2).instanceId).toBe(s.c.instanceId); // B really placed g-2 ...
+    expect(existsSync(join(lockDirOf(wal), `g-2.${s.c.instanceId}.rel`))).toBe(true); // ... and released it at once
+    a.release(hold.id);
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+  }, 30_000);
+
+  it("(e3, Fable 1-3) a view read before a person deleted .lock.d: the late ticket is not held, and never two holders", async () => {
+    const wal = newWal("stale-deleted");
+    const a = await startChild();
+    const c = await startChild();
+    const s = await startStaleChild(wal, "tmpwrite");
+    for (let i = 0; i < 3; i++) await a.run({ op: "lock", wal }); // g-3 released (g-2, g-3 remain)
+    s.armPause();
+    const bLock = startLock(s.c, { wal, diskWaitMs: 15_000, holdMs: 10 });
+    expect(await s.pausedView()).toContain("g-3"); // B decided to place g-4 on the basis of g-3, then stopped
+    rmSync(lockDirOf(wal), { recursive: true, force: true }); // a person deletes the lock folder
+    const cHold = startLock(c, { wal, waitRelease: true });
+    expect((await cHold.held()).gen).toBe(1); // C starts a new chain and holds g-1
+    s.resume();
+    const r = await bLock.done;
+    // B's late g-4 had no basis (g-3 is gone), so B released it at once and then took g-5 in order.
+    expect(r).toMatchObject({ ok: true, gen: 5, stillHeld: true });
+    expect(existsSync(join(lockDirOf(wal), `g-4.${s.c.instanceId}.rel`))).toBe(true);
+    c.release(cHold.id);
+    // C learns it lost the lock (its callers must not write or send: stage 2 checks assertHeld).
+    expect(await cHold.done).toMatchObject({ ok: true, stillHeld: false });
+  }, 30_000);
+
+  it("(k1) every refusal leaves exactly one diagnostic in the refusing process, with its code", async () => {
+    const wal = newWal("diag");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    await hold.held();
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 300 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    let refused = await diagEvents(b, "wal_lock_refused");
+    expect(refused).toHaveLength(1);
+    expect(refused[0]!.exceptionType).toBe("WalLockError:WAL_LOCK_BUSY");
+    a.release(hold.id);
+    await hold.done;
+
+    const wal2 = newWal("diag-unverifiable");
+    await b.run({ op: "paths", wals: [wal2] });
+    writeTicket(wal2, 1, "{not json");
+    expect(await b.run({ op: "lock", wal: wal2, diskWaitMs: 300 })).toMatchObject({
+      ok: false,
+      code: "WAL_LOCK_HOLDER_UNVERIFIABLE",
+    });
+    refused = await diagEvents(b, "wal_lock_refused");
+    expect(refused.map((e) => e.exceptionType)).toEqual([
+      "WalLockError:WAL_LOCK_BUSY",
+      "WalLockError:WAL_LOCK_HOLDER_UNVERIFIABLE",
+    ]);
+    expect(await diagEvents(a, "wal_lock_refused")).toHaveLength(0);
+  });
+
+  it("(j) different spellings of one WAL share one lock inside a process (no disk wait between them)", async () => {
+    const wal = newWal("spellings");
+    const b = await startChild();
+    const spellings = [wal, IS_WIN || process.platform === "darwin" ? wal.toUpperCase() : wal, join(dirname(wal), ".", "wal.jsonl")];
+    const p = await b.run({ op: "paths", wals: spellings });
+    expect(new Set(p.paths.map((x: any) => x.key)).size).toBe(1);
+    expect(new Set(p.paths.map((x: any) => x.lockDir)).size).toBe(1);
+    const r = await b.run({
+      op: "parallel",
+      calls: spellings.map((w) => ({ wal: w, holdMs: 300, diskWaitMs: 100 })),
+    });
+    expect(r.results.every((x: any) => x.ok)).toBe(true);
+    const iv = r.results.map((x: any) => [x.startAt, x.endAt]).sort((x: any, y: any) => x[0] - y[0]);
+    for (let i = 1; i < iv.length; i++) expect(iv[i][0]).toBeGreaterThanOrEqual(iv[i - 1][1]);
+  });
+
+  it("(j) a symlink to the WAL file uses the same lock as the real path", async (ctx) => {
+    const wal = newWal("symlink");
+    writeFileSync(wal, "");
+    const link = join(dirname(wal), "link.jsonl");
+    try {
+      symlinkSync(wal, link, "file");
+    } catch {
+      ctx.skip(); // Windows without the symlink privilege
+      return;
+    }
+    const b = await startChild();
+    const p = await b.run({ op: "paths", wals: [wal, link] });
+    expect(p.paths[0].key).toBe(p.paths[1].key);
+    expect(p.paths[1].realWalPath).toBe(p.paths[0].realWalPath);
+  });
+
+  it("(j2) two copies of the module in one process do not take over each other", async () => {
+    const wal = newWal("copies");
+    const b = await startChild();
+    const r = await b.run({ op: "secondCopy", wal, holdMs: 1500, diskWaitMs: 600 });
+    expect(r.ids[0]).not.toBe(r.ids[1]);
+    expect(r.first).toMatchObject({ ok: true, stillHeld: true });
+    expect(r.other).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+  });
+
+  it("(j3) a worker terminated while holding: never a double holder; free at the latest when its process ends", async () => {
+    const wal = newWal("worker");
+    const a = await startChild();
+    const b = await startChild();
+    expect((await a.run({ op: "workerHoldTerminate", wal })).ok).toBe(true);
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
+    if (IS_WIN) {
+      // The worker owned its liveness pipe; terminate() closed it, and a terminated worker runs no code.
+      expect(r.ok).toBe(true);
+    } else {
+      // Linux/macOS: same pid and start time as the live process, so it is "alive" until the process ends.
+      expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+      await a.kill();
+      expect((await b.run({ op: "lock", wal, diskWaitMs: 5000 })).ok).toBe(true);
+    }
+  }, 30_000);
+
+  it.runIf(IS_WIN)("(j5) Windows: the ticket names a pipe that is listening while the holder lives", async () => {
+    const wal = newWal("pipe");
+    const a = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    const t = readTicket(wal, h.gen);
+    expect(typeof t.pipe).toBe("string");
+    expect((await a.run({ op: "hasPipe" })).hasPipe).toBe(true);
+    const connected = await new Promise<boolean>((res) => {
+      const s = connect(t.pipe);
+      s.on("connect", () => {
+        s.destroy();
+        res(true);
+      });
+      s.on("error", () => res(false));
+    });
+    expect(connected).toBe(true);
+    a.release(hold.id);
+    await hold.done;
+  });
+
+  it.runIf(IS_WIN)("(j6) Windows: a frozen holder whose pipe instances are all busy is never seen as gone (no ENOENT)", async () => {
+    const wal = newWal("pipebusy");
+    const a = await startChild();
+    const b = await startChild();
+    const hold = startLock(a, { wal, freezeMs: 7000 });
+    const h = await hold.held();
+    const heldSeenAt = Date.now();
+    const t = readTicket(wal, h.gen);
+    const socks: ReturnType<typeof connect>[] = [];
+    const probe = () =>
+      new Promise<string>((res) => {
+        const sock = connect(t.pipe);
+        socks.push(sock);
+        const timer = setTimeout(() => res("timeout"), 1200);
+        sock.on("connect", () => {
+          clearTimeout(timer);
+          res("connected"); // kept open: it occupies one pipe instance of the frozen holder
+        });
+        sock.on("error", (e: any) => {
+          clearTimeout(timer);
+          res(String(e?.code ?? e));
+        });
+      });
+    const outcomes: string[] = [];
+    for (let i = 0; i < 6; i++) outcomes.push(await probe());
+    console.log(`[j6] holder frozen since ${heldSeenAt - h.startAt} ms after start; pipe outcomes: ${JSON.stringify(outcomes)}`);
+    expect(outcomes).not.toContain("ENOENT");
+    expect(outcomes).toContain("timeout"); // ERROR_PIPE_BUSY: the connect waits instead of failing
+    // B's own probe now meets the busy pipe as well: it must refuse, not take over.
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 2000 });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    for (const sock of socks) sock.destroy();
+    expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+  }, 40_000);
+
+  it.runIf(process.platform === "linux")("(a, Linux) a zombie holder (killed, not reaped) is detected as dead", async () => {
+    const wal = newWal("zombie");
+    const heldFile = join(dirname(wal), "held.json");
+    // `exec sleep` replaces the shell, so the background node child is never reaped when it dies.
+    const sh = spawn("/bin/sh", ["-c", `"${process.execPath}" "${HOLD_FOREVER}" "${BUILD}" "${wal}" "${heldFile}" & exec sleep 60`], {
+      stdio: "ignore",
+    });
+    children.push(sh);
+    for (let i = 0; i < 100 && !existsSync(heldFile); i++) await sleep(50);
+    const { pid } = JSON.parse(readFileSync(heldFile, "utf8"));
+    process.kill(pid, "SIGKILL");
+    await sleep(200);
+    expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toMatch(/\) Z /);
+    const b = await startChild();
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 3000 })).ok).toBe(true);
+  });
+
+  it.runIf(process.platform === "darwin")("(d2, macOS) a holder started with another locale is not mistaken for dead", async () => {
+    const wal = newWal("locale");
+    const a = await startChild({ env: { LANG: "ja_JP.UTF-8", LC_ALL: "ja_JP.UTF-8" } });
+    const b = await startChild({ env: { LANG: "C", LC_ALL: "C" } });
+    const hold = startLock(a, { wal, waitRelease: true });
+    await hold.held();
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 2500 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    a.release(hold.id);
+    await hold.done;
+  });
+});

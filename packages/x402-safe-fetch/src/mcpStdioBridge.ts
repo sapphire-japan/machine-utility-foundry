@@ -7,6 +7,7 @@ import {
   readBaseUsdcBalanceMicro,
   reconcileBaseUsdcAuthorization,
 } from "./evmSigner.js";
+import { runGuardedPaidSection } from "./paidSection.js";
 import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
@@ -539,7 +540,18 @@ export class FoundryLocalMcpBridge {
 
     if (this.attemptStore?.listUnresolved) {
       try {
-        let unresolved = await this.attemptStore.listUnresolved();
+        const store = this.attemptStore;
+        let unresolved = await store.listUnresolved!();
+        // RPC runs outside the payment lock; the result is written under it, and only if the record is still
+        // as it was read (another process may have settled or reconciled it meanwhile; 03-design 4.3).
+        const writeIfUnchanged = async (
+          u: PaymentAttemptRecord,
+          patch: { state: "RECONCILED_NOT_SETTLED" | "RECONCILED_SETTLED"; updatedAtUtc: string },
+        ): Promise<boolean> => {
+          if (store.patchIfUnchanged) return store.patchIfUnchanged(u.attemptId, { state: u.state, nonce: u.nonce }, patch);
+          await store.updateAttemptState(u.attemptId, patch);
+          return true;
+        };
         if (args?.reconcile === true && unresolved.length > 0) {
           reconciledAttempts = [];
           for (const u of unresolved) {
@@ -558,21 +570,16 @@ export class FoundryLocalMcpBridge {
                 rawFetch: this.rawFetch,
               });
               const reconIso = new Date().toISOString();
+              // A result that would land on a changed record is not written; the output keeps 0.4.6's fields.
               if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
-                await this.attemptStore.updateAttemptState(u.attemptId, {
-                  state: "RECONCILED_NOT_SETTLED",
-                  updatedAtUtc: reconIso,
-                });
+                await writeIfUnchanged(u, { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: reconIso });
               } else if (recon.status === "SETTLED") {
                 const settledRec: PaymentAttemptRecord = {
                   ...u,
                   state: "RECONCILED_SETTLED",
                   updatedAtUtc: reconIso,
                 };
-                await this.attemptStore.updateAttemptState(u.attemptId, {
-                  state: "RECONCILED_SETTLED",
-                  updatedAtUtc: reconIso,
-                });
+                await writeIfUnchanged(u, { state: "RECONCILED_SETTLED", updatedAtUtc: reconIso });
                 if (this.settledRetryCooldownMs > 0) {
                   this.localSettledCooldowns.set(u.requestDigest, {
                     atMs: Date.now(),
@@ -589,7 +596,7 @@ export class FoundryLocalMcpBridge {
               });
             }
           }
-          unresolved = await this.attemptStore.listUnresolved();
+          unresolved = await store.listUnresolved!();
         }
         unresolvedCount = unresolved.length;
       } catch (err) {
@@ -959,165 +966,126 @@ export class FoundryLocalMcpBridge {
     );
 
     const privateKeyHex = this.privateKeyHex;
-    const preFlightOutcome = await this.digestMutex.runExclusive(requestDigest, async () => {
-      if (this.settledRetryCooldownMs > 0) {
-        const nowMs = Date.now();
-        let recentSettled = this.attemptStore?.findRecentReconciledSettled
-          ? await this.attemptStore.findRecentReconciledSettled(
-              requestDigest,
-              this.settledRetryCooldownMs,
-              nowMs,
-            )
-          : null;
-        if (!recentSettled) {
-          const memHit = this.localSettledCooldowns.get(requestDigest);
-          if (memHit && nowMs - memHit.atMs < this.settledRetryCooldownMs) {
-            recentSettled = memHit.record;
-          } else if (memHit) {
-            this.localSettledCooldowns.delete(requestDigest);
-          }
+    const blocked = (record: PaymentAttemptRecord, error: string) =>
+      ({
+        earlyReturn: rpcOk(id, toolResultPayload({ ...deriveMcpAttemptOutcomeFields(record), error }, true)),
+      }) as const;
+    // Serialized per requestDigest in this process AND, with a file WAL, across every process sharing it
+    // (P0-2: the WAL payment lock). Reconciliation RPC runs outside the lock (see paidSection.ts).
+    type PreFlightOutcome =
+      | { readonly earlyReturn: ReturnType<typeof rpcOk> }
+      | {
+          readonly earlyReturn: null;
+          readonly signed: ReturnType<typeof buildSignedX402HeaderFromDecodedChallenge>;
+          readonly attemptId: string;
+          readonly attemptRecord: PaymentAttemptRecord;
+        };
+    const preFlightOutcome = await runGuardedPaidSection<PreFlightOutcome>({
+      store: this.attemptStore,
+      digestMutex: this.digestMutex,
+      requestDigest,
+      settledRetryCooldownMs: this.settledRetryCooldownMs,
+      localCooldownGet: (nowMs) => {
+        const memHit = this.localSettledCooldowns.get(requestDigest);
+        if (memHit && nowMs - memHit.atMs < this.settledRetryCooldownMs) return memHit.record;
+        if (memHit) this.localSettledCooldowns.delete(requestDigest);
+        return null;
+      },
+      localCooldownSet: (record) => {
+        if (this.settledRetryCooldownMs > 0) {
+          this.localSettledCooldowns.set(requestDigest, { atMs: Date.now(), record });
         }
-        if (recentSettled) {
-          return {
-            earlyReturn: rpcOk(
-              id,
-              toolResultPayload(
-                {
-                  ...deriveMcpAttemptOutcomeFields(recentSettled),
-                  error: `Blocked duplicate paid MCP retry: previous attempt ${recentSettled.attemptId} (nonce=${String(recentSettled.nonce ?? "unknown")}) already settled on-chain; automatic retry paused during cooldown to prevent double payment`,
-                },
-                true,
-              ),
-            ),
-          } as const;
+      },
+      reconcile: (dup) => {
+        const canReconcileBaseUsdc =
+          Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
+          (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
+        if (!canReconcileBaseUsdc) return null;
+        return reconcileBaseUsdcAuthorization({
+          authorizer: dup.authorizer!,
+          nonce: dup.nonce!,
+          validBefore: dup.validBefore!,
+          rpcUrls: this.rpcUrls,
+          maxBlockAgeSec: this.maxBlockAgeSec,
+          rawFetch: this.rawFetch,
+        });
+      },
+      onBlocked: (block) => {
+        if (block.kind === "cooldown") {
+          return blocked(
+            block.record,
+            `Blocked duplicate paid MCP retry: previous attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) already settled on-chain; automatic retry paused during cooldown to prevent double payment`,
+          );
         }
-      }
-
-      if (this.attemptStore?.listUnresolved) {
-        const unresolved = await this.attemptStore.listUnresolved();
-        const matching = unresolved.filter(
-          (u) =>
-            u.requestDigest === requestDigest &&
-            (u.state === "SIGNED_IN_FLIGHT" || u.state === "OUTCOME_UNKNOWN"),
+        if (block.kind === "settledTogether") {
+          return blocked(
+            block.record,
+            `Blocked duplicate paid MCP retry: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same call settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
+          );
+        }
+        if (block.kind === "reconciledSettled") {
+          return blocked(
+            block.record,
+            `Blocked duplicate paid MCP retry: previous attempt ${block.dup.attemptId} (nonce=${String(block.dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
+          );
+        }
+        return blocked(
+          block.record,
+          `Blocked duplicate paid MCP retry: unresolved attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) exists in WAL`,
         );
-        for (const dup of matching) {
-          const canReconcileBaseUsdc =
-            Boolean(dup.authorizer && dup.nonce && dup.validBefore) &&
-            (!dup.asset || dup.asset.toLowerCase() === OFFICIAL_BASE_USDC.toLowerCase());
-
-          if (canReconcileBaseUsdc) {
-            const recon = await reconcileBaseUsdcAuthorization({
-              authorizer: dup.authorizer!,
-              nonce: dup.nonce!,
-              validBefore: dup.validBefore!,
-              rpcUrls: this.rpcUrls,
-              maxBlockAgeSec: this.maxBlockAgeSec,
-              rawFetch: this.rawFetch,
-            });
-            const reconIso = new Date().toISOString();
-            if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
-              await this.attemptStore.updateAttemptState(dup.attemptId, {
-                state: "RECONCILED_NOT_SETTLED",
-                updatedAtUtc: reconIso,
-              });
-              continue;
-            }
-            if (recon.status === "SETTLED") {
-              const settledRecord: PaymentAttemptRecord = {
-                ...dup,
-                state: "RECONCILED_SETTLED",
-                updatedAtUtc: reconIso,
-              };
-              await this.attemptStore.updateAttemptState(dup.attemptId, {
-                state: "RECONCILED_SETTLED",
-                updatedAtUtc: reconIso,
-              });
-              if (this.settledRetryCooldownMs > 0) {
-                this.localSettledCooldowns.set(requestDigest, {
-                  atMs: Date.now(),
-                  record: settledRecord,
-                });
-              }
-              return {
-                earlyReturn: rpcOk(
-                  id,
-                  toolResultPayload(
-                    {
-                      ...deriveMcpAttemptOutcomeFields(settledRecord),
-                      error: `Blocked duplicate paid MCP retry: previous attempt ${dup.attemptId} (nonce=${String(dup.nonce)}) settled on-chain (RECONCILED_SETTLED), response was lost`,
-                    },
-                    true,
-                  ),
-                ),
-              } as const;
-            }
-          }
-
+      },
+      signAndRecord: async (lock) => {
+        // Re-check budget synchronously after all awaits, sign, and debit with ZERO awaits in between.
+        if (this.sessionSpentMicro + costMicro > this.sessionBudgetMicro) {
           return {
             earlyReturn: rpcOk(
               id,
               toolResultPayload(
                 {
-                  ...deriveMcpAttemptOutcomeFields(dup),
-                  error: `Blocked duplicate paid MCP retry: unresolved attempt ${dup.attemptId} (nonce=${String(dup.nonce ?? "unknown")}) exists in WAL`,
+                  error: `Tool cost ($${(Number(costMicro) / 1e6).toFixed(4)}) exceeds remaining session budget ($${(Number(this.sessionBudgetMicro - this.sessionSpentMicro) / 1e6).toFixed(4)}).`,
                 },
                 true,
               ),
             ),
           } as const;
         }
-      }
 
-      // Re-check budget synchronously after all awaits, sign, and debit with ZERO awaits in between.
-      if (this.sessionSpentMicro + costMicro > this.sessionBudgetMicro) {
-        return {
-          earlyReturn: rpcOk(
-            id,
-            toolResultPayload(
-              {
-                error: `Tool cost ($${(Number(costMicro) / 1e6).toFixed(4)}) exceeds remaining session budget ($${(Number(this.sessionBudgetMicro - this.sessionSpentMicro) / 1e6).toFixed(4)}).`,
-              },
-              true,
-            ),
-          ),
-        } as const;
-      }
+        const signed = buildSignedX402HeaderFromDecodedChallenge(
+          parsedChallenge.rawDecoded,
+          parsedChallenge,
+          privateKeyHex,
+        );
+        this.sessionSpentMicro += costMicro;
 
-      const signed = buildSignedX402HeaderFromDecodedChallenge(
-        parsedChallenge.rawDecoded,
-        parsedChallenge,
-        privateKeyHex,
-      );
-      this.sessionSpentMicro += costMicro;
-
-      const attemptId = crypto.randomUUID();
-      const nowIso = new Date().toISOString();
-      const attemptRecord: PaymentAttemptRecord = {
-        attemptId,
-        requestDigest,
-        targetUrl: mcpEndpoint,
-        method: "POST",
-        authorizer: signed.authorization.from,
-        payTo: parsedChallenge.payTo,
-        asset: parsedChallenge.asset,
-        amountAtomic: parsedChallenge.amountAtomic,
-        nonce: signed.authorization.nonce,
-        validBefore: signed.authorization.validBefore,
-        state: "SIGNED_IN_FLIGHT",
-        createdAtUtc: nowIso,
-        updatedAtUtc: nowIso,
-      };
-      if (this.attemptStore) {
+        const attemptId = crypto.randomUUID();
+        const nowIso = new Date().toISOString();
+        const attemptRecord: PaymentAttemptRecord = {
+          attemptId,
+          requestDigest,
+          targetUrl: mcpEndpoint,
+          method: "POST",
+          authorizer: signed.authorization.from,
+          payTo: parsedChallenge.payTo,
+          asset: parsedChallenge.asset,
+          amountAtomic: parsedChallenge.amountAtomic,
+          nonce: signed.authorization.nonce,
+          validBefore: signed.authorization.validBefore,
+          state: "SIGNED_IN_FLIGHT",
+          createdAtUtc: nowIso,
+          updatedAtUtc: nowIso,
+        };
         try {
-          await this.attemptStore.recordSignedInFlight(attemptRecord);
+          if (this.attemptStore) await this.attemptStore.recordSignedInFlight(attemptRecord);
+          // P0-2 (D2): send only if the payment lock is still ours after the record is durable.
+          await lock?.assertHeld();
         } catch (walErr) {
           // Nothing touched the socket yet -> safely roll back budget debit before throwing
           this.sessionSpentMicro -= costMicro;
           throw walErr;
         }
-      }
 
-      return { earlyReturn: null, signed, attemptId, attemptRecord } as const;
+        return { earlyReturn: null, signed, attemptId, attemptRecord } as const;
+      },
     });
 
     if (preFlightOutcome.earlyReturn) {

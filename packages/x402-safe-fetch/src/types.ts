@@ -396,7 +396,18 @@ export interface PaymentAttemptRecord {
   error?: string;
 }
 
+/** The cross-process payment lock of a store, as a paid call holds it (P0-2). */
+export interface PaymentLock {
+  /** Throws (code `WAL_LOCK_LOST`) unless this call still holds the lock. Call it before writing or sending. */
+  assertHeld(): Promise<void>;
+}
+
 export interface PaymentAttemptStore {
+  /**
+   * Optional: runs `fn` while holding a lock shared by every process that uses the same store
+   * (`FileWriteAheadPaymentStore` locks its WAL file). Paid calls check, sign and record inside it.
+   */
+  withPaymentLock?<T>(fn: (lock: PaymentLock) => Promise<T>): Promise<T>;
   recordSignedInFlight(record: PaymentAttemptRecord): Promise<void> | void;
   updateAttemptState(
     attemptId: string,
@@ -409,6 +420,24 @@ export interface PaymentAttemptStore {
     requestDigest: string,
     withinMs: number,
     nowMs?: number,
+  ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
+  /**
+   * A settled attempt (`SETTLED_CONFIRMED` / `RECONCILED_SETTLED`) of the same request whose settlement was
+   * recorded at or after `sinceMs`. A call that arrived before that moment ran together with that attempt,
+   * so it is a duplicate, never a new call (P0-2: the same rule the in-process mutex gives one process).
+   */
+  /**
+   * Writes `patch` only if the record is still in `expected.state` with the same nonce, re-reading under the
+   * store's lock; returns whether it wrote (03-design 4.3). Stores without it get a plain update.
+   */
+  patchIfUnchanged?(
+    attemptId: string,
+    expected: Pick<PaymentAttemptRecord, "state" | "nonce">,
+    patch: Partial<Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">>,
+  ): Promise<boolean> | boolean;
+  findSettledSince?(
+    requestDigest: string,
+    sinceMs: number,
   ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
 }
 
