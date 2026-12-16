@@ -1,3 +1,4 @@
+import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { KeyedMutex } from "./walStore.js";
 import { WalLockError } from "./walLock.js";
 import type {
@@ -5,15 +6,17 @@ import type {
   PaymentAttemptRecord,
   PaymentAttemptStore,
   PaymentLock,
+  PaymentWalView,
 } from "./types.js";
 
 /** Why a paid call was not signed. Each path maps it to its 0.4.6 wording. */
 export type PaidSectionBlock =
   | { kind: "cooldown"; record: PaymentAttemptRecord }
   /**
-   * An attempt of the same request that was in flight when this call arrived, or that appeared after it arrived,
-   * is settled now: it ran together with this call (05r J1). `gone`: an attempt in flight when this call arrived
+   * An attempt of the same request that was in flight when this call arrived (or while it waited), or that
+   * appeared after it arrived, is settled now: it ran together with this call (05r J1). `gone`: such an attempt
    * is no longer in the WAL (compacted), so whether it settled is not known; not signed either (the safe side).
+   * Either way the call is never paid again at another URL (05z K1).
    */
   | { kind: "settledTogether"; record: PaymentAttemptRecord; gone?: boolean }
   | { kind: "reconciledSettled"; record: PaymentAttemptRecord; dup: PaymentAttemptRecord }
@@ -24,6 +27,11 @@ export interface GuardedPaidSectionParams<T> {
   digestMutex: KeyedMutex;
   requestDigest: string;
   settledRetryCooldownMs: number;
+  /**
+   * What the store held when this call arrived, read by the path at its very start, before its unpaid request
+   * (05z K3; see `readArrival`). Undefined: read at the start of this section instead.
+   */
+  arrival?: PaymentWalView;
   /** The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). */
   localCooldownGet(nowMs: number): PaymentAttemptRecord | null;
   localCooldownSet(record: PaymentAttemptRecord): void;
@@ -46,13 +54,31 @@ const isUnresolved = (r: PaymentAttemptRecord) => r.state === "SIGNED_IN_FLIGHT"
 const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" || r.state === "RECONCILED_SETTLED";
 
 /**
+ * What a store shared between processes holds now, read by a paid call at its very start: before its unpaid
+ * request, and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same
+ * call at once then see each other's attempt as one that ran together, however fast the 402 answers.
+ * Undefined for stores that are not shared, or if the read fails (the section then reads at its own start).
+ */
+export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<PaymentWalView | undefined> {
+  if (!store || !store.withPaymentLock || !store.walView) return undefined;
+  try {
+    return await store.walView();
+  } catch (err) {
+    recordSdkDiagnostic("wal_arrival_read_failed", err);
+    return undefined;
+  }
+}
+
+/**
  * The guarded part of one paid call (P0-2, 03-design 4.1), shared by the SDK path and the MCP paid-tool path.
- *  - Pass 1, inside the payment lock: re-read the WAL; settled cooldown [A]; unresolved records of the same
- *    request [B]. With none, sign at once (still inside the lock).
+ *  - Pass 1, inside the payment lock: re-read the WAL; what ran together with this call [J1]; settled cooldown
+ *    [A]; unresolved records of the same request [B]. With none, sign at once (still inside the lock).
  *  - Otherwise leave the lock, reconcile on chain (the network is never used inside the lock), take the lock
- *    again, re-read, and write each result only for a record that is unchanged (same state and nonce).
+ *    again, and first look again at what ran together with this call (05z K1); then write each result only for
+ *    a record that is unchanged (same state and nonce).
  *  - Sign only if every record seen in pass 1 was proven CONFIRMED_NOT_SETTLED + safeToRetry, every result
- *    was written, and no other unresolved record of the request exists now (D9). Else block, as 0.4.6 does.
+ *    was written, and no other unresolved record of the request exists now (D9). Else block, as 0.4.6 does,
+ *    with the record as it is in the WAL now.
  * Stores without a payment lock (in memory) run the same steps under the in-process digest mutex only.
  */
 export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): Promise<T> {
@@ -60,31 +86,63 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
   // 05r J3: a paid call started from inside a paid call of the same store (for example by a payment adapter)
   // is refused before it waits for anything: waiting for the digest mutex or the lock it is inside never ends.
   if (store?.isPaymentLockHeld && (await store.isPaymentLockHeld())) {
-    throw new WalLockError(
+    const err = new WalLockError(
       "WAL_LOCK_REENTRANT",
       "A paid call tried to take the payment lock it is already inside (for example from a payment adapter); no payment was signed.",
     );
+    recordSdkDiagnostic("wal_lock_refused", err); // 05z K9
+    throw err;
   }
-  // 05r J1: what the WAL held for this request when this call arrived (read outside the lock; no clock is
-  // compared). Inside the lock, an attempt that was in flight then, or that is new since, and is settled now ran
-  // together with this call: in one process the digest mutex would have shown it in flight. A call that arrives
-  // after an attempt settled sees it settled already and is a new call, as in 0.4.6. Only stores shared between
+  const ofRequest = (records: PaymentAttemptRecord[]) =>
+    new Map(records.filter((r) => r.requestDigest === p.requestDigest).map((r) => [r.attemptId, r] as const));
+
+  // 05r J1 / 05z K3: what the WAL held for this request when this call arrived (no clock is compared). Inside
+  // the lock, an attempt that was in flight then, or that is new since, and is settled now ran together with
+  // this call: in one process the digest mutex would have shown it in flight. A call that arrives after an
+  // attempt settled sees it settled already and is a new call, as in 0.4.6. Only stores shared between
   // processes have it; the in-memory store keeps 0.4.6's behaviour.
-  const arrival =
-    store?.withPaymentLock && store.listAttemptsOfRequest
-      ? new Map((await store.listAttemptsOfRequest(p.requestDigest)).map((r) => [r.attemptId, r] as const))
-      : null;
+  // `compaction` (05z K2): the WAL's last compaction then; undefined for stores that do not report it.
+  let arrival: { byId: Map<string, PaymentAttemptRecord>; compaction: string | null | undefined } | null = null;
+  if (store?.withPaymentLock) {
+    const view = p.arrival ?? (store.walView ? await store.walView() : undefined);
+    if (view) {
+      arrival = { byId: ofRequest(view.records), compaction: view.compaction?.id ?? null };
+    } else if (store.listAttemptsOfRequest) {
+      arrival = { byId: ofRequest(await store.listAttemptsOfRequest(p.requestDigest)), compaction: undefined };
+    }
+  }
+  const readNow = async () => {
+    if (store!.walView) {
+      const v = await store!.walView();
+      return { byId: ofRequest(v.records), compaction: v.compaction };
+    }
+    return { byId: ofRequest(await store!.listAttemptsOfRequest!(p.requestDigest)), compaction: undefined };
+  };
   const ranTogether = async (): Promise<PaidSectionBlock | null> => {
-    if (!arrival || !store?.listAttemptsOfRequest) return null;
-    const now = new Map((await store.listAttemptsOfRequest(p.requestDigest)).map((r) => [r.attemptId, r] as const));
-    for (const [id, then] of arrival) {
+    if (!arrival) return null;
+    const now = await readNow();
+    // 05z K2: a compaction keeps every record added since the compaction before it. One compaction since this
+    // call arrived dropped nothing added after it arrived; more than one may have. Then whether the same call
+    // was paid meanwhile is not known: refused without signing.
+    if (arrival.compaction !== undefined && now.compaction !== undefined) {
+      const nowId = now.compaction?.id ?? null;
+      if (nowId !== arrival.compaction && !(now.compaction && now.compaction.prev === arrival.compaction)) {
+        const err = new WalLockError(
+          "WAL_LOCK_BUSY",
+          "The WAL was compacted more than once while this call waited, so whether the same call was paid meanwhile is not known; no payment was signed.",
+        );
+        recordSdkDiagnostic("wal_lock_refused", err);
+        throw err;
+      }
+    }
+    for (const [id, then] of arrival.byId) {
       if (!isUnresolved(then)) continue;
-      const cur = now.get(id);
+      const cur = now.byId.get(id);
       if (!cur) return { kind: "settledTogether", record: then, gone: true };
       if (isSettled(cur)) return { kind: "settledTogether", record: cur };
     }
-    for (const [id, cur] of now) {
-      if (!arrival.has(id) && isSettled(cur)) return { kind: "settledTogether", record: cur };
+    for (const [id, cur] of now.byId) {
+      if (!arrival.byId.has(id) && isSettled(cur)) return { kind: "settledTogether", record: cur };
     }
     return null;
   };
@@ -122,6 +180,10 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
     if ("block" in first) return p.onBlocked(first.block);
     if ("done" in first) return first.done;
 
+    // 05z K1: the records seen in flight in pass 1 were in flight while this call waited: if one of them is
+    // settled or gone by pass 2, it ran together with this call.
+    if (arrival) for (const r of first.matching) if (!arrival.byId.has(r.attemptId)) arrival.byId.set(r.attemptId, r);
+
     // Outside the lock. 0.4.6 order: stop at the first record not proven unsettled.
     const outcomes: Outcome[] = [];
     for (const dup of first.matching) {
@@ -136,8 +198,17 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
     }
 
     const second = await withLock<PassResult<T>>(async (lock) => {
+      // 05z K1: first what ran together with this call. Another process may have reconciled the same record,
+      // signed again and been paid while this call reconciled; this call's results are about the past then.
+      const block = await cooldownBlock();
+      if (block) return { block };
       const now = await unresolvedOfRequest();
       const byId = new Map(now.map((r) => [r.attemptId, r] as const));
+      // The records as they are in the WAL now, in any state (shared stores only).
+      const current = store?.listAttemptsOfRequest
+        ? new Map((await store.listAttemptsOfRequest(p.requestDigest)).map((r) => [r.attemptId, r] as const))
+        : null;
+      const asNow = (r: PaymentAttemptRecord) => current?.get(r.attemptId) ?? byId.get(r.attemptId) ?? null;
       const reconIso = new Date().toISOString();
       let notWritten: PaymentAttemptRecord | null = null;
       for (const o of outcomes) {
@@ -159,14 +230,28 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
         p.localCooldownSet(record);
         return { block: { kind: "reconciledSettled", record, dup: settled.dup } };
       }
+      // Every block below returns the record as it is in the WAL now, never the pass-1 copy (05z K1).
       const stuck = outcomes.find((o) => o.status === "unresolved");
-      if (stuck) return { block: { kind: "unresolved", record: stuck.dup } };
-      if (notWritten) return { block: { kind: "unresolved", record: notWritten } };
+      if (stuck) return { block: blockFor(stuck.dup) };
+      if (notWritten) {
+        // An unresolved attempt of the request now (for example one another process signed meanwhile) first.
+        const other = byId.values().next();
+        if (!other.done) return { block: { kind: "unresolved", record: other.value } };
+        return { block: blockFor(notWritten) };
+      }
       const other = byId.values().next();
       if (!other.done) return { block: { kind: "unresolved", record: other.value } };
-      const block = await cooldownBlock();
-      if (block) return { block };
       return signNow(lock);
+
+      function blockFor(seen: PaymentAttemptRecord): PaidSectionBlock {
+        const cur = asNow(seen);
+        if (!cur) {
+          // Gone from a shared store: it may have settled; never paid again elsewhere. In memory: as 0.4.6.
+          return current ? { kind: "settledTogether", record: seen, gone: true } : { kind: "unresolved", record: seen };
+        }
+        if (isSettled(cur)) return { kind: "settledTogether", record: cur };
+        return { kind: "unresolved", record: cur };
+      }
     });
     if ("block" in second) return p.onBlocked(second.block);
     if ("done" in second) return second.done;

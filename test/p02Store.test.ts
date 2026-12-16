@@ -182,7 +182,9 @@ const walLines = (wal: string) =>
     .split("\n")
     .filter((l) => l.trim())
     .map((l) => JSON.parse(l));
-const appendLine = (wal: string, entry: unknown) => {
+/** The lines without compaction markers (05z K2: every compaction ends with one). */
+const recordLines = (wal: string) => walLines(wal).filter((l) => l.op !== "compact");
+const appendLine =(wal: string, entry: unknown) => {
   mkdirSync(dirname(wal), { recursive: true });
   appendFileSync(wal, `${JSON.stringify(entry)}\n`);
 };
@@ -241,7 +243,7 @@ describe("P0-2 stage 3 (h): orphan patches pause signing only while their author
     appendLine(wal, { op: "patch", attemptId: "live", patch: { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() }, ref: { requestDigest: "x", authorizer: null, nonce: "0x1", validBefore: nowSec() + 60 } });
     appendLine(wal, { op: "patch", attemptId: "old", patch: { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() }, ref: { requestDigest: "y", authorizer: null, nonce: "0x2", validBefore: nowSec() - 60 } });
     await store.compact();
-    const ids = walLines(wal).map((l) => l.attemptId ?? l.record?.attemptId);
+    const ids = recordLines(wal).map((l) => l.attemptId ?? l.record?.attemptId);
     expect(ids).toEqual(["live"]); // k1 resolved -> dropped; the live orphan stays; the expired one goes
     await expect(store.listUnresolved()).rejects.toThrow(/payment attempt live/);
   });
@@ -254,9 +256,9 @@ describe("P0-2 stage 3 (h): orphan patches pause signing only while their author
     await a.recordSignedInFlight(r);
     await b.updateAttemptState("late", { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: iso() });
     await b.compact();
-    expect(walLines(wal)).toEqual([]);
+    expect(recordLines(wal)).toEqual([]);
     await a.updateAttemptState("late", { state: "OUTCOME_UNKNOWN", updatedAtUtc: iso() }); // A's response finally fails
-    const [orphan] = walLines(wal);
+    const [orphan] = recordLines(wal);
     expect(orphan).toMatchObject({ op: "patch", attemptId: "late", ref: { requestDigest: r.requestDigest, nonce: r.nonce, validBefore: r.validBefore } });
     expect(await b.listUnresolved()).toEqual([]);
   });

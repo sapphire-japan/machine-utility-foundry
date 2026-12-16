@@ -79,7 +79,9 @@ if (process.env.P02_PAUSE_ARMED_APPEND === "1") {
   });
   const origOpen = fs.promises.open;
   fs.promises.open = async function patchedOpen(p, flags, mode) {
-    if (armed && flags === "a" && realOf(String(p)) === realOf(walPath)) {
+    // 05z K7: the SDK opens the WAL for append with numeric flags (O_APPEND, and O_NOFOLLOW where it exists).
+    const forAppend = flags === "a" || (typeof flags === "number" && (flags & fs.constants.O_APPEND) !== 0);
+    if (armed && forAppend && realOf(String(p)) === realOf(walPath)) {
       armed = false;
       process.send?.({ t: "paused-append" });
       await goAppend;

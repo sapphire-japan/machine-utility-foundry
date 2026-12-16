@@ -23,7 +23,14 @@ export type WalLockErrorCode =
   | "WAL_LOCK_REENTRANT"
   | "WAL_LOCK_LOST"
   /** The WAL file has more than one hard link: each path would get its own lock (05r J5). Nothing is signed. */
-  | "WAL_LOCK_HARD_LINKED";
+  | "WAL_LOCK_HARD_LINKED"
+  /** The lock folder cannot be written (no permission, full or read-only disk; 05z K9). Nothing is signed. */
+  | "WAL_LOCK_DIR_UNWRITABLE"
+  /**
+   * The WAL has a patch whose record is missing and whose authorization may still be valid: no payment is
+   * signed until that window ends (03-design 6; code added in 05z K9).
+   */
+  | "WAL_ORPHAN_PAUSE";
 
 export class WalLockError extends Error {
   public readonly code: WalLockErrorCode;
@@ -51,6 +58,14 @@ export interface WalLockContext {
   isHeld(): Promise<boolean>;
   /** Throws `WalLockError("WAL_LOCK_LOST")` unless this call is still the holder on disk. */
   assertHeld(): Promise<void>;
+  /**
+   * 05z K7: throws `WalLockError("WAL_LOCK_LOST")` unless `st` (the fstat of a handle just opened on
+   * `realWalPath`) is the very file the lock was taken on (same dev and ino). A WAL whose entry was replaced
+   * meanwhile (by a link to another file, or another file) is never written to, and nothing is sent.
+   */
+  assertSameWal(st: { dev: bigint | number; ino: bigint | number }): void;
+  /** After this holder replaced the WAL with its own compacted file: that file (by its fstat) is the WAL now. */
+  walReplaced(st: { dev: bigint | number; ino: bigint | number }): void;
 }
 
 export interface WalLockOptions {
@@ -99,6 +114,7 @@ interface FsStat {
   ino: bigint | number;
   nlink: bigint | number;
   mtimeMs: number;
+  isSymbolicLink(): boolean;
 }
 interface FsHandle {
   writeFile(data: string): Promise<void>;
@@ -112,6 +128,7 @@ interface FsMod {
   writeFile(path: string, data: string, options: { flag: string; mode?: number }): Promise<void>;
   mkdir(path: string, options: { recursive: boolean }): Promise<unknown>;
   stat(path: string, options?: { bigint?: boolean }): Promise<FsStat>;
+  lstat(path: string, options?: { bigint?: boolean }): Promise<FsStat>;
   readdir(path: string): Promise<string[]>;
   readlink(path: string): Promise<string>;
   realpath(path: string): Promise<string>;
@@ -235,7 +252,8 @@ interface StaticIdentity {
 
 let staticIdentityCache: { id: StaticIdentity; complete: boolean; atMs: number } | null = null;
 let staticIdentityInFlight: Promise<StaticIdentity> | null = null;
-const PIPE_NAME = `\\\\.\\pipe\\foundry-x402-${INSTANCE_ID}`;
+const pipeNameOf = (instanceId: string) => `\\\\.\\pipe\\foundry-x402-${instanceId}`;
+const PIPE_NAME = pipeNameOf(INSTANCE_ID);
 let pipeServer: ServerLike | null = null;
 
 function runChild(
@@ -530,6 +548,9 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
   }
   if (platform === "win32") {
     if (!t.pipe) return "unknown";
+    // 05z K9: only the pipe name this SDK writes for that instance is ever connected to (never a remote
+    // \\server\pipe\..., never another name): anything else is not a ticket this SDK can judge.
+    if (t.pipe !== pipeNameOf(t.instanceId)) return "unverifiable";
     const r = await probeWindowsPipe(mods, t.pipe);
     if (r === "enoent") return "dead";
     if (r === "connected") return "alive";
@@ -587,6 +608,15 @@ async function writeOwnRel(mods: Mods, lockDir: string, gen: number): Promise<bo
 }
 
 const LINK_UNSUPPORTED = new Set(["EPERM", "ENOTSUP", "ENOSYS", "EXDEV", "EOPNOTSUPP"]);
+/** A lock folder that cannot be written: waiting does not help, and "busy" would mislead (05z K9). */
+const DIR_UNWRITABLE = new Set(["EACCES", "ENOSPC", "EROFS", "EDQUOT"]);
+
+function dirUnwritable(lockDir: string, code: string): WalLockError {
+  return new WalLockError(
+    "WAL_LOCK_DIR_UNWRITABLE",
+    `The payment lock folder ${lockDir} cannot be written (${code}: no permission, a full disk or a read-only file system); no payment was signed. Make the folder next to the WAL writable.`,
+  );
+}
 
 /** Places `g-<gen>` holding `json`. True only if THIS call created it. */
 async function placeTicket(mods: Mods, lockDir: string, gen: number, json: string): Promise<boolean> {
@@ -600,7 +630,12 @@ async function placeTicket(mods: Mods, lockDir: string, gen: number, json: strin
     await mods.fs.link(tmp, target);
     return true;
   } catch (err) {
-    linkCode = tmpWritten ? errCode(err) : "TMP_FAILED";
+    const code = errCode(err);
+    if (code && DIR_UNWRITABLE.has(code)) {
+      if (tmpWritten) await mods.fs.unlink(tmp).catch(() => {});
+      throw dirUnwritable(lockDir, code);
+    }
+    linkCode = tmpWritten ? code : "TMP_FAILED";
   } finally {
     if (tmpWritten) {
       try {
@@ -614,7 +649,9 @@ async function placeTicket(mods: Mods, lockDir: string, gen: number, json: strin
   let handle: FsHandle;
   try {
     handle = await mods.fs.open(target, "wx", 0o600);
-  } catch {
+  } catch (err) {
+    const code = errCode(err);
+    if (code && DIR_UNWRITABLE.has(code)) throw dirUnwritable(lockDir, code);
     return false;
   }
   // Always the whole ticket from byte 0 of an emptied file: a second try after a partial write must replace the
@@ -720,6 +757,83 @@ function hasStuckRelease(lockDir: string): boolean {
   return false;
 }
 
+/**
+ * Takes this process's own `g-<gen>` away (05r J4, 05z K5). Only a file that still reads as this process's
+ * ticket is removed. True when it is gone (or is no longer ours); false if removing failed three times.
+ */
+async function removeOwnTicket(mods: Mods, lockDir: string, gen: number): Promise<boolean> {
+  const file = mods.path.join(lockDir, `g-${gen}`);
+  for (let attempt = 1; ; attempt++) {
+    let raw: string;
+    try {
+      raw = await mods.fs.readFile(file, "utf8");
+    } catch (err) {
+      if (errCode(err) === "ENOENT") return true;
+      raw = "";
+    }
+    const t = parseTicket(raw);
+    if (t && t.instanceId !== INSTANCE_ID) return true; // not ours: never touched
+    try {
+      await mods.fs.unlink(file);
+      return true;
+    } catch (err) {
+      if (errCode(err) === "ENOENT") return true;
+      if (attempt >= 3) return false;
+    }
+    await sleep(20 * attempt);
+  }
+}
+
+/** Keeps trying to take a stranded own ticket away, one try at a time (05z K5). */
+function scheduleBackgroundRemoval(mods: Mods, lockDir: string, gen: number): void {
+  const key = `${lockDir}#rm-${gen}`;
+  if (stuckReleases.has(key)) return;
+  stuckReleases.add(key);
+  const attempt = () => {
+    const timer = setTimeout(async () => {
+      if (await removeOwnTicket(mods, lockDir, gen)) {
+        stuckReleases.delete(key);
+      } else {
+        attempt();
+      }
+    }, 1000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+  attempt();
+}
+
+/**
+ * 05z K6: the youngest ticket below `g-<top>` that is neither released nor dead, if any. Normally every ticket
+ * below the top is released or dead (nobody places a ticket over a live one); one that is not was passed over by
+ * mistake and its holder may still be between its check and its write. This process's own tickets are skipped:
+ * it holds none of this folder while it is taking it (one holder per process and folder).
+ */
+async function liveYounger(
+  mods: Mods,
+  lockDir: string,
+  view: DirView,
+  top: number,
+): Promise<{ gen: number; instanceId: string | null; verdict: Verdict } | null> {
+  const gens = [...view.tickets].filter((g) => g < top).sort((a, b) => b - a);
+  for (const g of gens) {
+    let raw: string;
+    try {
+      raw = await mods.fs.readFile(mods.path.join(lockDir, `g-${g}`), "utf8");
+    } catch (err) {
+      if (errCode(err) === "ENOENT") continue; // removed meanwhile (cleanup)
+      return { gen: g, instanceId: null, verdict: "unverifiable" };
+    }
+    const t = parseTicket(raw);
+    if (!t) return { gen: g, instanceId: null, verdict: "unverifiable" };
+    if (t.instanceId === INSTANCE_ID) continue;
+    if (view.rels.has(relName(g, t.instanceId))) continue;
+    const verdict = await judgeHolder(mods, t);
+    if (verdict === "dead") continue;
+    return { gen: g, instanceId: t.instanceId, verdict };
+  }
+  return null;
+}
+
 async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWaitMs: number): Promise<number> {
   const deadline = Date.now() + diskWaitMs;
   let backoff = 10;
@@ -741,11 +855,19 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
       else if (!t) verdict = "unverifiable";
       else verdict = await judgeHolder(mods, t);
       lastVerdict = verdict;
-      if ((verdict === "released" || verdict === "dead") && t) {
+      // 05z K6: a younger ticket that is neither released nor dead is a live holder that someone's ticket was
+      // placed over by mistake (a placer that saw an old series of the folder and died before taking its ticket
+      // away). Passing over the top one would make two holders: wait for the younger one like for any holder.
+      const younger = (verdict === "released" || verdict === "dead") && t ? await liveYounger(mods, lockDir, view, n) : null;
+      if ((verdict === "released" || verdict === "dead") && t && !younger) {
         proceed = true;
         basis = { instanceId: t.instanceId, verdict };
       } else {
-        const blockId = { gen: n, instanceId: t ? t.instanceId : null };
+        if (younger) {
+          verdict = younger.verdict;
+          lastVerdict = verdict;
+        }
+        const blockId = younger ?? { gen: n, instanceId: t ? t.instanceId : null };
         if (!firstBlock) firstBlock = blockId;
         if (
           verdict !== "unverifiable" ||
@@ -779,24 +901,32 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
           // Our ticket is on top, but it was placed over a g-n we never judged (it may be live). A release marker
           // would let us, or anyone, pass over it next and hold while that g-n's holder is still between its last
           // check and its write. Take our own ticket away instead: the g-n holder holds again, and it is judged
-          // like any other ticket (05r J4). If removing fails, fall back to the release marker.
+          // like any other ticket (05r J4).
+          // 05z K5: never a release marker here, even if removing fails. Removing is tried a few times; if it
+          // still fails, the call is refused and the ticket is removed in the background. Until then it reads as
+          // a live holder (this process), so nobody passes over it; if this process dies first, the younger live
+          // g-n still holds everyone back (K6).
           recordSdkDiagnostic(
             "wal_lock_basis_changed",
             new WalLockError("WAL_LOCK_BUSY", "the ticket this decision was based on changed; not taken"),
           );
-          try {
-            await mods.fs.unlink(mods.path.join(lockDir, `g-${gen}`));
-            backoff = 10;
-            firstBlock = null;
-            sameUnverifiableThroughout = true;
-            if (Date.now() < deadline) continue;
-            throw new WalLockError(
+          if (!(await removeOwnTicket(mods, lockDir, gen))) {
+            scheduleBackgroundRemoval(mods, lockDir, gen);
+            const err = new WalLockError(
               "WAL_LOCK_BUSY",
               `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
             );
-          } catch (err) {
-            if (err instanceof WalLockError) throw err;
+            recordSdkDiagnostic("wal_lock_ticket_remove_failed", err);
+            throw err;
           }
+          backoff = 10;
+          firstBlock = null;
+          sameUnverifiableThroughout = true;
+          if (Date.now() < deadline) continue;
+          throw new WalLockError(
+            "WAL_LOCK_BUSY",
+            `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+          );
         }
         // The ticket must read back as ours (the O_EXCL fallback may leave it empty or partial).
         const mine = ok && (await readTicket(mods, lockDir, gen))?.instanceId === INSTANCE_ID;
@@ -896,6 +1026,12 @@ export async function resolveWalLockPaths(walPath: string): Promise<ResolvedWalL
 
 const inProcessTails = new Map<string, Promise<void>>();
 
+/** A file's identity, or null where the file system gives no inode number (0): then it is not compared. */
+function idOf(st: { dev: bigint | number; ino: bigint | number }): { dev: bigint; ino: bigint } | null {
+  const ino = BigInt(st.ino);
+  return ino === 0n ? null : { dev: BigInt(st.dev), ino };
+}
+
 /**
  * Runs `fn` while holding the cross-process lock of the WAL at `walPath`.
  *  - Calls in the same process queue FIFO without a time limit (as 0.4.6's digest mutex did).
@@ -909,11 +1045,14 @@ export async function withWalLock<T>(
   options?: WalLockOptions,
 ): Promise<T> {
   const mods = await loadMods();
-  const reentrant = () =>
-    new WalLockError(
+  const reentrant = () => {
+    const err = new WalLockError(
       "WAL_LOCK_REENTRANT",
       "A paid call tried to take the payment lock it is already inside (for example from a payment adapter); no payment was signed.",
     );
+    recordSdkDiagnostic("wal_lock_refused", err); // 05z K9
+    return err;
+  };
   // Found without touching the disk first, so a removed lock directory is not re-created and taken again
   // from inside the call that holds it (05g G1).
   if (await currentWalLock(walPath)) throw reentrant();
@@ -953,6 +1092,24 @@ export async function withWalLock<T>(
       );
       throw err;
     }
+    const lost = (message: string) => {
+      const err = new WalLockError("WAL_LOCK_LOST", message);
+      recordSdkDiagnostic("wal_lock_lost", err); // 05z K9
+      return err;
+    };
+    // 05z K7: the WAL file this lock is about, by identity. Its entry must be the file itself (never a link),
+    // and every open inside the lock must find the same file there.
+    let walId: { dev: bigint; ino: bigint } | null;
+    try {
+      const st = await mods.fs.lstat(realWalPath, { bigint: true });
+      if (st.isSymbolicLink()) throw new Error("the WAL path is a link now");
+      walId = idOf(st);
+    } catch (err) {
+      await releaseDisk(mods, lockDir, gen);
+      throw lost(
+        `The WAL file ${realWalPath} is no longer the file the payment lock was taken for (${errCode(err) ?? "replaced"}); nothing was written or sent.`,
+      );
+    }
     const ctx: WalLockContext = {
       walPath: mods.path.resolve(walPath), // 05l H2: absolute, so a relative path and a later chdir never mix two WALs
       realWalPath,
@@ -960,8 +1117,19 @@ export async function withWalLock<T>(
       isHeld: () => isHeldOnDisk(mods, lockDir, gen),
       assertHeld: async () => {
         if (!(await isHeldOnDisk(mods, lockDir, gen))) {
-          throw new WalLockError("WAL_LOCK_LOST", "The payment lock was lost; nothing more is written or sent.");
+          throw lost("The payment lock was lost; nothing more is written or sent.");
         }
+      },
+      assertSameWal: (st) => {
+        const id = idOf(st);
+        if (walId && id && (id.dev !== walId.dev || id.ino !== walId.ino)) {
+          throw lost(
+            `The WAL file ${realWalPath} was replaced while the payment lock was held; nothing more is written or sent.`,
+          );
+        }
+      },
+      walReplaced: (st) => {
+        walId = idOf(st);
       },
     };
     const nextHeld = new Map(held ?? []);

@@ -9,6 +9,7 @@ import type {
   FetchLike,
   ParsedX402Challenge,
   PaymentAttemptRecord,
+  PaymentWalView,
   RecommendX402Result,
   RoutePlanResult,
   SafeX402Fetch,
@@ -20,7 +21,7 @@ import {
   X402BlockedError,
   X402OutcomeUnknownError,
 } from "./types.js";
-import { runGuardedPaidSection } from "./paidSection.js";
+import { readArrival, runGuardedPaidSection } from "./paidSection.js";
 import {
   InMemoryPaymentAttemptStore,
   createKeyedMutex,
@@ -572,6 +573,8 @@ export function wrapFetchWithSafeX402(
     parsedChallenge: ParsedX402Challenge;
     method: string;
     body: BodyInit | null | undefined;
+    /** What the WAL held when this call started, before its unpaid request (05z K3; `readArrival`). */
+    arrival: PaymentWalView | undefined;
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
@@ -587,6 +590,7 @@ export function wrapFetchWithSafeX402(
       store: attemptStore,
       digestMutex,
       requestDigest,
+      arrival: params.arrival,
       // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
       // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
       settledRetryCooldownMs,
@@ -629,6 +633,7 @@ export function wrapFetchWithSafeX402(
           throw new X402OutcomeUnknownError({
             targetUrl: params.url,
             attempt: block.record,
+            haltFailover: true, // 05z K1: paid, or maybe paid (gone), by a call that ran together with this one
             message: block.gone
               ? `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request was in flight when this call arrived and is no longer in the WAL; not signed, to prevent double payment`
               : `Blocked duplicate retry for ${params.url}: attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) of the same request settled (${block.record.state}) while this call was waiting; not signed again to prevent double payment`,
@@ -777,6 +782,8 @@ export function wrapFetchWithSafeX402(
     method: "GET" | "POST",
   ): Promise<CounterpartyProbeResult> => {
     const oracleUrl = `${foundryOrigin}/v1/oracle/x402-counterparty`;
+    // 05z K3: the Oracle's paid call is a call of its own; its arrival is before its unpaid request.
+    const oracleArrival = await readArrival(attemptStore);
     const bodyText = JSON.stringify({
       targetUrl,
       method,
@@ -816,6 +823,7 @@ export function wrapFetchWithSafeX402(
         parsedChallenge: parsedOracleChallenge,
         method: "POST",
         body: bodyText,
+        arrival: oracleArrival,
         buildInit: (payHeaders) => ({
           method: "POST",
           headers: {
@@ -849,6 +857,9 @@ export function wrapFetchWithSafeX402(
     input: string | URL | Request,
     init?: RequestInit,
   ): Promise<Response> {
+    // 05z K3: what the WAL holds when this call starts, before its unpaid request and before the Oracle and
+    // JWKS steps. An attempt of the same call that another process adds after this is one that ran together.
+    const arrival = await readArrival(attemptStore);
     const prepared = await prepareReplayableRequest(input, init);
     const parsedTarget = new URL(prepared.url);
 
@@ -961,6 +972,7 @@ export function wrapFetchWithSafeX402(
         parsedChallenge: challenge,
         method: methodUpper,
         body: baseInit.body,
+        arrival,
       });
     }
 
@@ -1092,6 +1104,7 @@ export function wrapFetchWithSafeX402(
       parsedChallenge: challenge,
       method: methodUpper,
       body: baseInit.body,
+      arrival,
     });
 
     // [6] Asynchronous Post-Payment Delivery Validation & Slashing Telemetry
@@ -1441,10 +1454,12 @@ export async function fetchWithSafeFailover(params: {
           attemptRecord: err.attempt,
         });
         // 05r J2: a settled attempt (by the payee's answer or on chain) is never paid again at another URL.
+        // 05z K1: nor a call whose same call ran together with it and was paid, or may have been (gone).
         if (
           !allowFailoverOnUnknown ||
           err.attempt.state === "RECONCILED_SETTLED" ||
-          err.attempt.state === "SETTLED_CONFIRMED"
+          err.attempt.state === "SETTLED_CONFIRMED" ||
+          err.haltFailover
         ) {
           throw err;
         }

@@ -7,7 +7,7 @@ import {
   readBaseUsdcBalanceMicro,
   reconcileBaseUsdcAuthorization,
 } from "./evmSigner.js";
-import { runGuardedPaidSection } from "./paidSection.js";
+import { readArrival, runGuardedPaidSection } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
 import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
@@ -905,6 +905,9 @@ export class FoundryLocalMcpBridge {
     name: string,
     args: Record<string, unknown>,
   ) {
+    // 05z K3: what the WAL holds when this call starts, before its unpaid request. An attempt of the same call
+    // that another process adds after this is one that ran together with this call.
+    const arrival = await readArrival(this.attemptStore);
     // 1. Try unpaid call first (free tools & 0-match zero-charge tools succeed at $0!)
     const unpaidRes = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
       method: "POST",
@@ -1013,6 +1016,7 @@ export class FoundryLocalMcpBridge {
       store: this.attemptStore,
       digestMutex: this.digestMutex,
       requestDigest,
+      arrival,
       settledRetryCooldownMs: this.settledRetryCooldownMs,
       localCooldownGet: (nowMs) => {
         const memHit = this.localSettledCooldowns.get(requestDigest);

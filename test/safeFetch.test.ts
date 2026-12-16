@@ -1,4 +1,4 @@
-import { appendFile, stat, unlink, writeFile } from "node:fs/promises";
+import { appendFile, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -2073,8 +2073,12 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
         updatedAtUtc: "2026-12-04T00:00:01.000Z",
       });
       await recoveredWriter.compact();
-      const postCompactSize = (await stat(crashWalPath)).size;
-      expect(postCompactSize).toBe(0);
+      // P0-2 05z K2: a compaction ends with its marker line (0.4.6 skips it); no record is left.
+      const postCompactOps = (await readFile(crashWalPath, "utf8"))
+        .split("\n")
+        .filter((l) => l.trim())
+        .map((l) => (JSON.parse(l) as { op?: string }).op);
+      expect(postCompactOps).toEqual(["compact"]);
 
       // Interior corruption followed by valid lines MUST fail closed instead of silently ignoring
       await writeFile(

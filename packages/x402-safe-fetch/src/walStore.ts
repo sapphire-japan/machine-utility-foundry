@@ -1,5 +1,5 @@
 import { recordSdkDiagnostic } from "./diagnostics.js";
-import type { PaymentAttemptRecord, PaymentAttemptStore, PaymentLock } from "./types.js";
+import type { PaymentAttemptRecord, PaymentAttemptStore, PaymentLock, PaymentWalView } from "./types.js";
 import {
   WalLockError,
   currentWalLock,
@@ -48,10 +48,12 @@ export function createKeyedMutex(): KeyedMutex {
       const token = `${id}\u0000${key}`;
       const held = als?.getStore();
       if (held?.has(token)) {
-        throw new WalLockError(
+        const err = new WalLockError(
           "WAL_LOCK_REENTRANT",
           "A paid call for the same request was started again from inside its own payment step (for example from a payment adapter); no payment was signed.",
         );
+        recordSdkDiagnostic("wal_lock_refused", err); // 05z K9
+        throw err;
       }
       const prev = locks.get(key) ?? Promise.resolve();
       let release!: () => void;
@@ -210,23 +212,27 @@ interface StructuralFsHandle {
     length: number,
     position: number | null,
   ): Promise<{ bytesRead: number }>;
+  readFile(encoding: "utf8"): Promise<string>;
   stat(): Promise<{ size: number }>;
+  stat(options: { bigint: true }): Promise<{ size: bigint; dev: bigint; ino: bigint }>;
   sync(): Promise<void>;
   close(): Promise<void>;
 }
 
 interface StructuralFsPromises {
-  open(path: string, flags: string, mode?: number): Promise<StructuralFsHandle>;
+  open(path: string, flags: string | number, mode?: number): Promise<StructuralFsHandle>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
   mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>;
   stat(path: string): Promise<{ size: number }>;
   rename(oldPath: string, newPath: string): Promise<void>;
   unlink(path: string): Promise<void>;
   realpath(path: string): Promise<string>;
+  constants?: Record<string, number | undefined>;
 }
 
 interface StructuralPathMod {
   dirname(p: string): string;
+  resolve(...p: string[]): string;
 }
 
 /**
@@ -249,7 +255,18 @@ type PatchEntry = {
   ref?: PatchRef;
 };
 
-type WalEntry = { op: "tail_barrier" } | { op: "insert"; record: PaymentAttemptRecord } | PatchEntry;
+/**
+ * 05z K2: the last line a compaction writes. Every insert after it was added since that compaction, and the
+ * next compaction keeps those records whatever the clock says. `prev` is the compaction before it, so a paid
+ * call can tell whether more than one compaction ran since it arrived. 0.4.6 skips the line (unknown op).
+ */
+type CompactEntry = { op: "compact"; id: string; prev: string | null };
+
+type WalEntry =
+  | { op: "tail_barrier" }
+  | { op: "insert"; record: PaymentAttemptRecord }
+  | PatchEntry
+  | CompactEntry;
 
 /** validBefore + 6 s: the reconciliation's sequencer buffer (03-design 6). */
 const ORPHAN_VALID_BEFORE_SLACK_MS = 6_000;
@@ -309,15 +326,19 @@ class CompactRenameError extends Error {
   }
 }
 
-/** Thrown by `listUnresolved` while an orphan patch may still point at a live authorization. */
-function orphanPauseError(o: { entry: PatchEntry; untilMs: number }): Error {
+/**
+ * Thrown by `listUnresolved` while an orphan patch may still point at a live authorization. Its code
+ * `WAL_ORPHAN_PAUSE` tells it apart from a damaged WAL, also in `foundry_wallet_status` (05z K9).
+ */
+function orphanPauseError(o: { entry: PatchEntry; untilMs: number }): WalLockError {
   // 05r J9: a validBefore past what Date can show (an "until forever" uint256/uint64) must not turn this
   // message into a RangeError.
   const until =
     Math.abs(o.untilMs) <= 8.64e15
       ? new Date(o.untilMs).toISOString()
       : `far in the future (validBefore ${String(o.entry.ref?.validBefore)})`;
-  return new Error(
+  return new WalLockError(
+    "WAL_ORPHAN_PAUSE",
     `WAL has a patch for payment attempt ${o.entry.attemptId} whose record is missing, and that authorization may still be valid until ${until}; no payment is signed until then`,
   );
 }
@@ -352,9 +373,19 @@ function replayRecordsFromRaw(raw: string): Map<string, PaymentAttemptRecord> {
   return replayWal(raw).byId;
 }
 
-/** Replays the WAL: the records, and the patches that found no record (orphans, 03-design 6). */
-function replayWal(raw: string): { byId: Map<string, PaymentAttemptRecord>; orphans: PatchEntry[] } {
+/**
+ * Replays the WAL: the records, the patches that found no record (orphans, 03-design 6), the last compaction
+ * marker, and the records inserted after it (all of them if there is none; 05z K2).
+ */
+function replayWal(raw: string): {
+  byId: Map<string, PaymentAttemptRecord>;
+  orphans: PatchEntry[];
+  compaction: { id: string; prev: string | null } | null;
+  addedSinceCompaction: Set<string>;
+} {
   const orphans: PatchEntry[] = [];
+  let compaction: { id: string; prev: string | null } | null = null;
+  const addedSinceCompaction = new Set<string>();
   const lines = raw.split(/\r?\n/);
   const endsWithNewline = raw.endsWith("\n");
   let lastNonEmptyIdx = -1;
@@ -387,8 +418,14 @@ function replayWal(raw: string): { byId: Map<string, PaymentAttemptRecord>; orph
 
     if (parsed.op === "tail_barrier") {
       continue;
+    } else if (parsed.op === "compact") {
+      if (typeof parsed.id === "string") {
+        compaction = { id: parsed.id, prev: typeof parsed.prev === "string" ? parsed.prev : null };
+        addedSinceCompaction.clear();
+      }
     } else if (parsed.op === "insert" && parsed.record?.attemptId) {
       byId.set(parsed.record.attemptId, parsed.record);
+      addedSinceCompaction.add(parsed.record.attemptId);
     } else if (parsed.op === "patch" && parsed.attemptId && parsed.patch) {
       const cur = byId.get(parsed.attemptId);
       if (cur) {
@@ -399,7 +436,7 @@ function replayWal(raw: string): { byId: Map<string, PaymentAttemptRecord>; orph
     }
   }
 
-  return { byId, orphans };
+  return { byId, orphans, compaction, addedSinceCompaction };
 }
 
 /** Unresolved records; throws while an orphan patch may still point at a live authorization. */
@@ -430,11 +467,19 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   private dirEnsured = false;
   private readonly maxBytesBeforeCompact: number;
   private readonly lockWaitMs: number | undefined;
+  /** 05z K4: the working folder when the store was made; a relative path is fixed against it, once. */
+  private readonly cwdAtCreate: string | undefined;
+  private absolutePath: Promise<string> | null = null;
 
   constructor(
     private readonly filePath: string,
     options?: FileWriteAheadStoreOptions,
   ) {
+    try {
+      this.cwdAtCreate = (globalThis as { process?: { cwd?: () => string } }).process?.cwd?.();
+    } catch {
+      this.cwdAtCreate = undefined; // a folder that no longer exists: resolved on first use instead
+    }
     const maxB = options?.maxBytesBeforeCompact;
     this.maxBytesBeforeCompact =
       typeof maxB === "number" && Number.isFinite(maxB) && maxB >= 1024
@@ -480,95 +525,129 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   }
 
   /**
+   * 05z K4: the WAL path, made absolute once against the working folder the store was made in. A later
+   * `process.chdir` never moves the WAL (or splits it from its lock) for this store.
+   */
+  private walPath(): Promise<string> {
+    this.absolutePath ??= this.loadNodeModules().then(({ path }) =>
+      this.cwdAtCreate === undefined ? path.resolve(this.filePath) : path.resolve(this.cwdAtCreate, this.filePath),
+    );
+    return this.absolutePath;
+  }
+
+  /**
    * Runs `fn` while holding this WAL's cross-process payment lock. Paid calls read the WAL, sign and
    * record inside it. Waiting for another process is limited (see `lockWaitMs`); then it throws a
    * `WalLockError` and `fn` never runs.
    */
-  public withPaymentLock<T>(fn: (lock: PaymentLock) => Promise<T>): Promise<T> {
-    return withWalLock(this.filePath, (ctx) => fn({ assertHeld: () => ctx.assertHeld() }), this.lockOptions());
+  public async withPaymentLock<T>(fn: (lock: PaymentLock) => Promise<T>): Promise<T> {
+    return withWalLock(await this.walPath(), (ctx) => fn({ assertHeld: () => ctx.assertHeld() }), this.lockOptions());
   }
 
   /** Runs a WAL-changing step under the payment lock: the caller's, if it holds it, else its own. */
   private async underLock<T>(fn: (ctx: WalLockContext) => Promise<T>): Promise<T> {
-    const held = await currentWalLock(this.filePath);
+    const walPath = await this.walPath();
+    const held = await currentWalLock(walPath);
     if (held) return this.enqueueOp(() => fn(held));
-    return withWalLock(this.filePath, (ctx) => this.enqueueOp(() => fn(ctx)), this.lockOptions());
+    return withWalLock(walPath, (ctx) => this.enqueueOp(() => fn(ctx)), this.lockOptions());
   }
 
   /**
-   * The file a read uses. Inside the payment lock (a paid call's passes): the real path the lock was taken
-   * on, even if the link was cut or pointed elsewhere since, so reads and writes inside one lock see one
-   * file (05g G1). Outside the lock: the WAL's real path now (symlinks followed), or `this.filePath` if it
-   * cannot be resolved (no file yet). Every write uses `ctx.realWalPath`: a rename onto a symlink would
-   * replace the link itself and split the WAL and its lock in two (05c F1).
+   * 05z K7: opens the WAL inside the lock, never through a link (where the OS can refuse one), and checks it is
+   * the very file the lock was taken on. A WAL that is missing or was replaced is the lock lost: nothing is
+   * written or sent. Never creates the file (the lock created it before it was taken).
    */
-  private async readPath(fs: StructuralFsPromises): Promise<string> {
-    const held = await currentWalLock(this.filePath);
-    if (held) return held.realWalPath;
+  private async openWalInLock(
+    fs: StructuralFsPromises,
+    ctx: WalLockContext,
+    mode: "r" | "a",
+  ): Promise<StructuralFsHandle> {
+    const c = fs.constants;
+    const flags =
+      c && typeof c.O_RDONLY === "number" && typeof c.O_WRONLY === "number" && typeof c.O_APPEND === "number"
+        ? (mode === "r" ? c.O_RDONLY : c.O_WRONLY | c.O_APPEND) | (c.O_NOFOLLOW ?? 0)
+        : mode; // no flag constants: plain "r"/"a"; the identity check below still applies
+    let handle: StructuralFsHandle;
     try {
-      return await fs.realpath(this.filePath);
+      handle = await fs.open(ctx.realWalPath, flags);
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "ENOENT" || code === "ELOOP" || code === "EMLINK") {
+        const lost = new WalLockError(
+          "WAL_LOCK_LOST",
+          `The WAL file ${ctx.realWalPath} is missing or became a link while the payment lock was held (${code}); nothing more is written or sent.`,
+        );
+        recordSdkDiagnostic("wal_lock_lost", lost);
+        throw lost;
+      }
+      throw err;
+    }
+    try {
+      ctx.assertSameWal(await handle.stat({ bigint: true }));
+    } catch (err) {
+      await handle.close().catch(() => {});
+      throw err;
+    }
+    return handle;
+  }
+
+  /** The whole WAL as text, read inside the lock from the checked file (05z K7). */
+  private async readInLock(fs: StructuralFsPromises, ctx: WalLockContext): Promise<string> {
+    const h = await this.openWalInLock(fs, ctx, "r");
+    try {
+      return await h.readFile("utf8");
+    } finally {
+      await h.close();
+    }
+  }
+
+  /**
+   * The WAL as text. Inside the payment lock (a paid call's passes): the file the lock was taken on, checked
+   * (05g G1, 05z K7), so reads and writes inside one lock see one file. Outside the lock: the WAL's real path
+   * now (symlinks followed); empty if there is no file yet. Every write uses `ctx.realWalPath`: a rename onto
+   * a symlink would replace the link itself and split the WAL and its lock in two (05c F1).
+   */
+  private async readRaw(fs: StructuralFsPromises): Promise<string> {
+    const walPath = await this.walPath();
+    const held = await currentWalLock(walPath);
+    if (held) return this.readInLock(fs, held);
+    let file: string;
+    try {
+      file = await fs.realpath(walPath);
     } catch {
-      return this.filePath;
+      file = walPath;
+    }
+    try {
+      return await fs.readFile(file, "utf8");
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === "ENOENT") return "";
+      throw err;
     }
   }
 
   /** Checks the last byte on every append (another process may have died mid-line; 03-design 4.4). */
   private async ensureTailBarrier(fs: StructuralFsPromises, ctx: WalLockContext): Promise<void> {
-    const file = ctx.realWalPath;
+    const rh = await this.openWalInLock(fs, ctx, "r");
+    let lastByte = 0x0a;
     try {
-      const info = await fs.stat(file);
-      if (info.size > 0) {
-        const rh = await fs.open(file, "r");
-        let lastByte = 0x0a;
-        try {
-          const buf = new Uint8Array(1);
-          const { bytesRead } = await rh.read(buf, 0, 1, info.size - 1);
-          if (bytesRead === 1) lastByte = buf[0]!;
-        } finally {
-          await rh.close();
-        }
-        if (lastByte !== 0x0a) {
-          await ctx.assertHeld();
-          const ah = await fs.open(file, "a", 0o600);
-          try {
-            await writeFullAndSync(ah, '\n{"op":"tail_barrier"}\n');
-          } finally {
-            await ah.close();
-          }
-        }
+      const size = Number((await rh.stat()).size);
+      if (size > 0) {
+        const buf = new Uint8Array(1);
+        const { bytesRead } = await rh.read(buf, 0, 1, size - 1);
+        if (bytesRead === 1) lastByte = buf[0]!;
       }
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === "ENOENT") return;
-      throw err;
+    } finally {
+      await rh.close();
     }
-  }
-
-  private async readUnresolvedUnlocked(fs: StructuralFsPromises, file: string): Promise<PaymentAttemptRecord[]> {
-    let raw: string;
-    try {
-      raw = await fs.readFile(file, "utf8");
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === "ENOENT") return [];
-      throw err;
+    if (lastByte !== 0x0a) {
+      await ctx.assertHeld();
+      const ah = await this.openWalInLock(fs, ctx, "a");
+      try {
+        await writeFullAndSync(ah, '\n{"op":"tail_barrier"}\n');
+      } finally {
+        await ah.close();
+      }
     }
-    return replayUnresolvedFromRaw(raw);
-  }
-
-  private async readAllRecordsUnlocked(
-    fs: StructuralFsPromises,
-    file: string,
-  ): Promise<Map<string, PaymentAttemptRecord>> {
-    let raw: string;
-    try {
-      raw = await fs.readFile(file, "utf8");
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === "ENOENT") return new Map();
-      throw err;
-    }
-    return replayRecordsFromRaw(raw);
   }
 
   private async compactUnlocked(
@@ -597,7 +676,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         // and fail again, under the lock. Automatic compaction pauses for a while in this instance.
         this.autoCompactPausedUntilMs = Date.now() + AUTO_COMPACT_PAUSE_AFTER_RENAME_FAILURE_MS;
         // Throws (and so stops signing) only if the original WAL cannot be replayed.
-        replayWal(await fs.readFile(ctx.realWalPath, "utf8"));
+        replayWal(await this.readInLock(fs, ctx));
         return;
       }
     }
@@ -606,14 +685,8 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   /** One compaction: read, write a temp file of our own, check the lock, rename. Removes its temp file on error. */
   private async compactOnce(fs: StructuralFsPromises, ctx: WalLockContext): Promise<void> {
     const file = ctx.realWalPath;
-    let raw: string;
-    try {
-      raw = await fs.readFile(file, "utf8");
-    } catch (err) {
-      if ((err as { code?: string } | null)?.code === "ENOENT") raw = "";
-      else throw err;
-    }
-    const { byId: allById, orphans } = replayWal(raw);
+    const raw = await this.readInLock(fs, ctx); // 05z K7: the checked file, never through a link
+    const { byId: allById, orphans, compaction, addedSinceCompaction } = replayWal(raw);
     const nowMs = Date.now();
     const retained: PaymentAttemptRecord[] = [];
     for (const rec of allById.values()) {
@@ -621,9 +694,15 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
         retained.push({ ...rec });
       } else if (rec.state === "RECONCILED_SETTLED" || rec.state === "SETTLED_CONFIRMED") {
         // SETTLED_CONFIRMED is kept for a while too: a call of another process that arrived while this one
-        // was settling must still find it (listAttemptsOfRequest, 05r J1), even if the WAL is compacted meanwhile.
+        // was settling must still find it (05r J1), even if the WAL is compacted meanwhile.
+        // 05z K2: never by the clock alone. A record added since the last compaction is kept through this one
+        // whatever the clock says (a clock that jumped, or a call that waited long in its process), so a call
+        // that arrived before it was added finds it unless two compactions ran since; that call then refuses.
         const updatedMs = Date.parse(rec.updatedAtUtc);
-        if (Number.isFinite(updatedMs) && nowMs - updatedMs < COMPACT_RETAIN_SETTLED_MS) {
+        if (
+          addedSinceCompaction.has(rec.attemptId) ||
+          (Number.isFinite(updatedMs) && nowMs - updatedMs < COMPACT_RETAIN_SETTLED_MS)
+        ) {
           retained.push({ ...rec });
         }
       }
@@ -634,15 +713,16 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     const lines = retained.map((record) => JSON.stringify({ op: "insert", record }));
     // Orphan patches still inside their window stay, so the pause they cause survives compaction (03-design 5).
     for (const o of liveOrphans(orphans, nowMs)) lines.push(JSON.stringify(o.entry));
+    // 05z K2: the marker comes last: what is appended after it is what this compaction's successor must keep.
+    const marker: CompactEntry = { op: "compact", id: crypto.randomUUID(), prev: compaction?.id ?? null };
+    lines.push(JSON.stringify(marker));
     const body = lines.join("\n");
     try {
       const tmpHandle = await fs.open(tmpPath, "w", 0o600);
+      let tmpId: { dev: bigint; ino: bigint };
       try {
-        if (body.length > 0) {
-          await writeFullAndSync(tmpHandle, `${body}\n`);
-        } else {
-          await tmpHandle.sync();
-        }
+        await writeFullAndSync(tmpHandle, `${body}\n`);
+        tmpId = await tmpHandle.stat({ bigint: true });
       } finally {
         await tmpHandle.close();
       }
@@ -652,6 +732,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       } catch (err) {
         throw new CompactRenameError(err);
       }
+      ctx.walReplaced(tmpId); // 05z K7: the compacted file is the WAL of this lock now (rename keeps the inode)
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
       throw err;
@@ -674,12 +755,12 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
 
       const line = `${JSON.stringify(entry)}\n`;
       await ctx.assertHeld(); // never append after losing the lock
-      const handle = await fs.open(ctx.realWalPath, "a", 0o600);
+      const handle = await this.openWalInLock(fs, ctx, "a"); // 05z K7
       let fileSize = 0;
       try {
         await writeFullAndSync(handle, line);
         const st = await handle.stat();
-        fileSize = st.size;
+        fileSize = Number(st.size);
       } finally {
         await handle.close();
       }
@@ -715,7 +796,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       let ref = this.ownRefs.get(attemptId);
       if (!ref) {
         const { fs } = await this.loadNodeModules();
-        const cur = (await this.readAllRecordsUnlocked(fs, ctx.realWalPath)).get(attemptId);
+        const cur = replayRecordsFromRaw(await this.readInLock(fs, ctx)).get(attemptId);
         if (cur) ref = refOf(cur);
       }
       await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: { ...patch }, ...(ref ? { ref } : {}) });
@@ -735,7 +816,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   ): Promise<boolean> {
     return this.underLock(async (ctx) => {
       const { fs } = await this.loadNodeModules();
-      const cur = (await this.readAllRecordsUnlocked(fs, ctx.realWalPath)).get(attemptId);
+      const cur = replayRecordsFromRaw(await this.readInLock(fs, ctx)).get(attemptId);
       if (!cur || cur.state !== expected.state || (cur.nonce ?? null) !== (expected.nonce ?? null)) return false;
       await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: { ...patch }, ref: refOf(cur) });
       return true;
@@ -745,7 +826,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   public listUnresolved(): Promise<PaymentAttemptRecord[]> {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
-      return this.readUnresolvedUnlocked(fs, await this.readPath(fs));
+      return replayUnresolvedFromRaw(await this.readRaw(fs));
     });
   }
 
@@ -757,7 +838,7 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return this.enqueueOp(async () => {
       if (!Number.isFinite(withinMs) || withinMs <= 0) return null;
       const { fs } = await this.loadNodeModules();
-      const allById = await this.readAllRecordsUnlocked(fs, await this.readPath(fs));
+      const allById = replayRecordsFromRaw(await this.readRaw(fs));
       let latest: PaymentAttemptRecord | null = null;
       let latestMs = -1;
       for (const r of allById.values()) {
@@ -776,16 +857,25 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   public listAttemptsOfRequest(requestDigest: string): Promise<PaymentAttemptRecord[]> {
     return this.enqueueOp(async () => {
       const { fs } = await this.loadNodeModules();
-      const allById = await this.readAllRecordsUnlocked(fs, await this.readPath(fs));
+      const allById = replayRecordsFromRaw(await this.readRaw(fs));
       const out: PaymentAttemptRecord[] = [];
       for (const r of allById.values()) if (r.requestDigest === requestDigest) out.push({ ...r });
       return out;
     });
   }
 
+  /** The whole WAL now, with its last compaction (05z K2/K3; see `PaymentAttemptStore.walView`). */
+  public walView(): Promise<PaymentWalView> {
+    return this.enqueueOp(async () => {
+      const { fs } = await this.loadNodeModules();
+      const { byId, compaction } = replayWal(await this.readRaw(fs));
+      return { records: Array.from(byId.values(), (r) => ({ ...r })), compaction };
+    });
+  }
+
   /** Whether the current async call chain already holds this WAL's payment lock (05r J3). Touches no disk. */
   public async isPaymentLockHeld(): Promise<boolean> {
-    return (await currentWalLock(this.filePath)) !== null;
+    return (await currentWalLock(await this.walPath())) !== null;
   }
 
   public compact(): Promise<void> {

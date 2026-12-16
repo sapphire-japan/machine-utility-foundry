@@ -51,7 +51,9 @@ if (WAL) {
   const origOpen = fs.promises.open;
   fs.promises.open = async function patchedOpen(p, flags, mode) {
     const handle = await origOpen.call(this, p, flags, mode);
-    if (flags !== "a" || !same(realOf(String(p)), realOf(WAL))) return handle;
+    // 05z K7: the SDK opens the WAL for append with numeric flags (O_APPEND, and O_NOFOLLOW where it exists).
+    const forAppend = flags === "a" || (typeof flags === "number" && (flags & fs.constants.O_APPEND) !== 0);
+    if (!forAppend || !same(realOf(String(p)), realOf(WAL))) return handle;
     let settled = null;
     const origWrite = handle.write.bind(handle);
     const origSync = handle.sync.bind(handle);

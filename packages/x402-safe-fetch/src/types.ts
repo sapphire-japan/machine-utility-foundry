@@ -396,6 +396,14 @@ export interface PaymentAttemptRecord {
   error?: string;
 }
 
+/** What a store shared between processes held at one moment (P0-2, 05z K2/K3). */
+export interface PaymentWalView {
+  /** Every record, in any state. */
+  records: PaymentAttemptRecord[];
+  /** The last compaction of the WAL then, and the one before it (null: not compacted by this SDK yet). */
+  compaction: { id: string; prev: string | null } | null;
+}
+
 /** The cross-process payment lock of a store, as a paid call holds it (P0-2). */
 export interface PaymentLock {
   /** Throws (code `WAL_LOCK_LOST`) unless this call still holds the lock. Call it before writing or sending. */
@@ -438,6 +446,13 @@ export interface PaymentAttemptStore {
    */
   listAttemptsOfRequest?(requestDigest: string): Promise<PaymentAttemptRecord[]>;
   /**
+   * The whole store now, with its last compaction (P0-2, 05z K2/K3). A paid call reads it at its very start,
+   * before its unpaid request, and again inside the lock. A compaction keeps every record added since the
+   * compaction before it, so if at most one compaction ran in between, nothing added after the call arrived
+   * was dropped; if more ran, the call is refused without signing.
+   */
+  walView?(): Promise<PaymentWalView>;
+  /**
    * True if the current async call chain already holds this store's payment lock (P0-2, 05r J3). A paid call
    * started from inside a paid call of the same store is refused at once (`WAL_LOCK_REENTRANT`), before it
    * waits for anything.
@@ -466,16 +481,24 @@ export class X402OutcomeUnknownError extends Error {
   public readonly code = "OUTCOME_UNKNOWN" as const;
   public readonly targetUrl: string;
   public readonly attempt: PaymentAttemptRecord;
+  /**
+   * True when another call of the same request ran together with this one and was paid, or may have been
+   * (its record left the WAL): the call is never paid again at another URL, even with
+   * `failoverOnUnknownOutcome: true` (P0-2, 05z K1).
+   */
+  public readonly haltFailover: boolean;
 
   constructor(params: {
     message: string;
     targetUrl: string;
     attempt: PaymentAttemptRecord;
     cause?: unknown;
+    haltFailover?: boolean;
   }) {
     super(params.message, params.cause !== undefined ? { cause: params.cause } : undefined);
     this.name = "X402OutcomeUnknownError";
     this.targetUrl = params.targetUrl;
     this.attempt = params.attempt;
+    this.haltFailover = params.haltFailover === true;
   }
 }

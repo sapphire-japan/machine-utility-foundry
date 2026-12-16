@@ -168,7 +168,9 @@ wrap("open", async (orig, p, flags, mode) => {
     throw e;
   }
   if (isLockPath(p) && flags === "wx") rec("place", { how: "wx", name: base(p), ok: true, dir: dirOf(p) });
-  if (flags === "a" && isWal(p)) {
+  // 05z K7: the SDK opens the WAL for append with numeric flags (O_APPEND, and O_NOFOLLOW where it exists).
+  const forAppend = flags === "a" || (typeof flags === "number" && (flags & fs.constants.O_APPEND) !== 0);
+  if (forAppend && isWal(p)) {
     const origWrite = handle.write.bind(handle);
     const origSync = handle.sync.bind(handle);
     let pending = null;
