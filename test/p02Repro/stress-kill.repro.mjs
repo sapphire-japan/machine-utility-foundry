@@ -58,7 +58,8 @@
 //     killed (kill0 can still say "exists" for an unreaped zombie) is printed as passOverKilledHolder.
 //     The trace of a process's last round is lost when it is killed (printed as traceInstancesKilled).
 // Summary lines start with P02STRESS.
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
+import { notice, withCiAnnotations } from "./ci-annotations.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -101,6 +102,8 @@ const KILL_MS = range("kill-ms", PAIR ? [0, 60] : [0, 700]);
 const DELAYS = opt("delays", PAIR ? 0 : 1) !== 0;
 const TRACE = process.env.P02_TRACE === "1";
 const MODE = PAIR ? "pair" : "stress";
+// 05zm E: on GitHub, one ::error with every failed check of this run (title: mode and seed).
+const test = withCiAnnotations(nodeTest, () => `stress-kill ${MODE} seed=${SEED}${TRACE ? " trace" : ""} failed`);
 
 const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
 const STRESS_PRELOAD = pathToFileURL(join(HERE, "stress-preload.mjs")).href;
@@ -765,5 +768,16 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   if (KILL_RATE > 0 && ROUNDS >= 3) check(kills.length > 0, "no process was killed");
   if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) check(midSend > 0, "no call arrived while another of its request was in flight");
   P(`failed checks: ${failed.length}${failed.length ? ` -> ${JSON.stringify(failed)}` : ""}`);
+  // 05zm E: the key numbers as one GitHub ::notice (only on GitHub Actions); a failure adds one ::error at exit.
+  const lags = sm.startLiteral.map((x) => x.entryLagMs).filter((v) => typeof v === "number");
+  notice(`stress-kill ${MODE} seed=${SEED}${TRACE ? " trace" : ""} ${failed.length ? "FAILED" : "passed"}`, [
+    `calls=${counts.calls} payments=${st.paid.length} doubles=${doubles.length} crashRetryDoubles=${crashRetryDoubles.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`,
+    `by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startLiteral.length} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startsReported=${startsReported}`,
+    TRACE
+      ? `lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} maxOnReturnMs=${Math.max(0, ...lockCheck.onReturn.map((o) => o.overlapMs))} passOverLive=${lockCheck.passOverLive.length} holds=${traced.holds.length} lostDumps=${traced.lostDumps}`
+      : "lock trace: off",
+    `startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} maxEntryLagMs=${lags.length ? Math.max(...lags) : "-"} items=${JSON.stringify(sm.startLiteral.slice(0, 5).map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))}`,
+    `failed checks: ${failed.length}`,
+  ]);
   assert.deepEqual(failed, [], `failed checks: ${failed.join("; ")}`);
 });

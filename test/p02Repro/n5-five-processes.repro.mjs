@@ -1,5 +1,8 @@
 // P0-2 (n5): the harness of shared-wal-double-sign.repro.mjs + five processes x 20 different calls.
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
+import { withCiAnnotations } from "./ci-annotations.mjs";
+// 05zm E: on GitHub, one ::error with every failed test of this file.
+const test = withCiAnnotations(nodeTest, "n5-five-processes failed");
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";

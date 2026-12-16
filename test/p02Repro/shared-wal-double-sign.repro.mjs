@@ -12,7 +12,10 @@
 // Fakes only: a fake Foundry origin / payee and a fake Base RPC, both on 127.0.0.1 inside this test.
 // Key: the throwaway test key the repo's own tests use (0x88..88), never funded. No outside network
 // (preload.mjs throws on any other host). No real RPC.
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
+import { withCiAnnotations } from "./ci-annotations.mjs";
+// 05zm E: on GitHub, one ::error with every failed test of this file.
+const test = withCiAnnotations(nodeTest, "shared-wal-double-sign (GHSA-c6hv repro) failed");
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";

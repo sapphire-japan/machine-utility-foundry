@@ -17,7 +17,10 @@
 // The MCP CLI path is used (no failoverOnUnknownOutcome; 05zd review 4). The SDK is not changed (test code only).
 // Usage: node test/p02Repro/crash-exactly-once.repro.mjs [<dist>]
 // A copy of the dist whose paid section signs without waiting for the reconciliation must fail (05zd: mutation).
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
+import { withCiAnnotations } from "./ci-annotations.mjs";
+// 05zm E: on GitHub, one ::error with every failed test of this file.
+const test = withCiAnnotations(nodeTest, "crash-exactly-once (05ze decision 4) failed");
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";

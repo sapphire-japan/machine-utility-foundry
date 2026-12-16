@@ -55,6 +55,42 @@ test("real: the old holder writes its release marker early and goes on writing t
   assert.equal(now[0].workAfter, true);
 });
 
+// 05zm G: CI 4 on macOS 24. P2#1 held gen 2149 (place 401.62, its marker write returned 427.87) and the marker was
+// seen long before that write returned: P6#10 placed gen 2150 (412.21-420.76) and gen 2151 (423.48-427.33), both
+// whole inside the old hold. Consecutive generations, passOverLive 0.
+const macos24 = (aWal, aRelStart) => {
+  const inst = "d".repeat(32);
+  const a = view("P2#1", holder("A", 2149, { place: 401.62, lockIn: 401.7, wal: aWal, lockOut: Math.max(...aWal) + 1.1, relStart: aRelStart, relReturned: 427.87 }));
+  const bEvents = [
+    ...holder("B", 2150, { place: 412.21, lockIn: 412.3, wal: [415], lockOut: 420.2, relStart: 420.3, relReturned: 420.76 }),
+    ...holder("B", 2151, { place: 423.48, lockIn: 423.5, wal: [425], lockOut: 427.0, relStart: 427.1, relReturned: 427.33 }),
+    { t: 411.9, k: "dir", names: ["g-2149", `g-2149.${inst}.rel`] },
+    { t: 412.0, k: "ticket", name: "g-2149", inst, pid: 1 },
+  ];
+  return { a, b: view("P6#10", bEvents) };
+};
+
+test("macOS 24 shape (05zm G): two later holds whole inside the old one, marker seen before its write returned -> not two holders", () => {
+  const { a, b } = macos24([404], 405.2);
+  assert.equal(b.holds.length, 2);
+  assert.equal(overlaps(a, b).length, 0, "counted as two holders though the old holder's marker write had been called before both later tickets");
+  const old = overlaps(a, b, "returned");
+  assert.equal(old.length, 2, "the measure up to CI 4 counts both later holds");
+  assert.ok(old.every((o) => o.workAfter === false));
+  assert.match(b.holds[0].basis, /^released/, "the later holder placed g-2150 after seeing g-2149's marker");
+  assert.equal(a.holds[0].workAfterRelease, false);
+});
+
+test("macOS 24 shape (05zm G), but the old holder writes the WAL after the later ticket -> counted, workAfter", () => {
+  // Same, except the old holder still writes the WAL at 413 (after P6#10 placed gen 2150 at 412.21), leaves its locked function at 414.1 and only then
+  // starts its marker write.
+  const { a, b } = macos24([404, 413], 414.2);
+  const now = overlaps(a, b);
+  assert.equal(now.length, 1, "the overlap with gen 2150 was not counted");
+  assert.equal(now[0].second.gen, 2150);
+  assert.equal(now[0].workAfter, true);
+});
+
 test("basis: the later holder's judgement of the ticket below (clock-free evidence of the order)", () => {
   const ev = holder("B", 1634, { place: 3.8, lockIn: 3.9, wal: [5], lockOut: 6, relStart: 6.1, relReturned: 6.5 });
   const inst = "c".repeat(32);
