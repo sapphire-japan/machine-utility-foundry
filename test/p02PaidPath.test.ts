@@ -60,6 +60,7 @@ describe("P0-2 stage 2: no WAL write and no send after the payment lock is lost"
     let loseAfterRecord = true;
     const store: PaymentAttemptStore = {
       withPaymentLock: (fn) => inner.withPaymentLock(fn),
+      walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
       recordSignedInFlight: async (r: PaymentAttemptRecord) => {
         await inner.recordSignedInFlight(r); // durable (fsync) ...
         if (loseAfterRecord) loseLock(wal); // ... then the lock is lost before sending
@@ -110,6 +111,7 @@ describe("P0-2 stage 2: no WAL write and no send after the payment lock is lost"
     const inner = new FileWriteAheadPaymentStore(wal);
     const store: PaymentAttemptStore = {
       withPaymentLock: (fn) => inner.withPaymentLock(fn),
+      walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
       recordSignedInFlight: async (r: PaymentAttemptRecord) => {
         await inner.recordSignedInFlight(r);
         loseLock(wal);
@@ -245,6 +247,7 @@ function paidClient(wal: string, counters: { sends: number }, lockGate?: Promise
       await lockGate; // waiting for another process's lock, as long as that process takes
       return inner.withPaymentLock(fn);
     },
+    walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
     recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),

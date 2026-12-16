@@ -244,6 +244,7 @@ async function bridgeLosingLockFor(loseFor: string, sends: Record<string, number
   const inner = new FileWriteAheadPaymentStore(wal);
   const store: PaymentAttemptStore = {
     withPaymentLock: (fn) => inner.withPaymentLock(fn),
+    walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
     recordSignedInFlight: async (r: PaymentAttemptRecord) => {
       if (onRecord && r.targetUrl === loseFor) return onRecord(r, wal, inner);
       await inner.recordSignedInFlight(r);
@@ -385,6 +386,7 @@ describe("P0-2 F6: lock checks before signing and before the tail barrier", { ti
     const inner = new FileWriteAheadPaymentStore(wal);
     const store: PaymentAttemptStore = {
       withPaymentLock: (fn) => inner.withPaymentLock(fn),
+      walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
       recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
       updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
       listUnresolved: async () => {
@@ -496,6 +498,7 @@ async function duplicateAfterLinkChange(kind: LinkKind, change: "cut" | "repoint
         }
         return fn(lock);
       }),
+    walView: () => inner.walView(), // 05ze decision 1: a wrapper passes the view through
     recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
@@ -635,6 +638,25 @@ describe("P0-2 G2 G3", { timeout: 60_000 }, () => {
       params: { name: "safe_x402_request", arguments: { url: ext, skipOracleForMicroUsdBelow: 0.01 } },
     })) as ToolResp;
     expect(resp.result.isError).toBe(true);
+    expect(sends.target ?? 0).toBe(0);
+    expect(bridge.sessionSpentMicroUsdc).toBe(0n);
+    expect(resp.result.structuredContent.signedUsdThisCall).toBe(0);
+  });
+
+  // 05ze decision 3: the refund no longer depends on the kind of error.
+  it("(05ze-3) a WAL write that fails after signing (ENOSPC, not a lock error) also gives the unsent payment back", async () => {
+    const sends: Record<string, number> = {};
+    const { bridge, ext } = await bridgeLosingLockFor("https://external-api.example/v1/weather", sends, async () => {
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    });
+    const resp = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: ext, skipOracleForMicroUsdBelow: 0.01 } },
+    })) as ToolResp;
+    expect(resp.result.isError).toBe(true);
+    expect(String(resp.result.structuredContent.error)).toMatch(/ENOSPC/);
     expect(sends.target ?? 0).toBe(0);
     expect(bridge.sessionSpentMicroUsdc).toBe(0n);
     expect(resp.result.structuredContent.signedUsdThisCall).toBe(0);

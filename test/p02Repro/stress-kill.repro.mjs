@@ -581,7 +581,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     const a = attemptOfNonce.get(p.nonce);
     return a ? settledP.get(a.id) : undefined;
   };
-  const sm = { startDoubles: [], startAmbiguous: [], startReadAfterSettle: 0, startGroupsOver1: [], maxPaidBeforeFirstSettle: 0, sameCallAtOnce: 0, sameCallAtOnceReadBefore: 0, groupsNoSettleSeen: 0, callsNoStart: 0 };
+  const sm = { startDoubles: [], startAmbiguous: [], startReadAfterSettle: 0, startLiteral: [], startGroupsOver1: [], maxPaidBeforeFirstSettle: 0, sameCallAtOnce: 0, sameCallAtOnceReadBefore: 0, groupsNoSettleSeen: 0, callsNoStart: 0 };
   // Where a call stood to a settle write w: "before" (started before it and read before it), "overlap" (started
   // before it, read while it was written), "readAfter" (started before it, read after it was synced), "after".
   const standing = (s, w) => {
@@ -630,6 +630,19 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
         if (where === "before") sm.startDoubles.push(pair);
         else if (where === "overlap") sm.startAmbiguous.push(pair);
         else if (where === "readAfter") sm.startReadAfterSettle += 1;
+        // 05ze decision 2: each startLiteral item, with how far its first WAL read ended after the earlier
+        // payment's settle write began (gapMs) and how long that read took (readMs). gapMs > readMs means the
+        // read only began after the write had begun: more than one read's width, which fails the run.
+        if (where !== "after") {
+          const known = s2.readDone !== undefined && s2.readStart !== undefined;
+          sm.startLiteral.push({
+            kind: where,
+            gapMs: known ? +(s2.readDone - w.writeStartP).toFixed(3) : null,
+            readMs: known ? +(s2.readDone - s2.readStart).toFixed(3) : null,
+            entryLagMs: known ? +(s2.readStart - s2.at).toFixed(3) : null,
+            ...pair,
+          });
+        }
       }
     }
   }
@@ -700,6 +713,10 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
   if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
   else P(`lock trace: off (set P02_TRACE=1)`);
+  // 05ze decision 2: every startLiteral item is printed with its gap; one whose gap is wider than its read fails.
+  const literalWide = sm.startLiteral.filter((x) => x.gapMs === null || x.gapMs > x.readMs);
+  P(`startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} gapsMs=${JSON.stringify(sm.startLiteral.map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))} (each [kind, read end - settle write start, read length, read start - call start])`);
+  for (const x of literalWide.slice(0, 5)) P(`START-LITERAL-WIDE ${JSON.stringify(x)}`);
   for (const d of sm.startDoubles.slice(0, 5)) P(`START-DOUBLE ${JSON.stringify(d)}`);
   for (const g of sm.startGroupsOver1.slice(0, 5)) P(`START-GROUP-OVER-1 ${JSON.stringify(g)}`);
   for (const d of sm.startAmbiguous.slice(0, 3)) P(`start-ambiguous ${JSON.stringify(d)}`);
@@ -715,6 +732,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   assert.ok(startsReported > 0, "no call start was reported (stress-preload.mjs 5): the start-time checks saw nothing");
   assert.equal(sm.startDoubles.length, 0, "a call that started before the first payment of its key was settled was signed too");
   assert.equal(sm.startGroupsOver1.length, 0, "more than one payment among calls that all started before the first settle");
+  assert.equal(literalWide.length, 0, "a call that started before the first settle was paid though its first read ended more than one read's width after the settle write began (05ze decision 2)");
   if (TRACE) {
     assert.ok(traced.holds.length > 0, "the lock trace shows no hold at all");
     assert.equal(lockCheck.twoHoldersAtOnce.length, 0, "two processes held the payment lock at once");

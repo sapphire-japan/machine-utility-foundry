@@ -57,13 +57,14 @@ const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" |
  * What a store shared between processes holds now, read by a paid call at its very start: before its unpaid
  * request, and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same
  * call at once then see each other's attempt as one that ran together, however fast the 402 answers.
- * Undefined for stores that are not shared, or if the read fails (the section then reads at its own start).
+ * Undefined for stores that are not shared, and for a shared store without a view (whose paid calls are then
+ * refused, 05ze decision 1). A read that keeps failing refuses the call (WAL_LOCK_BUSY).
  */
 export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<PaymentWalView | undefined> {
   if (!store || !store.withPaymentLock) return undefined;
   if (!store.walView) {
-    // A store with a payment lock but no view (for example a wrapper around FileWriteAheadPaymentStore): the
-    // arrival is read at the start of the paid section instead, after the unpaid request, as in stage 9.
+    // A store with a payment lock but no view (for example a wrapper around FileWriteAheadPaymentStore): free
+    // calls go on; a paid call is refused at the start of the paid section (05ze decision 1).
     if (!warnedNoView) {
       warnedNoView = true;
       recordSdkDiagnostic("wal_store_without_view", new Error("store has withPaymentLock but no walView"));
@@ -150,6 +151,16 @@ export async function runGuardedPaidSection<T>(p0: GuardedPaidSectionParams<T>):
 
 async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Promise<T> {
   const store = p.store;
+  // 05ze decision 1: a shared store without a view cannot tell the same call run at once by another process
+  // (05z K2 and K3 need the view), so a paid call on it is refused before anything is signed.
+  if (store && store.withPaymentLock && !store.walView) {
+    const err = new WalLockError(
+      "WAL_STORE_WITHOUT_VIEW",
+      "This payment store has a payment lock but no walView (for example a wrapper around FileWriteAheadPaymentStore), so a payment of the same call by another process could not be told apart; no payment was signed. To fix it, pass walView through the wrapper as well (walView: () => inner.walView()).",
+    );
+    recordSdkDiagnostic("wal_lock_refused", err);
+    throw err;
+  }
   // 05r J3: a paid call started from inside a paid call of the same store (for example by a payment adapter)
   // is refused before it waits for anything: waiting for the digest mutex or the lock it is inside never ends.
   if (store?.isPaymentLockHeld && (await store.isPaymentLockHeld())) {

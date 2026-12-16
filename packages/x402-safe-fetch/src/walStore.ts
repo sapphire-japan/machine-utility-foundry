@@ -865,12 +865,20 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   }
 
   /** The whole WAL now, with its last compaction (05z K2/K3; see `PaymentAttemptStore.walView`). */
-  public walView(): Promise<PaymentWalView> {
-    return this.enqueueOp(async () => {
+  public async walView(): Promise<PaymentWalView> {
+    const read = async () => {
       const { fs } = await this.loadNodeModules();
       const { byId, compaction } = replayWal(await this.readRaw(fs));
       return { records: Array.from(byId.values(), (r) => ({ ...r })), compaction };
-    });
+    };
+    // 05ze (2026-12-16, found by decision 2's gap check): outside the payment lock this is a call's arrival copy,
+    // read the moment the call starts. It must not wait in this store's op queue behind other calls' writes,
+    // which wait for the cross-process lock (a 2 s wait was seen): the copy would then be taken after another
+    // process had paid and settled the same call. A plain read is safe here: other processes read the WAL
+    // without this queue all the time, a line cut by an append in progress is skipped, and a compaction's
+    // rename shows either the whole old file or the whole new one. Inside the lock it stays in the queue.
+    if (!(await currentWalLock(await this.walPath()))) return read();
+    return this.enqueueOp(read);
   }
 
   /** Whether the current async call chain already holds this WAL's payment lock (05r J3). Touches no disk. */

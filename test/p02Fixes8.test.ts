@@ -92,6 +92,13 @@ function client(wal: string, sends: Record<string, number>, hooks: ClientHooks =
       await hooks.lockGate?.();
       return inner.withPaymentLock(fn);
     },
+    // 05ze decision 1: a wrapper passes the view through. Since 05z K3 the arrival is this read, so it is the
+    // "arrival" the onList hook marks (before K3 it was the first listAttemptsOfRequest).
+    walView: async () => {
+      const v = await inner.walView();
+      hooks.onList?.((lists += 1));
+      return v;
+    },
     recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
@@ -277,6 +284,13 @@ describe("P0-2 J2: a settled attempt is never paid again", { timeout: 30_000 }, 
         withPaymentLock: async (fn) => {
           await hooks.lockGate?.();
           return inner.withPaymentLock(fn);
+        },
+        // 05ze decision 1: a wrapper passes the view through. Since 05z K3 the arrival is this read, so it is the
+        // "arrival" the onList hook marks (before K3 it was the first listAttemptsOfRequest).
+        walView: async () => {
+          const v = await inner.walView();
+          hooks.onList?.((lists += 1));
+          return v;
         },
         recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
         updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),

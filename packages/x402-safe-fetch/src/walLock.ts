@@ -41,7 +41,13 @@ export type WalLockErrorCode =
    * file, or a damaged line), so whether the same call was paid by another process is not known. Nothing is
    * signed; failover does not go on (review of 05z).
    */
-  | "WAL_UNREADABLE";
+  | "WAL_UNREADABLE"
+  /**
+   * The store has a payment lock but no `walView` (for example an object wrapping FileWriteAheadPaymentStore).
+   * Without the view, a paid call cannot tell the same call run by another process at the same time, so paid
+   * calls are refused before signing (05ze decision 1). Fix: pass `walView` through the wrapper too.
+   */
+  | "WAL_STORE_WITHOUT_VIEW";
 
 export class WalLockError extends Error {
   public readonly code: WalLockErrorCode;

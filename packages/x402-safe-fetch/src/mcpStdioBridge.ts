@@ -834,8 +834,10 @@ export class FoundryLocalMcpBridge {
         !res.ok,
       );
     } catch (err) {
-      // Any payment-lock error (lost, busy, re-entrant, ...): the signed payment was not sent (05g G3).
-      if (err instanceof WalLockError && unsentDebitMicro > 0n) {
+      // A signed payment that has not been sent cannot be settled, whatever stopped it (a payment-lock error,
+      // a WAL write that failed, the adapter itself): its debit is given back (05g G3; 05ze decision 3, as the
+      // Foundry paid tools do). A payment whose request left stays spent.
+      if (unsentDebitMicro > 0n) {
         this.sessionSpentMicro -= unsentDebitMicro;
         settledThisCallMicro -= unsentDebitMicro;
         unsentDebitMicro = 0n;

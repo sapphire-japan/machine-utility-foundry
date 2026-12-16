@@ -450,6 +450,8 @@ export interface PaymentAttemptStore {
    * before its unpaid request, and again inside the lock. A compaction keeps every record added since the
    * compaction before it, so if at most one compaction ran in between, nothing added after the call arrived
    * was dropped; if more ran, the call is refused without signing.
+   * Required for a store that has `withPaymentLock` (a wrapper must pass it through): without it, paid calls are
+   * refused before signing (`WAL_STORE_WITHOUT_VIEW`, 05ze decision 1). Free calls are not affected.
    */
   walView?(): Promise<PaymentWalView>;
   /**

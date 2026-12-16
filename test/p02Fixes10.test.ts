@@ -137,6 +137,10 @@ interface Hooks {
   failViewAt?: number;
   /** The adapter's first signing throws this value. */
   refuseSignsWith?: unknown;
+  /** The wrapper does not pass walView through (05ze decision 1). */
+  noView?: boolean;
+  /** Writing the signed attempt fails with ENOSPC (05ze decision 3). */
+  recordFails?: boolean;
 }
 
 /** The store of one "process" on the shared WAL, as the SDK sees it (with walView). */
@@ -144,12 +148,15 @@ function wrapStore(wal: string, hooks: Hooks): PaymentAttemptStore {
   const inner = new FileWriteAheadPaymentStore(wal);
   let views = 0;
   let viewCalls = 0;
-  return {
+  const store: PaymentAttemptStore = {
     withPaymentLock: async (fn) => {
       await hooks.lockGate?.();
       return inner.withPaymentLock(fn);
     },
-    recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
+    recordSignedInFlight: async (r) => {
+      if (hooks.recordFails) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      return inner.recordSignedInFlight(r);
+    },
     updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
     listUnresolved: () => inner.listUnresolved(),
     findRecentReconciledSettled: (d, w, n) => inner.findRecentReconciledSettled(d, w, n),
@@ -168,6 +175,8 @@ function wrapStore(wal: string, hooks: Hooks): PaymentAttemptStore {
     },
     isPaymentLockHeld: () => inner.isPaymentLockHeld(),
   };
+  if (hooks.noView) delete store.walView;
+  return store;
 }
 
 function challenge() {
@@ -667,5 +676,118 @@ describe("P0-2 K9: a lock folder that cannot be written", { timeout: 30_000 }, (
       p.open = origOpen;
       syncBuiltinESMExports();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// 05ze (2026-12-16) decisions 1 and 3
+function mcpBridgeOn(wal: string, hooks: Hooks, counter: { sends: number }) {
+  const challengeB64 = btoa(
+    JSON.stringify({
+      x402Version: 2,
+      accepts: [{ scheme: "exact", network: "eip155:8453", asset: OFFICIAL_BASE_USDC, payTo: `0x${"55".repeat(20)}`, amount: "500" }],
+    }),
+  );
+  return new FoundryLocalMcpBridge({
+    privateKeyHex: THROWAWAY_KEY,
+    foundryOrigin: "https://foundry.example.test",
+    attemptStore: wrapStore(wal, hooks),
+    rpcUrls: [RPC],
+    dnsLookup: async () => ["93.184.216.34"],
+    rawFetch: async (input, init) => {
+      if (String(input).startsWith(RPC)) throw new Error("no RPC in this test");
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id ?? 1,
+          result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: challengeB64 } },
+        });
+      }
+      counter.sends += 1;
+      return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
+    },
+  });
+}
+const callTool = (bridge: FoundryLocalMcpBridge) =>
+  bridge.handleRpcMessage({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "same_tool", arguments: { q: 1 } } }) as Promise<{
+    result: { isError?: boolean; structuredContent: Record<string, unknown> };
+  }>;
+const insertsIn = (wal: string) =>
+  existsSync(wal) ? readFileSync(wal, "utf8").split("\n").filter((l) => l.includes('"op":"insert"')) : [];
+
+describe("P0-2 05ze decision 1: a shared store without walView refuses paid calls", { timeout: 30_000 }, () => {
+  it("(D1) SDK: refused before signing with WAL_STORE_WITHOUT_VIEW and the fix in one sentence; nothing sent, nothing written", async () => {
+    const wal = newWal("d1-sdk");
+    const sends: Record<string, number> = {};
+    const f = client(wal, sends, { noView: true });
+    const err = await f(TARGET, POST).then(
+      () => null,
+      (e: unknown) => e as { code?: string; message?: string },
+    );
+    expect(err?.code).toBe("WAL_STORE_WITHOUT_VIEW");
+    expect(String(err?.message)).toMatch(/pass walView through the wrapper/);
+    expect(total(sends)).toBe(0);
+    expect(insertsIn(wal)).toEqual([]);
+  });
+
+  it("(D1) failover stops too: the fallback has the same store", async () => {
+    const wal = newWal("d1-fo");
+    const sends: Record<string, number> = {};
+    const f = client(wal, sends, { noView: true });
+    await expect(fetchWithSafeFailover({ safeFetch: f, candidates: [TARGET, FALLBACK], requestInit: { ...POST } })).rejects.toMatchObject({
+      code: "WAL_STORE_WITHOUT_VIEW",
+    });
+    expect(total(sends)).toBe(0);
+  });
+
+  it("(D1) MCP paid tool: refused, nothing sent, the budget untouched", async () => {
+    const counter = { sends: 0 };
+    const b = mcpBridgeOn(newWal("d1-mcp"), { noView: true }, counter);
+    const res = await callTool(b);
+    expect(res.result.isError).toBe(true);
+    expect(JSON.stringify(res.result.structuredContent)).toMatch(/walView/);
+    expect(counter.sends).toBe(0);
+    expect(b.sessionSpentMicroUsdc).toBe(0n);
+  });
+
+  it("(D1) with walView passed through, the same wrapper pays", async () => {
+    const wal = newWal("d1-ok");
+    const sends: Record<string, number> = {};
+    expect((await client(wal, sends, {})(TARGET, POST)).status).toBe(200);
+    expect(total(sends)).toBe(1);
+  });
+});
+
+describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { timeout: 30_000 }, () => {
+  it("(Q1) while a slow write of another call of the same process is in the store's op queue (slow disk, AV), walView outside the lock returns at once", async () => {
+    const wal = newWal("q1");
+    const store = new FileWriteAheadPaymentStore(wal);
+    await store.recordSignedInFlight(rec("seen"));
+    // A write inside the store's op queue that takes long (as the stress preload's 500 ms SETTLED writes did:
+    // four in a row kept a call's arrival read waiting 2 s, 04-build-11 section 2).
+    const slow = deferred();
+    const queued = (store as unknown as { enqueueOp: (fn: () => Promise<void>) => Promise<void> }).enqueueOp(() => slow.promise);
+    await sleep(20);
+    const t0 = Date.now();
+    const view = await Promise.race([store.walView(), sleep(1500).then(() => null)]);
+    const tookMs = Date.now() - t0;
+    slow.resolve();
+    await queued;
+    expect(view, "walView waited behind the slow write in the queue").not.toBeNull();
+    expect(tookMs).toBeLessThan(1000);
+    expect(view!.records.map((r) => r.attemptId)).toEqual(["seen"]);
+  });
+});
+
+describe("P0-2 05ze decision 3: a signed payment that was not sent gives its debit back, whatever stopped it", { timeout: 30_000 }, () => {
+  it("(D3) MCP paid tool: the attempt write fails with ENOSPC after signing -> nothing sent, the budget back to 0", async () => {
+    const counter = { sends: 0 };
+    const b = mcpBridgeOn(newWal("d3-mcp"), { recordFails: true }, counter);
+    const res = await callTool(b);
+    expect(res.result.isError).toBe(true);
+    expect(JSON.stringify(res.result.structuredContent)).toMatch(/ENOSPC/);
+    expect(counter.sends).toBe(0);
+    expect(b.sessionSpentMicroUsdc).toBe(0n);
   });
 });
