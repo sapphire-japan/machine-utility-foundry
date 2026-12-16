@@ -60,14 +60,36 @@ const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" |
  * Undefined for stores that are not shared, or if the read fails (the section then reads at its own start).
  */
 export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<PaymentWalView | undefined> {
-  if (!store || !store.withPaymentLock || !store.walView) return undefined;
-  try {
-    return await store.walView();
-  } catch (err) {
-    recordSdkDiagnostic("wal_arrival_read_failed", err);
+  if (!store || !store.withPaymentLock) return undefined;
+  if (!store.walView) {
+    // A store with a payment lock but no view (for example a wrapper around FileWriteAheadPaymentStore): the
+    // arrival is read at the start of the paid section instead, after the unpaid request, as in stage 9.
+    if (!warnedNoView) {
+      warnedNoView = true;
+      recordSdkDiagnostic("wal_store_without_view", new Error("store has withPaymentLock but no walView"));
+    }
     return undefined;
   }
+  // 05z K3 (review 2026-12-16): a failed read must not fall back to a later one, which would open again the
+  // window this read closes. A short retry for a passing error (a reader or AV holding the file), then refused.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await store.walView();
+    } catch (err) {
+      recordSdkDiagnostic("wal_arrival_read_failed", err);
+      if (attempt >= 3) {
+        const refused = new WalLockError(
+          "WAL_LOCK_BUSY",
+          "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
+        );
+        recordSdkDiagnostic("wal_lock_refused", refused);
+        throw refused;
+      }
+      await new Promise((r) => setTimeout(r, 20 * attempt));
+    }
+  }
 }
+let warnedNoView = false;
 
 /**
  * The guarded part of one paid call (P0-2, 03-design 4.1), shared by the SDK path and the MCP paid-tool path.
@@ -81,7 +103,52 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
  *    with the record as it is in the WAL now.
  * Stores without a payment lock (in memory) run the same steps under the in-process digest mutex only.
  */
-export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): Promise<T> {
+export async function runGuardedPaidSection<T>(p0: GuardedPaidSectionParams<T>): Promise<T> {
+  // Review of 05z (2026-12-16): an error of the store while this call checks the WAL (before signing) means
+  // that whether the same call was paid by another process is not known. It becomes a WalLockError, so that
+  // fetchWithSafeFailover stops instead of paying the next URL. Errors of the path's own steps (signing,
+  // reconciliation on chain, its early return) pass through unchanged.
+  // Any thrown value counts (a string or undefined from a user's adapter too), so it is kept as is, not in a WeakSet.
+  let ownThrew = false;
+  let ownErr: unknown;
+  const note = (err: unknown): never => {
+    ownThrew = true;
+    ownErr = err;
+    throw err;
+  };
+  const mark = <A extends unknown[], R>(fn: (...a: A) => R) => (...a: A): R => {
+    try {
+      const r = fn(...a);
+      if (r && typeof (r as { then?: unknown }).then === "function") {
+        return (r as unknown as Promise<unknown>).catch(note) as unknown as R;
+      }
+      return r;
+    } catch (err) {
+      return note(err);
+    }
+  };
+  const p: GuardedPaidSectionParams<T> = {
+    ...p0,
+    reconcile: mark(p0.reconcile),
+    onBlocked: mark(p0.onBlocked),
+    signAndRecord: mark(p0.signAndRecord),
+  };
+  try {
+    return await runGuardedPaidSectionInner(p);
+  } catch (err) {
+    if (err instanceof WalLockError || (ownThrew && err === ownErr) || !p.store?.withPaymentLock) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    const wrapped = new WalLockError(
+      "WAL_UNREADABLE",
+      `The payment WAL could not be read or written while this call checked it (${msg}), so whether the same call was paid meanwhile by another process is not known; no payment was signed.`,
+    );
+    (wrapped as { cause?: unknown }).cause = err;
+    recordSdkDiagnostic("wal_lock_refused", wrapped);
+    throw wrapped;
+  }
+}
+
+async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Promise<T> {
   const store = p.store;
   // 05r J3: a paid call started from inside a paid call of the same store (for example by a payment adapter)
   // is refused before it waits for anything: waiting for the digest mutex or the lock it is inside never ends.
@@ -121,20 +188,8 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
   const ranTogether = async (): Promise<PaidSectionBlock | null> => {
     if (!arrival) return null;
     const now = await readNow();
-    // 05z K2: a compaction keeps every record added since the compaction before it. One compaction since this
-    // call arrived dropped nothing added after it arrived; more than one may have. Then whether the same call
-    // was paid meanwhile is not known: refused without signing.
-    if (arrival.compaction !== undefined && now.compaction !== undefined) {
-      const nowId = now.compaction?.id ?? null;
-      if (nowId !== arrival.compaction && !(now.compaction && now.compaction.prev === arrival.compaction)) {
-        const err = new WalLockError(
-          "WAL_LOCK_BUSY",
-          "The WAL was compacted more than once while this call waited, so whether the same call was paid meanwhile is not known; no payment was signed.",
-        );
-        recordSdkDiagnostic("wal_lock_refused", err);
-        throw err;
-      }
-    }
+    // What the WAL still shows first: a settled or gone attempt of the same call is the clearer answer, and it
+    // stops failover (05z K1).
     for (const [id, then] of arrival.byId) {
       if (!isUnresolved(then)) continue;
       const cur = now.byId.get(id);
@@ -143,6 +198,21 @@ export async function runGuardedPaidSection<T>(p: GuardedPaidSectionParams<T>): 
     }
     for (const [id, cur] of now.byId) {
       if (!arrival.byId.has(id) && isSettled(cur)) return { kind: "settledTogether", record: cur };
+    }
+    // 05z K2: a compaction keeps every record added since the compaction before it. One compaction since this
+    // call arrived dropped nothing added after it arrived; more than one may have. Then whether the same call
+    // was paid meanwhile is not known: refused without signing, with a code of its own that never reads as
+    // "try again" and that stops failover (fetchWithSafeFailover never goes on after a WalLockError).
+    if (arrival.compaction !== undefined && now.compaction !== undefined) {
+      const nowId = now.compaction?.id ?? null;
+      if (nowId !== arrival.compaction && !(now.compaction && now.compaction.prev === arrival.compaction)) {
+        const err = new WalLockError(
+          "WAL_COMPACTED_WHILE_WAITING",
+          "The WAL was compacted more than once while this call waited, so whether the same call was paid meanwhile by another process is not known; no payment was signed. Check with foundry_wallet_status before calling again, and do not call another endpoint instead.",
+        );
+        recordSdkDiagnostic("wal_lock_refused", err);
+        throw err;
+      }
     }
     return null;
   };

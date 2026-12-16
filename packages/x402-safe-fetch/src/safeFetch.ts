@@ -22,6 +22,7 @@ import {
   X402OutcomeUnknownError,
 } from "./types.js";
 import { readArrival, runGuardedPaidSection } from "./paidSection.js";
+import { WalLockError } from "./walLock.js";
 import {
   InMemoryPaymentAttemptStore,
   createKeyedMutex,
@@ -1018,7 +1019,11 @@ export function wrapFetchWithSafeX402(
     if (shouldCallPaidOracle) {
       const reqMethod: "GET" | "POST" =
         (unpaidInit.method ?? "GET").toUpperCase() === "GET" ? "GET" : "POST";
-      const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod);
+      // The target's 402 body is closed if the Oracle's call throws (review of 05z: its arrival read may refuse).
+      const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod).catch(async (oracleErr: unknown) => {
+        await challengeRes.body?.cancel().catch(() => {});
+        throw oracleErr;
+      });
       const sigOk = await verifier.verifyCounterpartyProbeResult(freshVerdict);
       if (!sigOk) {
         await challengeRes.body?.cancel().catch(() => {});
@@ -1472,6 +1477,10 @@ export async function fetchWithSafeFailover(params: {
         error: err instanceof Error ? err.message : String(err),
         outcomeState: "PRE_SIGN_FAILED",
       });
+      // P0-2 (review of 05z, 2026-12-16): a payment-lock error is about the shared WAL, not this endpoint. It
+      // may mean that another process is paying, or paid, the same call (busy, compacted while waiting, lost):
+      // never pay the same call at another URL then. The next URL would share the same WAL and lock anyway.
+      if (err instanceof WalLockError) throw err;
     }
   }
 

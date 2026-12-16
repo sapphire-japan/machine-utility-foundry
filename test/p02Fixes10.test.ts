@@ -1,0 +1,671 @@
+/**
+ * P0-2 stage 10 (05z K1-K7, K9): one test (or more) per fix, each made to fail by a broken version of that fix
+ * (relay/.../repro/run-mutations-stage10.mjs).
+ *  K1  the second pass looks first at what ran together with the call; a block carries the record as it is now;
+ *      an attempt gone from the WAL stops failover too
+ *  K2  compaction keeps what was added since the last one; a call that saw two compactions since it arrived refuses
+ *  K3  the arrival copy is taken before the unpaid request (SDK and MCP paths)
+ *  K4  a relative WAL path is fixed against the working folder of the store's creation
+ *  K5  a ticket placed over a changed basis is never released by a marker, even when removing it fails
+ *  K6  a live ticket below a dead top ticket holds everyone back
+ *  K7  a WAL replaced or removed while the lock is held is the lock lost: nothing written, nothing created
+ *  K9  a lock folder that cannot be written refuses at once
+ */
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, it } from "vitest";
+import {
+  FileWriteAheadPaymentStore,
+  FoundryLocalMcpBridge,
+  OFFICIAL_BASE_USDC,
+  createBaseUsdcPaymentAdapter,
+  createSafeX402Fetch,
+  fetchWithSafeFailover,
+  type PaymentAttemptStore,
+} from "../packages/x402-safe-fetch/src/index.js";
+import { runGuardedPaidSection, type PaidSectionBlock } from "../packages/x402-safe-fetch/src/paidSection.js";
+import { createKeyedMutex } from "../packages/x402-safe-fetch/src/walStore.js";
+import { withWalLock, type WalLockContext } from "../packages/x402-safe-fetch/src/walLock.js";
+import type {
+  BaseUsdcReconciliationResult,
+  PaymentAttemptRecord,
+  PaymentWalView,
+} from "../packages/x402-safe-fetch/src/types.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DIST = join(HERE, "..", "packages", "x402-safe-fetch", "dist"); // `npm run build:sdk` first (K6 holder only)
+const HOLD = join(HERE, "p02Clock", "hold.mjs"); // holds until killed (a timer keeps it alive on Windows too)
+const THROWAWAY_KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
+const TARGET = "https://api.example.test/paid";
+const FALLBACK = "https://api2.example.test/paid";
+const RPC = "https://rpc.example.test";
+const FOREIGN_ID = "e".repeat(32);
+const D = "digest-k";
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const iso = (ms = Date.now()) => new Date(ms).toISOString();
+const children: ChildProcess[] = [];
+
+afterAll(() => {
+  for (const c of children.splice(0)) if (c.exitCode === null) c.kill("SIGKILL");
+});
+
+function newWal(name: string) {
+  return join(mkdtempSync(join(tmpdir(), `p02-s10-${name}-`)), "wal.jsonl");
+}
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
+async function deadPid(): Promise<number> {
+  const p = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+  const pid = p.pid!;
+  await new Promise((r) => p.once("exit", r));
+  await sleep(100);
+  return pid;
+}
+
+function rec(id: string, over: Partial<PaymentAttemptRecord> = {}): PaymentAttemptRecord {
+  return {
+    attemptId: id,
+    requestDigest: D,
+    targetUrl: TARGET,
+    method: "POST",
+    authorizer: `0x${"12".repeat(20)}`,
+    payTo: `0x${"11".repeat(20)}`,
+    asset: OFFICIAL_BASE_USDC,
+    amountAtomic: "2000",
+    nonce: `0x${id.padStart(64, "0").replace(/[^0-9a-f]/gi, "a")}`,
+    validBefore: String(Math.floor(Date.now() / 1000) + 300),
+    state: "SIGNED_IN_FLIGHT",
+    createdAtUtc: iso(),
+    updatedAtUtc: iso(),
+    ...over,
+  };
+}
+const result = (status: string): BaseUsdcReconciliationResult =>
+  ({
+    status,
+    safeToRetry: status === "CONFIRMED_NOT_SETTLED",
+    settled: status === "SETTLED" ? true : status === "CONFIRMED_NOT_SETTLED" ? false : null,
+    latestBlockTimestampSec: null,
+    unlockAtTimestampSec: 0,
+    rpcIndex: 0,
+    blockNumber: 1,
+  }) as BaseUsdcReconciliationResult;
+
+/** One paid call's guarded section on `store`; signing writes an attempt of its own. */
+let ownSeq = 0;
+function section(
+  store: FileWriteAheadPaymentStore,
+  opts: { arrival?: PaymentWalView; reconcile?: (dup: PaymentAttemptRecord) => Promise<BaseUsdcReconciliationResult> | null } = {},
+) {
+  return runGuardedPaidSection<{ signed?: string; blocked?: PaidSectionBlock }>({
+    store,
+    digestMutex: createKeyedMutex(),
+    requestDigest: D,
+    settledRetryCooldownMs: 0,
+    arrival: opts.arrival,
+    localCooldownGet: () => null,
+    localCooldownSet: () => {},
+    reconcile: opts.reconcile ?? (() => null),
+    onBlocked: (b) => ({ blocked: b }),
+    signAndRecord: async () => {
+      const id = `own-${++ownSeq}`;
+      await store.recordSignedInFlight(rec(id));
+      return { signed: id };
+    },
+  });
+}
+
+interface Hooks {
+  /** Runs when the call reads the WAL at its very start (its arrival copy). */
+  onArrival?: () => void;
+  /** Runs before this "process" takes the payment lock. */
+  lockGate?: () => Promise<unknown>;
+  /** Runs before the unpaid request is answered (the 402 round trip). */
+  beforeChallenge?: () => Promise<void>;
+  /** Runs when the payee has the signed payment, before it answers. */
+  beforeAnswer?: (url: string) => Promise<void>;
+  /** The first this-many reads of the WAL view fail (EBUSY), as with a reader or AV holding the file. */
+  failViews?: number;
+  /** The read of the WAL view with this number (1 = the arrival read) fails (EBUSY). */
+  failViewAt?: number;
+  /** The adapter's first signing throws this value. */
+  refuseSignsWith?: unknown;
+}
+
+/** The store of one "process" on the shared WAL, as the SDK sees it (with walView). */
+function wrapStore(wal: string, hooks: Hooks): PaymentAttemptStore {
+  const inner = new FileWriteAheadPaymentStore(wal);
+  let views = 0;
+  let viewCalls = 0;
+  return {
+    withPaymentLock: async (fn) => {
+      await hooks.lockGate?.();
+      return inner.withPaymentLock(fn);
+    },
+    recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
+    updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
+    listUnresolved: () => inner.listUnresolved(),
+    findRecentReconciledSettled: (d, w, n) => inner.findRecentReconciledSettled(d, w, n),
+    listAttemptsOfRequest: (d) => inner.listAttemptsOfRequest(d),
+    walView: async () => {
+      if ((viewCalls += 1) === hooks.failViewAt) {
+        throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      }
+      if (hooks.failViews && hooks.failViews > 0) {
+        hooks.failViews -= 1;
+        throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      }
+      const v = await inner.walView();
+      if ((views += 1) === 1) hooks.onArrival?.();
+      return v;
+    },
+    isPaymentLockHeld: () => inner.isPaymentLockHeld(),
+  };
+}
+
+function challenge() {
+  const payload = {
+    x402Version: 2,
+    accepts: [{ scheme: "exact", network: "eip155:8453", asset: OFFICIAL_BASE_USDC, payTo: `0x${"11".repeat(20)}`, amount: "2000" }],
+  };
+  return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": btoa(JSON.stringify(payload)) } });
+}
+
+/** One SDK "process": its own store on the shared WAL and its own fetch. */
+/** The adapter; with `refuseSignsWith`, its first signing throws that value (a user's adapter may throw a string). */
+function adapterFor(hooks: Hooks) {
+  const base = createBaseUsdcPaymentAdapter(THROWAWAY_KEY);
+  if (!("refuseSignsWith" in hooks)) return base;
+  let refused = false;
+  return {
+    ...base,
+    createPaymentHeaders: async (...a: Parameters<typeof base.createPaymentHeaders>) => {
+      if (!refused) {
+        refused = true;
+        throw hooks.refuseSignsWith;
+      }
+      return base.createPaymentHeaders(...a);
+    },
+  };
+}
+
+function client(wal: string, sends: Record<string, number>, hooks: Hooks = {}) {
+  return createSafeX402Fetch({
+    foundryOrigin: "https://foundry.example.test",
+    policy: "canary-observe-only",
+    paidProbeThresholdUsd: 999, // no oracle call
+    rpcUrls: [RPC],
+    paymentAdapter: adapterFor(hooks),
+    attemptStore: wrapStore(wal, hooks),
+    telemetry: { enabled: false },
+    rawFetch: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+      if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+        await hooks.beforeChallenge?.();
+        return challenge();
+      }
+      sends[u] = (sends[u] ?? 0) + 1;
+      await hooks.beforeAnswer?.(u);
+      return Response.json({ ok: true });
+    },
+  });
+}
+const total = (sends: Record<string, number>) => Object.values(sends).reduce((a, b) => a + b, 0);
+const POST = { method: "POST", body: "{}" } as const;
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K1: the second pass", { timeout: 30_000 }, () => {
+  it("(K1) while this call reconciles, another process reconciles the same record, signs again and is paid: refused as settled together, not signed", async () => {
+    const wal = newWal("k1-first");
+    const other = new FileWriteAheadPaymentStore(wal);
+    await other.recordSignedInFlight(rec("x")); // in flight, its process gone
+    const b = new FileWriteAheadPaymentStore(wal);
+    const r = await section(b, {
+      reconcile: async () => {
+        await other.updateAttemptState("x", { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: iso() });
+        await other.recordSignedInFlight(rec("y"));
+        await other.updateAttemptState("y", { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() });
+        return result("CONFIRMED_NOT_SETTLED");
+      },
+    });
+    expect(r.signed).toBeUndefined();
+    expect(r.blocked).toMatchObject({ kind: "settledTogether", record: { attemptId: "y", state: "SETTLED_CONFIRMED" } });
+    expect((await b.listAttemptsOfRequest(D)).map((x) => x.attemptId).sort()).toEqual(["x", "y"]);
+  });
+
+  it("(K1) a block carries the record as it is in the WAL now, not the copy of the first pass", async () => {
+    const wal = newWal("k1-now");
+    const owner = new FileWriteAheadPaymentStore(wal);
+    await owner.recordSignedInFlight(rec("x"));
+    const b = new FileWriteAheadPaymentStore(wal);
+    const r = await section(b, {
+      reconcile: async () => {
+        await owner.updateAttemptState("x", { state: "OUTCOME_UNKNOWN", updatedAtUtc: iso() });
+        return result("PENDING_WINDOW");
+      },
+    });
+    expect(r.signed).toBeUndefined();
+    expect(r.blocked).toMatchObject({ kind: "unresolved", record: { attemptId: "x", state: "OUTCOME_UNKNOWN" } });
+  });
+
+  it("(K1) an attempt in flight when the call arrived and gone from the WAL by its lock: refused, and failover stops (the fallback is not paid)", async () => {
+    const wal = newWal("k1-gone");
+    const sends: Record<string, number> = {};
+    const aSending = deferred();
+    const aAnswer = deferred();
+    const a = client(wal, sends, {
+      beforeAnswer: async () => {
+        aSending.resolve();
+        await aAnswer.promise;
+      },
+    });
+    const bArrived = deferred();
+    const gone = deferred();
+    const b = client(wal, sends, { onArrival: () => bArrived.resolve(), lockGate: () => gone.promise });
+    const callA = a(TARGET, POST);
+    await aSending.promise;
+    const failover = fetchWithSafeFailover({ safeFetch: b, candidates: [TARGET, FALLBACK], failoverOnUnknownOutcome: true, requestInit: { ...POST } });
+    await bArrived.promise; // B saw A in flight
+    aAnswer.resolve();
+    expect((await callA).status).toBe(200);
+    writeFileSync(wal, ""); // A's settled record is gone (as if compacted away)
+    gone.resolve();
+    await expect(failover).rejects.toThrow(/no longer in the WAL/);
+    expect(sends[TARGET]).toBe(1);
+    expect(sends[FALLBACK] ?? 0).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K2: compaction and a call that waited", { timeout: 30_000 }, () => {
+  it("(K2) a settled record added since the last compaction survives the next one whatever its time, and only that one", async () => {
+    const wal = newWal("k2-keep");
+    const s = new FileWriteAheadPaymentStore(wal);
+    const old = iso(Date.now() - 3 * 3600_000); // as if the clock moved 3 h on meanwhile
+    await s.recordSignedInFlight(rec("a", { createdAtUtc: old, updatedAtUtc: old }));
+    await s.updateAttemptState("a", { state: "SETTLED_CONFIRMED", updatedAtUtc: old });
+    const ids = async () => (await s.walView()).records.map((r) => r.attemptId);
+    await s.compact();
+    expect(await ids()).toEqual(["a"]);
+    await s.compact();
+    expect(await ids()).toEqual([]);
+  });
+
+  it("(K2) a call that saw the WAL compacted twice since it arrived refuses (WAL_COMPACTED_WHILE_WAITING), one compaction signs", async () => {
+    const wal = newWal("k2-chain");
+    const s = new FileWriteAheadPaymentStore(wal);
+    const once = await s.walView();
+    await s.compact();
+    const r1 = await section(s, { arrival: once });
+    expect(r1.signed).toBeDefined();
+    const before = await s.walView();
+    await s.compact();
+    await s.compact();
+    await expect(section(s, { arrival: before })).rejects.toMatchObject({ code: "WAL_COMPACTED_WHILE_WAITING" });
+    expect((await s.walView()).records.map((r) => r.attemptId)).toEqual([r1.signed]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K3: the arrival copy is taken before the unpaid request", { timeout: 30_000 }, () => {
+  it("(K3) SDK: the same call paid and settled by another process during this call's 402 round trip is not paid again", async () => {
+    const wal = newWal("k3-sdk");
+    const sends: Record<string, number> = {};
+    const bArrived = deferred();
+    const aDone = deferred();
+    const b = client(wal, sends, { onArrival: () => bArrived.resolve(), beforeChallenge: () => aDone.promise });
+    const a = client(wal, sends);
+    const callB = b(TARGET, POST);
+    await bArrived.promise;
+    expect((await a(TARGET, POST)).status).toBe(200);
+    aDone.resolve();
+    await expect(callB).rejects.toThrow(/settled \(SETTLED_CONFIRMED\) while this call was waiting/);
+    expect(total(sends)).toBe(1);
+  });
+
+  it("(K3) MCP paid tool: the same, before the unpaid POST", async () => {
+    const wal = newWal("k3-mcp");
+    const challengeB64 = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [{ scheme: "exact", network: "eip155:8453", asset: OFFICIAL_BASE_USDC, payTo: `0x${"55".repeat(20)}`, amount: "500" }],
+      }),
+    );
+    let sends = 0;
+    const bridgeFor = (hooks: Hooks) =>
+      new FoundryLocalMcpBridge({
+        privateKeyHex: THROWAWAY_KEY,
+        foundryOrigin: "https://foundry.example.test",
+        attemptStore: wrapStore(wal, hooks),
+        rpcUrls: [RPC],
+        dnsLookup: async () => ["93.184.216.34"],
+        rawFetch: async (input, init) => {
+          if (String(input).startsWith(RPC)) throw new Error("no RPC in this test");
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+            await hooks.beforeChallenge?.();
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: challengeB64 } },
+            });
+          }
+          sends += 1;
+          return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
+        },
+      });
+    const call = (bridge: FoundryLocalMcpBridge) =>
+      bridge.handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "same_tool", arguments: { q: 1 } } }) as Promise<{
+        result: { isError?: boolean; structuredContent: Record<string, unknown> };
+      }>;
+    const bArrived = deferred();
+    const aDone = deferred();
+    const b = bridgeFor({ onArrival: () => bArrived.resolve(), beforeChallenge: () => aDone.promise });
+    const a = bridgeFor({});
+    const callB = call(b);
+    await bArrived.promise;
+    expect((await call(a)).result.isError).not.toBe(true);
+    aDone.resolve();
+    const resB = await callB;
+    expect(resB.result.isError).toBe(true);
+    expect(resB.result.structuredContent).toMatchObject({ code: "SETTLED_CONFIRMED", doNotRetry: true });
+    expect(sends).toBe(1);
+    expect(b.sessionSpentMicroUsdc).toBe(0n);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", { timeout: 30_000 }, () => {
+  it("(R1) the same call paid by another process, then two compactions while this call waited: refused as settled together, the fallback is not paid", async () => {
+    const wal = newWal("r1-paid");
+    const sends: Record<string, number> = {};
+    const bArrived = deferred();
+    const go = deferred();
+    const b = client(wal, sends, { onArrival: () => bArrived.resolve(), lockGate: () => go.promise });
+    const a = client(wal, sends);
+    const failover = fetchWithSafeFailover({ safeFetch: b, candidates: [TARGET, FALLBACK], requestInit: { ...POST } });
+    await bArrived.promise;
+    expect((await a(TARGET, POST)).status).toBe(200);
+    const c = new FileWriteAheadPaymentStore(wal);
+    await c.compact();
+    await c.compact();
+    go.resolve();
+    await expect(failover).rejects.toThrow(/settled \(SETTLED_CONFIRMED\) while this call was waiting/);
+    expect(sends[TARGET]).toBe(1);
+    expect(sends[FALLBACK] ?? 0).toBe(0);
+  });
+
+  it("(R1) two compactions while this call waited and nothing of the call left: WAL_COMPACTED_WHILE_WAITING, and failover stops (nothing paid anywhere)", async () => {
+    const wal = newWal("r1-compacted");
+    const sends: Record<string, number> = {};
+    const bArrived = deferred();
+    const go = deferred();
+    const b = client(wal, sends, { onArrival: () => bArrived.resolve(), lockGate: () => go.promise });
+    const failover = fetchWithSafeFailover({ safeFetch: b, candidates: [TARGET, FALLBACK], requestInit: { ...POST } });
+    await bArrived.promise;
+    const c = new FileWriteAheadPaymentStore(wal);
+    await c.compact();
+    await c.compact();
+    go.resolve();
+    await expect(failover).rejects.toMatchObject({ code: "WAL_COMPACTED_WHILE_WAITING" });
+    expect(total(sends)).toBe(0);
+  });
+
+  it("(R2) the arrival read fails once: it is read again at once, so the same call paid during the 402 round trip is still not paid again", async () => {
+    const wal = newWal("r2-once");
+    const sends: Record<string, number> = {};
+    const bArrived = deferred();
+    const aDone = deferred();
+    const b = client(wal, sends, { failViews: 1, onArrival: () => bArrived.resolve(), beforeChallenge: () => aDone.promise });
+    const a = client(wal, sends);
+    const callB = b(TARGET, POST);
+    await bArrived.promise;
+    expect((await a(TARGET, POST)).status).toBe(200);
+    aDone.resolve();
+    await expect(callB).rejects.toThrow(/settled \(SETTLED_CONFIRMED\) while this call was waiting/);
+    expect(total(sends)).toBe(1);
+  });
+
+  it("(R3) the WAL cannot be read inside the lock after another process paid the same call: WAL_UNREADABLE, and failover stops (the fallback is not paid)", async () => {
+    const wal = newWal("r3");
+    const sends: Record<string, number> = {};
+    const bArrived = deferred();
+    const go = deferred();
+    // B's reads of the view: 1 = arrival (fine), 2 = the first look inside the lock (fails).
+    const b = client(wal, sends, { failViewAt: 2, onArrival: () => bArrived.resolve(), lockGate: () => go.promise });
+    const a = client(wal, sends);
+    const failover = fetchWithSafeFailover({ safeFetch: b, candidates: [TARGET, FALLBACK], requestInit: { ...POST } });
+    await bArrived.promise;
+    expect((await a(TARGET, POST)).status).toBe(200);
+    go.resolve();
+    await expect(failover).rejects.toMatchObject({ code: "WAL_UNREADABLE" });
+    expect(sends[TARGET]).toBe(1);
+    expect(sends[FALLBACK] ?? 0).toBe(0);
+  });
+
+  it.each([["a string", "adapter refused"], ["undefined", undefined]])(
+    "(R3b) the adapter refuses by throwing %s: not taken for an unreadable WAL, failover goes on as in 0.4.6",
+    async (_name, thrown) => {
+      const wal = newWal("r3b");
+      const sends: Record<string, number> = {};
+      const b = client(wal, sends, { refuseSignsWith: thrown });
+      const res = await fetchWithSafeFailover({ safeFetch: b, candidates: [TARGET, FALLBACK], requestInit: { ...POST } });
+      expect(res.selectedUrl).toBe(FALLBACK);
+      expect(res.attempts[0]?.outcomeState).toBe("PRE_SIGN_FAILED");
+      expect(sends[TARGET] ?? 0).toBe(0);
+      expect(sends[FALLBACK]).toBe(1);
+    },
+  );
+
+  it("(R2) the arrival read keeps failing: refused before any request (WAL_LOCK_BUSY), nothing sent", async () => {
+    const wal = newWal("r2-always");
+    const sends: Record<string, number> = {};
+    let requests = 0;
+    const b = client(wal, sends, {
+      failViews: 3,
+      beforeChallenge: async () => {
+        requests += 1;
+      },
+    });
+    await expect(b(TARGET, POST)).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
+    expect(requests).toBe(0);
+    expect(total(sends)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K4: a relative WAL path", { timeout: 30_000 }, () => {
+  it("(K4) is fixed against the working folder when the store was made; a later chdir never moves the WAL", async () => {
+    const dir1 = mkdtempSync(join(tmpdir(), "p02-s10-k4a-"));
+    const dir2 = mkdtempSync(join(tmpdir(), "p02-s10-k4b-"));
+    const orig = process.cwd();
+    process.chdir(dir1);
+    try {
+      const s = new FileWriteAheadPaymentStore("rel-wal.jsonl");
+      process.chdir(dir2);
+      await s.recordSignedInFlight(rec("k4"));
+      expect(existsSync(join(dir1, "rel-wal.jsonl"))).toBe(true);
+      expect(existsSync(join(dir2, "rel-wal.jsonl"))).toBe(false);
+      expect(existsSync(join(dir2, "rel-wal.jsonl.lock.d"))).toBe(false);
+    } finally {
+      process.chdir(orig);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K5: a ticket placed over a changed basis", { timeout: 30_000 }, () => {
+  it("(K5) removing it fails: no release marker is written, the call is refused, the new holder keeps the lock, the ticket is removed later", async () => {
+    const wal = newWal("k5");
+    writeFileSync(wal, "");
+    const lockDir = `${realpathSync.native(wal)}.lock.d`;
+    mkdirSync(lockDir);
+    writeFileSync(join(lockDir, "g-1"), JSON.stringify({ v: 1, gen: 1, instanceId: FOREIGN_ID, pid: 1, platform: process.platform, acquiredAtMs: Date.now() }));
+    writeFileSync(join(lockDir, `g-1.${FOREIGN_ID}.rel`), "");
+
+    const p = fs.promises as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const origWriteFile = p.writeFile!;
+    const origUnlink = p.unlink!;
+    const cHolding = deferred();
+    const cGate = deferred();
+    let cCtx: WalLockContext | null = null;
+    let cRun: Promise<unknown> | null = null;
+    let hooked = false;
+    let failUnlink = true;
+    p.writeFile = async function (this: unknown, ...args: unknown[]) {
+      const path = String(args[0]);
+      if (!hooked && path.startsWith(lockDir) && /[\\/]t-[0-9a-f]{32}-[0-9a-f]+$/.test(path)) {
+        hooked = true;
+        renameSync(lockDir, `${lockDir}.moved`); // the folder is replaced; C starts a new series and holds g-1
+        cRun = withWalLock(wal, async (ctx) => {
+          cCtx = ctx;
+          cHolding.resolve();
+          await cGate.promise;
+        });
+        await cHolding.promise;
+      }
+      return origWriteFile.apply(this, args);
+    };
+    p.unlink = async function (this: unknown, ...args: unknown[]) {
+      if (failUnlink && /[\\/]g-2$/.test(String(args[0]))) throw Object.assign(new Error("EPERM: held open"), { code: "EPERM" });
+      return origUnlink.apply(this, args);
+    };
+    syncBuiltinESMExports();
+    try {
+      let bRan = false;
+      const t0 = Date.now();
+      await expect(
+        withWalLock(
+          wal,
+          async () => {
+            bRan = true;
+          },
+          { diskWaitMs: 10_000 },
+        ),
+      ).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
+      expect(Date.now() - t0).toBeLessThan(5_000); // refused after a few tries, not at the end of the wait
+      expect(bRan).toBe(false);
+      expect(readdirSync(lockDir).filter((n) => n.startsWith("g-2."))).toEqual([]); // never a release marker
+      // While the stranded g-2 is on top, C reads its lock as lost (it writes nothing more: the safe side) and
+      // everyone else waits for g-2, a ticket of this live process.
+      expect(await (cCtx as WalLockContext | null)!.isHeld()).toBe(false);
+      failUnlink = false;
+      for (let i = 0; i < 40 && readdirSync(lockDir).includes("g-2"); i++) await sleep(100);
+      expect(readdirSync(lockDir)).not.toContain("g-2"); // taken away in the background
+      expect(readdirSync(lockDir).filter((n) => n.startsWith("g-2."))).toEqual([]);
+      expect(await (cCtx as WalLockContext | null)!.isHeld()).toBe(true); // C holds again
+      cGate.resolve();
+      await cRun;
+      expect(await withWalLock(wal, async () => "next")).toBe("next");
+    } finally {
+      p.writeFile = origWriteFile;
+      p.unlink = origUnlink;
+      syncBuiltinESMExports();
+      cGate.resolve();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K6: a live ticket below a dead top ticket", { timeout: 30_000 }, () => {
+  it("(K6) 05x 5B: a placer died after putting its ticket over a live holder; the next call waits for the live one and is refused", async () => {
+    expect(existsSync(join(DIST, "walLock.js")), "run `npm run build:sdk` first").toBe(true);
+    const wal = newWal("k6");
+    const heldFile = `${wal}.held`;
+    const holder = spawn(process.execPath, [HOLD, DIST, wal, heldFile], { stdio: "ignore" });
+    children.push(holder);
+    for (let i = 0; i < 300 && !existsSync(heldFile); i++) await sleep(50);
+    const { gen } = JSON.parse(readFileSync(heldFile, "utf8")) as { gen: number };
+    const lockDir = `${realpathSync.native(wal)}.lock.d`;
+    const live = JSON.parse(readFileSync(join(lockDir, `g-${gen}`), "utf8")) as Record<string, unknown>;
+    // The dead placer's ticket, one above: a real ticket of this machine with another instance and a dead pid.
+    writeFileSync(
+      join(lockDir, `g-${gen + 1}`),
+      JSON.stringify({ ...live, gen: gen + 1, instanceId: FOREIGN_ID, pid: await deadPid(), pipe: `\\\\.\\pipe\\foundry-x402-${FOREIGN_ID}` }),
+    );
+    let ran = false;
+    await expect(
+      withWalLock(
+        wal,
+        async () => {
+          ran = true;
+        },
+        { diskWaitMs: 1_000 },
+      ),
+    ).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
+    expect(ran).toBe(false);
+    holder.kill("SIGKILL");
+    await new Promise((r) => (holder.exitCode !== null ? r(null) : holder.once("exit", r)));
+    expect(await withWalLock(wal, async () => "after", { diskWaitMs: 5_000 })).toBe("after"); // both dead now
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K7: the WAL is the file the lock was taken on", { timeout: 30_000 }, () => {
+  it("(K7) another file renamed over the WAL while the lock is held: WAL_LOCK_LOST, nothing written to either", async () => {
+    const wal = newWal("k7-replaced");
+    const s = new FileWriteAheadPaymentStore(wal);
+    await s.recordSignedInFlight(rec("before"));
+    const other = join(dirname(wal), "other.jsonl");
+    writeFileSync(other, "");
+    await expect(
+      s.withPaymentLock(async () => {
+        renameSync(other, wal);
+        await s.recordSignedInFlight(rec("k7"));
+      }),
+    ).rejects.toMatchObject({ code: "WAL_LOCK_LOST" });
+    expect(readFileSync(wal, "utf8")).toBe("");
+  });
+
+  it("(K7) the WAL removed while the lock is held: WAL_LOCK_LOST, no new WAL is created", async () => {
+    const wal = newWal("k7-removed");
+    const s = new FileWriteAheadPaymentStore(wal);
+    await s.recordSignedInFlight(rec("before"));
+    await expect(
+      s.withPaymentLock(async () => {
+        unlinkSync(wal);
+        await s.recordSignedInFlight(rec("k7b"));
+      }),
+    ).rejects.toMatchObject({ code: "WAL_LOCK_LOST" });
+    expect(existsSync(wal)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("P0-2 K9: a lock folder that cannot be written", { timeout: 30_000 }, () => {
+  it.each(["ENOSPC", "EACCES", "EROFS"])("(K9) %s on the ticket write refuses at once (WAL_LOCK_DIR_UNWRITABLE), not after the wait", async (code) => {
+    const wal = newWal(`k9-${code}`);
+    writeFileSync(wal, "");
+    const lockDir = `${realpathSync.native(wal)}.lock.d`;
+    const p = fs.promises as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const origWriteFile = p.writeFile!;
+    const origOpen = p.open!;
+    const inLockDir = (x: unknown) => String(x).startsWith(lockDir);
+    p.writeFile = async function (this: unknown, ...args: unknown[]) {
+      if (inLockDir(args[0])) throw Object.assign(new Error(`${code}: test`), { code });
+      return origWriteFile.apply(this, args);
+    };
+    p.open = async function (this: unknown, ...args: unknown[]) {
+      if (inLockDir(args[0])) throw Object.assign(new Error(`${code}: test`), { code });
+      return origOpen.apply(this, args);
+    };
+    syncBuiltinESMExports();
+    try {
+      const t0 = Date.now();
+      await expect(withWalLock(wal, async () => "x", { diskWaitMs: 5_000 })).rejects.toMatchObject({ code: "WAL_LOCK_DIR_UNWRITABLE" });
+      expect(Date.now() - t0).toBeLessThan(2_000);
+    } finally {
+      p.writeFile = origWriteFile;
+      p.open = origOpen;
+      syncBuiltinESMExports();
+    }
+  });
+});

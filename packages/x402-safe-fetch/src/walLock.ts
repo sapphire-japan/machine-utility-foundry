@@ -30,7 +30,18 @@ export type WalLockErrorCode =
    * The WAL has a patch whose record is missing and whose authorization may still be valid: no payment is
    * signed until that window ends (03-design 6; code added in 05z K9).
    */
-  | "WAL_ORPHAN_PAUSE";
+  | "WAL_ORPHAN_PAUSE"
+  /**
+   * The WAL was compacted more than once while a paid call waited, so whether the same call was paid meanwhile
+   * is not known (05z K2). Nothing is signed; not to be retried at another URL or at once.
+   */
+  | "WAL_COMPACTED_WHILE_WAITING"
+  /**
+   * The WAL could not be read or written while a paid call checked it (for example a reader or AV holding the
+   * file, or a damaged line), so whether the same call was paid by another process is not known. Nothing is
+   * signed; failover does not go on (review of 05z).
+   */
+  | "WAL_UNREADABLE";
 
 export class WalLockError extends Error {
   public readonly code: WalLockErrorCode;

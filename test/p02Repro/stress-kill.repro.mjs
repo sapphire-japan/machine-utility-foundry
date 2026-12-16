@@ -29,6 +29,35 @@
 //     0 unresolved records; a leftover the payee received is RECONCILED_SETTLED, one it did not is
 //     RECONCILED_NOT_SETTLED; and leftovers appear only in rounds with a kill.
 //  4. every answer is a payment or a known refusal; no other error.
+//
+// 05z K8 (added 2026-12-16; 04-build-9 section 4, proposals 1-4). Options:
+//   --hold <min>-<max> | --hold <n>   how long the payee holds each paid request, ms (default 200-600; 0 = at once)
+//   --late-ms <min>-<max>             delay of a late call, ms (default 100-1300)
+//   --kill-ms <min>-<max>             delay of a kill after the round starts, ms (default 0-700)
+//   --delays 0|1                      stress-preload.mjs holds (signed send 400 ms, SETTLED write 500 ms; default 1)
+//   --pair                            the PAIR mode: 2 processes, 1 key, 150 rounds, payee answers at once, no preload
+//                                     holds, late calls 1-80 ms, kill rate 0.3 at 0-60 ms (the natural-timing repro
+//                                     run with this tool's kills and late calls). Any option above still overrides.
+// Measured by call START (each process reports when a paid tool call started and when its first WAL read was
+// done, stress-preload.mjs 5; one clock, performance.timeOrigin + performance.now()). S = the time the earlier
+// payment of the same round and key was first written settled in the WAL (writeStart of that write).
+//  5. startDoubles = 0: two payments (distinct nonces) of the same round and key where the later call STARTED
+//     before S of the earlier one and its first WAL read was done before S (so it could not have seen the settle).
+//     A later call that started before S but whose first read overlapped the write is "startAmbiguous"; one whose
+//     read began after the write was synced is "startReadAfterSettle" (it saw the settle: a new call by 05z K3).
+//     Both are printed, not judged; "startLiteral" (printed) counts all three: started before S, whatever it read.
+//  6. startGroupsOver1 = 0: per round and key, the payments of calls that started (and read) before S of the
+//     round's first payment: at most 1.
+//  7. sameCallAtOnce: pairs (the round's first paid call, another call of the same key) where the other call
+//     started before S. How much "same call at once" the run really contained (printed, no pass rule).
+//  8. With P02_TRACE=1 the processes also load trace-preload.mjs (records only), the test reads their traces after
+//     every round (evidence.mjs processView) and checks:
+//     twoHoldersAtOnce = 0: lock holds of two different processes overlapping in time;
+//     passOverLive = 0: a ticket passed over without its release marker while process.kill(pid, 0) said the pid
+//     exists and the holder had not been killed by this test. A pass-over of a holder this test had already
+//     killed (kill0 can still say "exists" for an unreaped zombie) is printed as passOverKilledHolder.
+//     The trace of a process's last round is lost when it is killed (printed as traceInstancesKilled).
+// Summary lines start with P02STRESS.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -37,6 +66,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { overlaps, processView } from "./evidence.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -45,15 +75,37 @@ const opt = (name, def) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 && argv[i + 1] !== undefined ? Number(argv[i + 1]) : def;
 };
-const PROCS = opt("procs", 10);
-const KEYS = opt("keys", 8);
-const ROUNDS = opt("rounds", 30);
-const KILL_RATE = opt("kill", 0.6);
-const LATE = opt("late", 0.4);
+const optStr = (name) => {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] !== undefined ? String(argv[i + 1]) : undefined;
+};
+const range = (name, def) => {
+  const s = optStr(name);
+  if (s === undefined) return def;
+  let m;
+  if ((m = /^(\d+)$/.exec(s))) return [Number(m[1]), Number(m[1])];
+  if ((m = /^(\d+)-(\d+)$/.exec(s)) && Number(m[1]) <= Number(m[2])) return [Number(m[1]), Number(m[2])];
+  throw new Error(`--${name} takes <ms> or <min>-<max> ms, got "${s}"`);
+};
+const inRange = ([lo, hi], r) => lo + Math.floor(r * (hi - lo));
+const PAIR = argv.includes("--pair");
+const PROCS = opt("procs", PAIR ? 2 : 10);
+const KEYS = opt("keys", PAIR ? 1 : 8);
+const ROUNDS = opt("rounds", PAIR ? 150 : 30);
+const KILL_RATE = opt("kill", PAIR ? 0.3 : 0.6);
+const LATE = opt("late", PAIR ? 0.5 : 0.4);
 const SEED = opt("seed", 1);
+const HOLD = range("hold", PAIR ? [0, 0] : [200, 600]);
+const LATE_MS = range("late-ms", PAIR ? [1, 80] : [100, 1300]);
+const KILL_MS = range("kill-ms", PAIR ? [0, 60] : [0, 700]);
+const DELAYS = opt("delays", PAIR ? 0 : 1) !== 0;
+const TRACE = process.env.P02_TRACE === "1";
+const MODE = PAIR ? "pair" : "stress";
 
 const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
 const STRESS_PRELOAD = pathToFileURL(join(HERE, "stress-preload.mjs")).href;
+const TRACE_PRELOAD = pathToFileURL(join(HERE, "trace-preload.mjs")).href;
+const perfNow = () => performance.timeOrigin + performance.now();
 const THROWAWAY_KEY = "0x" + "88".repeat(32);
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const FAKE_PAYEE = "0x" + "55".repeat(20);
@@ -120,11 +172,14 @@ function startFakes() {
       st.paid.push(rec);
       st.settled.set(nonce, rec);
       st.pending += 1;
-      setTimeout(() => {
+      const answer = () => {
         rec.respAt = Date.now();
         st.pending -= 1;
         json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
-      }, 200 + Math.floor(Math.random() * 400));
+      };
+      // --hold 0: the payee answers at once (as in the natural-timing repro).
+      if (HOLD[1] === 0) answer();
+      else setTimeout(answer, inRange(HOLD, Math.random()));
     });
   });
   return new Promise((resolve) =>
@@ -142,6 +197,9 @@ function startFakes() {
 }
 
 // ---------- a real `cli.js mcp` process ----------
+// Every child started (05z K8): to tell a live holder from one this test killed, and the calls of a restarted
+// process (same label) from those of the one before it.
+const children = []; // { label, inst, pid, startedAt, killAt, exitAt } (perf clock)
 function startCli(label, { origin, walPath, events }) {
   const env = { ...process.env };
   delete env.MAX_PAYMENT_USD;
@@ -156,16 +214,21 @@ function startCli(label, { origin, walPath, events }) {
     P02_PAUSE_COMPACT_RENAME: "0",
     P02_PAUSE_ARMED_APPEND: "0",
   });
-  const child = spawn(process.execPath, ["--import", PRELOAD, "--import", STRESS_PRELOAD, join(DIST, "cli.js"), "mcp"], {
+  if (!DELAYS) env.P02_STRESS_DELAYS = "0";
+  const imports = ["--import", PRELOAD, "--import", STRESS_PRELOAD, ...(TRACE ? ["--import", TRACE_PRELOAD] : [])];
+  const child = spawn(process.execPath, [...imports, join(DIST, "cli.js"), "mcp"], {
     env,
     stdio: ["pipe", "pipe", "pipe", "ipc"],
   });
+  const info = { label, inst: children.length, pid: child.pid, startedAt: perfNow(), killAt: null, exitAt: null };
+  children.push(info);
   let buf = "";
   let stderr = "";
   const waiters = new Map();
   let dead = false;
   const exited = new Promise((r) => child.on("exit", r));
   child.on("exit", () => {
+    info.exitAt = perfNow();
     dead = true;
     for (const w of waiters.values()) w({ killed: true });
     waiters.clear();
@@ -183,11 +246,19 @@ function startCli(label, { origin, walPath, events }) {
     }
   });
   child.stderr.on("data", (d) => (stderr += d));
-  child.on("message", (m) => events?.push({ ...m, proc: label }));
+  const traceWaiters = [];
+  child.on("message", (m) => {
+    if (m?.t === "trace") return traceWaiters.splice(0).forEach((w) => w(m));
+    if (m?.t === "trace-ready") return;
+    events?.push({ ...m, proc: label, inst: info.inst });
+  });
   child.stdin.on("error", () => {});
   let nextId = 1;
   const api = {
     label,
+    inst: info.inst,
+    pid: child.pid,
+    lastId: null,
     get dead() {
       return dead;
     },
@@ -197,13 +268,28 @@ function startCli(label, { origin, walPath, events }) {
     exited,
     send(method, params) {
       const id = nextId++;
+      api.lastId = id;
       if (dead) return Promise.resolve({ killed: true });
       const p = new Promise((r) => waiters.set(id, r));
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       return p;
     },
     call: (name, args) => api.send("tools/call", { name, arguments: args }),
-    kill: () => child.kill("SIGKILL"),
+    kill: () => {
+      if (info.killAt === null && !dead) info.killAt = perfNow();
+      child.kill("SIGKILL");
+    },
+    /** With P02_TRACE=1: this process's trace since the last dump; null if it is dead or does not answer. */
+    dumpTrace() {
+      if (dead) return Promise.resolve(null);
+      const got = new Promise((r) => traceWaiters.push(r));
+      try {
+        child.send({ t: "trace-dump" });
+      } catch {
+        return Promise.resolve(null);
+      }
+      return Promise.race([got, exited.then(() => null), new Promise((r) => setTimeout(() => r(null), 10_000).unref())]);
+    },
   };
   return api;
 }
@@ -254,7 +340,7 @@ function classify(msg) {
   return { kind: "other", error: e.slice(0, 300) };
 }
 
-test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, late calls ${LATE}, random kills -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
+test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, payee hold ${HOLD.join("-")} ms, late calls ${LATE} (${LATE_MS.join("-")} ms), kills ${KILL_RATE}${TRACE ? ", lock trace on" : ""} -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
   const fakes = await startFakes();
   const st = fakes.st;
   const dir = mkdtempSync(join(tmpdir(), "p02stress-"));
@@ -285,7 +371,24 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
     return wal;
   };
 
+  // 05z K8: with P02_TRACE=1, the lock holds and the judgements of every process, read after every round.
+  const traced = { dumps: 0, lostDumps: 0, holds: [], judges: [] };
+  const collectTraces = async (list) => {
+    if (!TRACE) return;
+    const live = list.filter((p) => p && !p.dead);
+    const dumps = await Promise.all(live.map((p) => p.dumpTrace()));
+    dumps.forEach((d, i) => {
+      if (!d) return void (traced.lostDumps += 1);
+      traced.dumps += 1;
+      const v = processView(`${live[i].label}#${live[i].inst}`, d.events, d.inst);
+      for (const h of v.holds) traced.holds.push({ ...h, inst: live[i].inst });
+      for (const j of v.judges) traced.judges.push({ ...j, by: live[i].inst });
+    });
+  };
+  const allCalls = [];
+
   for (let i = 0; i < PROCS; i++) procs.push(await startReady(`P${i + 1}`, opts));
+  await collectTraces(procs); // drop what the start-up did
 
   for (let round = 1; round <= ROUNDS; round++) {
     st.round = round;
@@ -295,18 +398,25 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
       const keys = Array.from({ length: KEYS }, (_, k) => k).sort(() => rand() - 0.5);
       for (const k of keys) {
         // 05r: some calls arrive while others of the same key are being sent or settled.
-        const late = rand() < LATE ? 100 + Math.floor(rand() * 1200) : 0;
+        const late = rand() < LATE ? inRange(LATE_MS, rand()) : 0;
         if (late) counts.late += 1;
-        const res = late ? sleep(late).then(() => p.call("stress_tool", { k })) : p.call("stress_tool", { k });
-        calls.push({ round, proc: p.label, key: k, late, res });
+        const c = { round, proc: p.label, inst: p.inst, key: k, late, rpcId: null };
+        const go = () => {
+          const r = p.call("stress_tool", { k });
+          c.rpcId = p.lastId;
+          return r;
+        };
+        c.res = late ? sleep(late).then(go) : go();
+        calls.push(c);
       }
     }
+    allCalls.push(...calls);
     counts.calls += calls.length;
     let killedThisRound = [];
     if (rand() < KILL_RATE) {
       const n = PROCS >= 6 && rand() < 0.3 ? 2 : 1;
       const victims = [...procs].sort(() => rand() - 0.5).slice(0, n);
-      const delay = Math.floor(rand() * 700);
+      const delay = inRange(KILL_MS, rand());
       killedThisRound = victims.map((v) => v.label);
       kills.push({ round, victims: killedThisRound, delay });
       setTimeout(() => victims.forEach((v) => v.kill()), delay);
@@ -321,8 +431,10 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
       if (c.kind === "other") others.push({ round, proc: calls[i].proc, key: calls[i].key, error: c.error });
     });
     scanWal(round, killedThisRound.length > 0);
+    await collectTraces(procs);
   }
   roundsEndAt = Date.now();
+  const roundsEndP = perfNow();
 
   // End: every authorization window has passed, then one fresh process reconciles everything left.
   for (const p of procs) if (!p.dead) p.kill();
@@ -338,6 +450,7 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   procs.push(finalProc);
   const status = await withTimeout(finalProc.call("foundry_wallet_status", { reconcile: true }), 120_000, "final reconcile");
   const statusSc = status.result?.structuredContent ?? {};
+  await collectTraces([finalProc]);
   const walEnd = scanWal(ROUNDS + 1, false);
   const unresolvedEnd = [...walEnd.values()].filter((r) => UNRESOLVED.has(r.state));
   const keyOfDigest = new Map();
@@ -440,6 +553,109 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   );
   const resolvedInRounds = [...leftovers.values()].filter((l) => l.resolvedBy === "a paid call").length;
   const resolvedAtEnd = [...leftovers.values()].filter((l) => l.resolvedBy === "final status").length;
+
+  // 5-7 (05z K8): judged by when each call STARTED (stress-preload.mjs 5), one clock for all processes.
+  const startOf = new Map(); // `${inst}:${rpcId}` -> { at, readStart, readDone }
+  const stamp = (e) => {
+    const k = `${e.inst}:${e.rpcId}`;
+    if (!startOf.has(k)) startOf.set(k, {});
+    return startOf.get(k);
+  };
+  for (const e of events) {
+    if (e.t === "start") stamp(e).at = e.at;
+    if (e.t === "arrivalRead") Object.assign(stamp(e), { readStart: e.readStart, readDone: e.readDone });
+  }
+  const startsReported = [...startOf.values()].filter((s) => s.at !== undefined).length;
+  const callStart = (c) => (c && c.rpcId !== null ? startOf.get(`${c.inst}:${c.rpcId}`) : undefined);
+  const callsByRoundKey = new Map();
+  for (const c of allCalls) {
+    const k = `${c.round}:${c.key}`;
+    if (!callsByRoundKey.has(k)) callsByRoundKey.set(k, []);
+    callsByRoundKey.get(k).push(c);
+  }
+  const callOfPayment = (p) => (callsByRoundKey.get(`${p.round}:${p.key}`) ?? []).find((c) => c.proc === p.proc);
+  // The first write that made an attempt settled, in the perf clock.
+  const settledP = new Map();
+  for (const e of events) if (e.t === "settled" && e.writeStartP !== undefined && !(settledP.get(e.attemptId)?.writeStartP <= e.writeStartP)) settledP.set(e.attemptId, e);
+  const settleOfPayment = (p) => {
+    const a = attemptOfNonce.get(p.nonce);
+    return a ? settledP.get(a.id) : undefined;
+  };
+  const sm = { startDoubles: [], startAmbiguous: [], startReadAfterSettle: 0, startGroupsOver1: [], maxPaidBeforeFirstSettle: 0, sameCallAtOnce: 0, sameCallAtOnceReadBefore: 0, groupsNoSettleSeen: 0, callsNoStart: 0 };
+  // Where a call stood to a settle write w: "before" (started before it and read before it), "overlap" (started
+  // before it, read while it was written), "readAfter" (started before it, read after it was synced), "after".
+  const standing = (s, w) => {
+    if (!(s.at < w.writeStartP)) return "after";
+    if (s.readDone === undefined || s.readDone < w.writeStartP) return "before";
+    if (s.readStart > w.writtenAtP) return "readAfter";
+    return "overlap";
+  };
+  for (const [rk, pays] of byRoundKey) {
+    const sorted = [...pays].sort((a, b) => a.recvAt - b.recvAt);
+    const w1 = settleOfPayment(sorted[0]);
+    const firstCall = callOfPayment(sorted[0]);
+    if (!w1) sm.groupsNoSettleSeen += 1;
+    else {
+      // 7: other calls of the same round and key that started before the first payment was settled.
+      for (const c of callsByRoundKey.get(rk) ?? []) {
+        if (c === firstCall) continue;
+        const s = callStart(c);
+        if (!s || s.at === undefined) {
+          if (c.rpcId !== null) sm.callsNoStart += 1;
+          continue;
+        }
+        const where = standing(s, w1);
+        if (where !== "after") sm.sameCallAtOnce += 1;
+        if (where === "before") sm.sameCallAtOnceReadBefore += 1;
+      }
+      // 6: payments of calls that started (and read) before the first settle.
+      const before = sorted.filter((p) => {
+        const s = callStart(callOfPayment(p));
+        return p === sorted[0] || (s?.at !== undefined && standing(s, w1) === "before");
+      });
+      sm.maxPaidBeforeFirstSettle = Math.max(sm.maxPaidBeforeFirstSettle, before.length);
+      if (before.length > 1) sm.startGroupsOver1.push({ roundKey: rk, payments: before.map((p) => ({ proc: p.proc, nonce: p.nonce.slice(0, 12) })) });
+    }
+    // 5: every later payment against every earlier one.
+    for (let j = 1; j < sorted.length; j++) {
+      const p2 = sorted[j];
+      const s2 = callStart(callOfPayment(p2));
+      for (let i = 0; i < j; i++) {
+        const p1 = sorted[i];
+        if (p1.nonce === p2.nonce) continue;
+        const w = settleOfPayment(p1);
+        if (!w || !s2 || s2.at === undefined) continue; // counted by check 1 / groupsNoSettleSeen / callsNoStart
+        const where = standing(s2, w);
+        const pair = { roundKey: rk, first: { proc: p1.proc, nonce: p1.nonce.slice(0, 12), settleWriteStart: w.writeStartP, settleWritten: w.writtenAtP, by: w.proc }, second: { proc: p2.proc, nonce: p2.nonce.slice(0, 12), start: s2.at, readStart: s2.readStart, readDone: s2.readDone } };
+        if (where === "before") sm.startDoubles.push(pair);
+        else if (where === "overlap") sm.startAmbiguous.push(pair);
+        else if (where === "readAfter") sm.startReadAfterSettle += 1;
+      }
+    }
+  }
+
+  // 8 (05z K8): the lock itself, from the traces.
+  const lockCheck = { twoHoldersAtOnce: [], passOverKill0Exists: 0, passOverLive: [], passOverKilledHolder: 0 };
+  if (TRACE) {
+    const byInst = new Map();
+    for (const h of traced.holds) {
+      if (!byInst.has(h.inst)) byInst.set(h.inst, { holds: [] });
+      byInst.get(h.inst).holds.push(h);
+    }
+    const insts = [...byInst.keys()];
+    for (let a = 0; a < insts.length; a++) for (let b = a + 1; b < insts.length; b++) lockCheck.twoHoldersAtOnce.push(...overlaps(byInst.get(insts[a]), byInst.get(insts[b])));
+    for (const j of traced.judges) {
+      if (!/^PASSED OVER WITHOUT A MARKER/.test(j.verdict) || j.kill !== "exists") continue;
+      lockCheck.passOverKill0Exists += 1;
+      // The holder: the child with that pid started before the judgement (pids can be reused).
+      const holder = children.filter((c) => c.pid === j.pid && c.startedAt <= j.t).pop();
+      const gone = holder ? Math.min(holder.killAt ?? Infinity, holder.exitAt ?? Infinity) : Infinity;
+      if (gone <= j.t) lockCheck.passOverKilledHolder += 1;
+      else lockCheck.passOverLive.push({ ...j, holder: holder ? `${holder.label}#${holder.inst}` : "not a child of this test", by: j.by });
+    }
+  }
+  const traceInstancesKilled = children.filter((c) => c.killAt !== null && c.killAt < roundsEndP).length;
+
   const summary = {
     procs: PROCS,
     keys: KEYS,
@@ -473,6 +689,22 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
     rpcCalls: st.rpcCalls,
   };
   console.log(`  stress summary: ${JSON.stringify(summary)}`);
+  const P = (s) => console.log(`P02STRESS ${s}`);
+  P(`mode=${MODE} procs=${PROCS} keys=${KEYS} rounds=${ROUNDS} seed=${SEED} hold=${HOLD.join("-")}ms late=${LATE}@${LATE_MS.join("-")}ms kill=${KILL_RATE}@${KILL_MS.join("-")}ms preloadDelays=${DELAYS ? 1 : 0} trace=${TRACE ? 1 : 0} seconds=${summary.seconds}`);
+  P(`calls=${counts.calls} payments=${st.paid.length} paid=${counts.paid} killed=${counts.killed} killRounds=${kills.length} processesKilled=${summary.processesKilled} outcomes=${JSON.stringify(counts)}`);
+  P(`by arrival (05r, check 1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
+  // startLiteral: every later payment whose call started before the earlier payment's settled write began, however
+  // its first read stood to that write (= startDoubles + startAmbiguous + startReadAfterSettle). Printed, not judged.
+  P(`by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startDoubles.length + sm.startAmbiguous.length + sm.startReadAfterSettle} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startAmbiguous=${sm.startAmbiguous.length} startReadAfterSettle=${sm.startReadAfterSettle} startsReported=${startsReported} callsNoStart=${sm.callsNoStart} groupsNoSettleSeen=${sm.groupsNoSettleSeen}`);
+  P(`same call at once: sameCallAtOnce=${sm.sameCallAtOnce} (of which read before the settle: ${sm.sameCallAtOnceReadBefore}) over ${byRoundKey.size} paid round-keys`);
+  P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
+  if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
+  else P(`lock trace: off (set P02_TRACE=1)`);
+  for (const d of sm.startDoubles.slice(0, 5)) P(`START-DOUBLE ${JSON.stringify(d)}`);
+  for (const g of sm.startGroupsOver1.slice(0, 5)) P(`START-GROUP-OVER-1 ${JSON.stringify(g)}`);
+  for (const d of sm.startAmbiguous.slice(0, 3)) P(`start-ambiguous ${JSON.stringify(d)}`);
+  for (const o of lockCheck.twoHoldersAtOnce.slice(0, 5)) P(`TWO-HOLDERS ${JSON.stringify(o)}`);
+  for (const j of lockCheck.passOverLive.slice(0, 5)) P(`PASS-OVER-LIVE ${JSON.stringify(j)}`);
   for (const d of doubles.slice(0, 5)) console.log(`  DOUBLE: ${JSON.stringify(d)}`);
   for (const d of crashRetryDoubles.slice(0, 5)) console.log(`  CRASH-RETRY DOUBLE: ${JSON.stringify(d)}`);
   for (const w of wrongResolution.slice(0, 5)) console.log(`  WRONG RESOLUTION: ${JSON.stringify(w)}`);
@@ -480,6 +712,14 @@ test(`P0-2 stress: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds,
   if (statusSc.walError) console.log(`  final status walError: ${statusSc.walError}`);
 
   assert.equal(doubles.length, 0, "a call was signed twice in one round");
+  assert.ok(startsReported > 0, "no call start was reported (stress-preload.mjs 5): the start-time checks saw nothing");
+  assert.equal(sm.startDoubles.length, 0, "a call that started before the first payment of its key was settled was signed too");
+  assert.equal(sm.startGroupsOver1.length, 0, "more than one payment among calls that all started before the first settle");
+  if (TRACE) {
+    assert.ok(traced.holds.length > 0, "the lock trace shows no hold at all");
+    assert.equal(lockCheck.twoHoldersAtOnce.length, 0, "two processes held the payment lock at once");
+    assert.equal(lockCheck.passOverLive.length, 0, "a live holder's ticket was passed over without its release marker");
+  }
   assert.equal(crashRetryDoubles.length, 0, "a call was paid again over a settled payment of a killed process");
   assert.equal(counts.other, 0, "an answer was neither a payment nor a known refusal");
   assert.equal(leftoversWithoutKill, 0, "an unresolved record was left in a round without a kill");

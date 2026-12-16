@@ -583,8 +583,19 @@ export class FoundryLocalMcpBridge {
               });
               const reconIso = new Date().toISOString();
               // A result that would land on a changed record is not written; the output keeps 0.4.6's fields.
+              let entry = { status: recon.status as string, safeToRetry: recon.safeToRetry, settled: recon.settled };
               if (recon.status === "CONFIRMED_NOT_SETTLED" && recon.safeToRetry) {
-                await writeIfUnchanged(u, { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: reconIso });
+                if (!(await writeIfUnchanged(u, { state: "RECONCILED_NOT_SETTLED", updatedAtUtc: reconIso }))) {
+                  // 05x 8-6 / 05z K10: another process changed the record meanwhile (it may have settled it), so
+                  // this proof is about the past: never "safe to retry". A record settled now is reported settled.
+                  const now = store.listAttemptsOfRequest
+                    ? (await store.listAttemptsOfRequest(u.requestDigest)).find((r) => r.attemptId === u.attemptId)
+                    : undefined;
+                  const settledNow = now?.state === "SETTLED_CONFIRMED" || now?.state === "RECONCILED_SETTLED";
+                  entry = settledNow
+                    ? { status: "SETTLED", safeToRetry: false, settled: true }
+                    : { ...entry, safeToRetry: false };
+                }
               } else if (recon.status === "SETTLED") {
                 const settledRec: PaymentAttemptRecord = {
                   ...u,
@@ -602,9 +613,9 @@ export class FoundryLocalMcpBridge {
               reconciledAttempts.push({
                 attemptId: u.attemptId,
                 targetUrl: u.targetUrl,
-                status: recon.status,
-                safeToRetry: recon.safeToRetry,
-                settled: recon.settled,
+                status: entry.status,
+                safeToRetry: entry.safeToRetry,
+                settled: entry.settled,
               });
             }
           }

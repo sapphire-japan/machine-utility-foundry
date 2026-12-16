@@ -13,7 +13,15 @@
 //     - {t:"settled", attemptId, state, writeStart, writtenAt}: when a patch that makes an attempt settled
 //       (its own SETTLED_CONFIRMED, or RECONCILED_SETTLED by any process's RPC check) was written and synced.
 //     With them a "double" is judged by what the call could see, not guessed from the server's times.
+//  5. (05z K8) Tells the test when each paid tool call STARTED and when its first WAL read was done, in the
+//     clock performance.timeOrigin + performance.now() (ms, comparable across processes on one host):
+//     - {t:"start", rpcId, name, key, at}: FoundryLocalMcpBridge.handleRemoteFoundryToolCall was entered (the
+//       call starts; 05z K3 takes the arrival copy right after this, before the unpaid request);
+//     - {t:"arrivalRead", rpcId, readStart, readDone}: the first WAL read (readRaw) made inside that call.
+//     The "settled" message also carries writeStartP / writtenAtP in the same clock.
+//  P02_STRESS_DELAYS=0 turns the holds of 2 and 3 off (natural timing); anything else keeps them (default).
 // Nothing is written to stdout.
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -23,8 +31,11 @@ const LOCAL = process.env.P02_LOCAL_ORIGIN;
 const LABEL = process.env.P02_PROC_LABEL ?? "?";
 const WAL = process.env.FOUNDRY_WAL_PATH;
 const DIST = process.env.P02_DIST;
+const DELAYS = process.env.P02_STRESS_DELAYS !== "0";
 const inner = globalThis.fetch;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const perfNow = () => performance.timeOrigin + performance.now();
+const callCtx = new AsyncLocalStorage();
 const realOf = (p) => {
   try {
     return fs.realpathSync.native(p);
@@ -39,7 +50,7 @@ globalThis.fetch = async (input, init) => {
   if (LOCAL && new URL(href).origin === new URL(LOCAL).origin && !(input instanceof Request)) {
     const headers = new Headers(init?.headers);
     headers.set("x-p02-proc", LABEL);
-    if (headers.has("payment-signature") && Math.random() < 1 / 3) await sleep(400);
+    if (DELAYS && headers.has("payment-signature") && Math.random() < 1 / 3) await sleep(400);
     return inner(input, { ...init, headers });
   }
   return inner(input, init);
@@ -61,14 +72,14 @@ if (WAL) {
       const text = typeof buf === "string" ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).toString("utf8");
       const m = /"op":"patch","attemptId":"([^"]+)","patch":\{[^}]*"state":"(SETTLED_CONFIRMED|RECONCILED_SETTLED)"/.exec(text);
       if (m && !settled) {
-        if (m[2] === "SETTLED_CONFIRMED" && Math.random() < 1 / 3) await sleep(500);
-        settled = { attemptId: m[1], state: m[2], writeStart: Date.now() };
+        if (DELAYS && m[2] === "SETTLED_CONFIRMED" && Math.random() < 1 / 3) await sleep(500);
+        settled = { attemptId: m[1], state: m[2], writeStart: Date.now(), writeStartP: perfNow() };
       }
       return origWrite(buf, ...rest);
     };
     handle.sync = async () => {
       const r = await origSync();
-      if (settled) process.send?.({ t: "settled", ...settled, writtenAt: Date.now() });
+      if (settled) process.send?.({ t: "settled", ...settled, writtenAt: Date.now(), writtenAtP: perfNow() });
       settled = null;
       return r;
     };
@@ -89,6 +100,30 @@ if (DIST) {
       const out = await orig.call(this, digest);
       if (outside) process.send?.({ t: "arrival", digest, readStart, readDone: Date.now() });
       return out;
+    };
+  }
+  // 5: the first WAL read inside a call (the arrival copy at HEAD: readArrival -> walView -> readRaw). The
+  // store's op queue runs it in the call's async context, so the call it belongs to is known.
+  if (proto && typeof proto.readRaw === "function") {
+    const origRead = proto.readRaw;
+    proto.readRaw = async function (...a) {
+      const ctx = callCtx.getStore();
+      if (!ctx || ctx.read) return origRead.apply(this, a);
+      ctx.read = true;
+      const readStart = perfNow();
+      const out = await origRead.apply(this, a);
+      process.send?.({ t: "arrivalRead", rpcId: ctx.id, readStart, readDone: perfNow() });
+      return out;
+    };
+  }
+  // 5: the call's start, before anything of the SDK's runs for it.
+  const bridge = (await import(pathToFileURL(join(DIST, "mcpStdioBridge.js")).href)).FoundryLocalMcpBridge?.prototype;
+  if (bridge && typeof bridge.handleRemoteFoundryToolCall === "function") {
+    const origCall = bridge.handleRemoteFoundryToolCall;
+    bridge.handleRemoteFoundryToolCall = function (id, name, args) {
+      const at = perfNow();
+      process.send?.({ t: "start", rpcId: id, name, key: args?.k, at });
+      return callCtx.run({ id, read: false }, () => origCall.call(this, id, name, args));
     };
   }
 }

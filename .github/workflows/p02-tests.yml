@@ -25,7 +25,7 @@ jobs:
   tests:
     name: tests (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 70
+    timeout-minutes: 110 # 05z K8: +2 steps (hold 0, pair)
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +67,17 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --seed "$(( ${{ strategy.job-index }} + 1 ))"
+      # 05z K8 (04-build-9 4, proposal 1): the same stress with the payee answering at once, so a late call's
+      # start and the first payment's settled write fall within a few ms of each other.
+      - name: Stress (05z K8) the same with the payee answering at once (--hold 0)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --hold 0 --seed "$(( ${{ strategy.job-index }} + 21 ))"
+      # 05z K8 (proposal 4): 2 processes, 1 key, 150 rounds, payee answers at once, late calls 1-80 ms, kills.
+      - name: Pair (05z K8) 2 real CLI processes x 1 call x 150 rounds, natural timing, late calls and SIGKILLs, one WAL
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 31 ))"
 
   natural-diagnostic:
     # 05v: the natural-timing repro (the same call to two real CLI processes at once) 200 times, with the
@@ -74,7 +85,7 @@ jobs:
     # evidence in the log (lines starting with P02EVIDENCE) and leaves its raw trace as an artifact.
     name: natural x200 with evidence (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 100 # 05z K8: +2 steps (stress and pair with the trace)
     strategy:
       fail-fast: false
       matrix:
@@ -109,6 +120,20 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --seed "$(( ${{ strategy.job-index }} + 11 ))"
+      # 05z K8 (proposal 2): the stress with the lock trace on. Fails on two holders at once or on a live holder's
+      # ticket passed over without its release marker (summary lines start with P02STRESS).
+      - name: Stress (05z K8) with the lock trace on, payee hold 0-300 ms
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          P02_TRACE: "1"
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --hold 0-300 --seed "$(( ${{ strategy.job-index }} + 41 ))"
+      - name: Pair (05z K8) 2 real CLI processes x 1 call x 150 rounds, natural timing, with the lock trace on
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          P02_TRACE: "1"
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 51 ))"
       - name: Evidence of rounds that signed twice (raw trace)
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

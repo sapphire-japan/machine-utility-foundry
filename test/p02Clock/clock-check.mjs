@@ -25,6 +25,26 @@ if (!dist || !dir || !["prepare", "check"].includes(phase)) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const wal = (name) => join(dir, `${name}.jsonl`);
 const STATE = join(dir, "state.json");
+const DIGEST = "clock-check-digest";
+/** A payment attempt record of DIGEST (shape as the SDK writes it). */
+function record(id) {
+  const now = new Date().toISOString();
+  return {
+    attemptId: id,
+    requestDigest: DIGEST,
+    targetUrl: "https://api.example.test/paid",
+    method: "POST",
+    authorizer: `0x${"12".repeat(20)}`,
+    payTo: `0x${"11".repeat(20)}`,
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    amountAtomic: "2000",
+    nonce: `0x${"ab".repeat(32)}`,
+    validBefore: String(Math.floor(Date.now() / 1000) + 300),
+    state: "SIGNED_IN_FLIGHT",
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+}
 
 function latestTicket(walPath) {
   const lockDir = `${walPath}.lock.d`;
@@ -63,7 +83,13 @@ if (phase === "prepare") {
   const exited = new Promise((r) => dead.once("exit", r));
   dead.kill("SIGKILL");
   await exited;
-  const state = { platform: process.platform, nowMs: Date.now(), livePid: live.pid, liveTicket: latestTicket(wal("live")), deadTicket: latestTicket(wal("dead")) };
+  // 05z K2: a paid call arrives (its view of the WAL is kept), then another process pays the same request and
+  // settles it, all before the clock moves.
+  const store = new (await import(pathToFileURL(join(dist, "index.js")).href)).FileWriteAheadPaymentStore(wal("compact"));
+  const arrival = await store.walView();
+  await store.recordSignedInFlight(record("paid-before-move"));
+  await store.updateAttemptState("paid-before-move", { state: "SETTLED_CONFIRMED", updatedAtUtc: new Date().toISOString() });
+  const state = { platform: process.platform, nowMs: Date.now(), livePid: live.pid, liveTicket: latestTicket(wal("live")), deadTicket: latestTicket(wal("dead")), arrival };
   writeFileSync(STATE, JSON.stringify(state));
   console.log(JSON.stringify({ phase, ...state }));
   process.exit(0);
@@ -101,6 +127,38 @@ try {
   out.dead = await tryLock(lockMod, wal("dead"), 3000);
   const deadOk = process.platform === "win32" ? ["ACQUIRED", "WAL_LOCK_HOLDER_UNVERIFIABLE"] : ["ACQUIRED"];
   if (!deadOk.includes(out.dead)) fail(`the DEAD holder: ${out.dead}`);
+
+  // 05z K2: the record settled before the move is 2 h old by the clock now. The first compaction must keep it
+  // (added since the last compaction), and the call that arrived before it was paid must not sign. After two
+  // more compactions it may be gone; that call must then be refused, never signed.
+  const { FileWriteAheadPaymentStore } = await import(pathToFileURL(join(dist, "index.js")).href);
+  const { runGuardedPaidSection } = await import(pathToFileURL(join(dist, "paidSection.js")).href);
+  const { createKeyedMutex } = await import(pathToFileURL(join(dist, "walStore.js")).href);
+  const store = new FileWriteAheadPaymentStore(wal("compact"));
+  const ids = async () => (await store.walView()).records.map((r) => r.attemptId);
+  const section = () =>
+    runGuardedPaidSection({
+      store,
+      digestMutex: createKeyedMutex(),
+      requestDigest: DIGEST,
+      settledRetryCooldownMs: 0,
+      arrival: state.arrival,
+      localCooldownGet: () => null,
+      localCooldownSet: () => {},
+      reconcile: () => null,
+      onBlocked: (b) => `BLOCKED_${b.kind}`,
+      signAndRecord: async () => "SIGNED",
+    }).catch((e) => e?.code ?? String(e));
+  await store.compact();
+  out.compactKept = (await ids()).includes("paid-before-move");
+  if (!out.compactKept) fail("the first compaction after +2 h dropped a record added since the last compaction");
+  out.callAfterOneCompaction = await section();
+  if (out.callAfterOneCompaction !== "BLOCKED_settledTogether") fail(`after one compaction: ${out.callAfterOneCompaction}`);
+  await store.compact();
+  await store.compact();
+  out.compactDroppedLater = !(await ids()).includes("paid-before-move");
+  out.callAfterThreeCompactions = await section();
+  if (out.callAfterThreeCompactions === "SIGNED") fail("after three compactions the call that arrived before the payment signed");
 } finally {
   try {
     process.kill(state.livePid, "SIGKILL");

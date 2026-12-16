@@ -363,9 +363,10 @@ describe("P0-2 stage 3 (k)(m): results of reconciliation are written only over a
     const sc = resp.result.structuredContent;
     expect(sc.walError).toBeUndefined();
     // The output keeps 0.4.6's fields only (no new field); what was written is checked in the WAL below.
-    expect(sc.reconciledAttempts.map((r) => [r.attemptId, r.status])).toEqual([
-      ["s1", "CONFIRMED_NOT_SETTLED"],
-      ["s2", "CONFIRMED_NOT_SETTLED"],
+    // 05z K10 (05x 8-6): s1 was settled by another process while it was reconciled: reported as it is now.
+    expect(sc.reconciledAttempts.map((r) => [r.attemptId, r.status, r.safeToRetry, r.settled])).toEqual([
+      ["s1", "SETTLED", false, true],
+      ["s2", "CONFIRMED_NOT_SETTLED", true, false],
     ]);
     expect(Object.keys(sc.reconciledAttempts[0]!).sort()).toEqual(["attemptId", "safeToRetry", "settled", "status", "targetUrl"]);
     const final = new Map<string, string>();
