@@ -78,6 +78,13 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 31 ))"
+      # 05ze decision 4 (05zd): real SIGKILLs at fixed points (f1a in the lock after the durable record, f1b right
+      # before the send, f2 after the payee has the payment), then a restarted and a live process call the same
+      # call at once; settlements counted on the fake chain: 0 in the window then exactly 1 (f1), exactly 1 (f2).
+      - name: Crash at fixed points (05ze decision 4) f1a / f1b / f2, restart + live process, exactly-once on the fake chain
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: node test/p02Repro/crash-exactly-once.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
 
   natural-diagnostic:
     # 05v: the natural-timing repro (the same call to two real CLI processes at once) 200 times, with the
