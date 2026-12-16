@@ -8,34 +8,64 @@
 //     released (the paid section has returned; the next thing the SDK does is the send).
 //  (f2, after the payee has the payment and before the answer, is done by the test itself: the payee does not
 //  answer and the test kills the process.)
+//  3. (05zj D) What the killed process was about to do, written synchronously to P02_CRASH_OUT right before it
+//     dies: f1b the signed request it was about to send (URL, body, PAYMENT-SIGNATURE); f1a the record it had just
+//     made durable (no request is built yet at f1a). And, in every process, the records of its FIRST read of the
+//     WAL (walView: the arrival copy of its first paid call) are sent to the test over IPC: what a restarted
+//     process reads back.
 // Nothing is written to stdout (it carries the MCP protocol).
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const AT = process.env.P02_CRASH_AT ?? "";
 const LABEL = process.env.P02_PROC_LABEL ?? "?";
 const DIST = process.env.P02_DIST;
+const OUT = process.env.P02_CRASH_OUT;
 const die = () => process.kill(process.pid, "SIGKILL");
-const isSigned = (init) => {
+const note = (o) => {
+  if (OUT) writeFileSync(OUT, JSON.stringify({ at: AT, label: LABEL, ...o }));
+};
+const signatureOf = (init) => {
   const h = new Headers(init?.headers);
-  return h.has("PAYMENT-SIGNATURE") || h.has("X-PAYMENT");
+  return h.get("PAYMENT-SIGNATURE") ?? h.get("X-PAYMENT");
 };
 
 const guardedFetch = globalThis.fetch; // preload.mjs's guard
 globalThis.fetch = async (input, init) => {
-  if (AT === "f1b" && isSigned(init)) die();
+  const sig = signatureOf(init);
+  if (AT === "f1b" && sig) {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    note({ aboutToSend: { url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : null, signature: sig } });
+    die();
+  }
   const headers = new Headers(init?.headers);
   headers.set("x-p02-proc", LABEL);
   return guardedFetch(input, { ...init, headers });
 };
 
-if (AT === "f1a" && DIST) {
+if (DIST) {
   const mod = await import(pathToFileURL(join(DIST, "walStore.js")).href);
   const proto = mod.FileWriteAheadPaymentStore?.prototype;
-  if (!proto || typeof proto.recordSignedInFlight !== "function") throw new Error("crash-preload: no recordSignedInFlight to hook");
-  const orig = proto.recordSignedInFlight;
-  proto.recordSignedInFlight = async function (...a) {
-    await orig.apply(this, a);
-    die();
-  };
+  if (AT === "f1a") {
+    if (!proto || typeof proto.recordSignedInFlight !== "function") throw new Error("crash-preload: no recordSignedInFlight to hook");
+    const orig = proto.recordSignedInFlight;
+    proto.recordSignedInFlight = async function (...a) {
+      await orig.apply(this, a);
+      note({ recorded: a[0] });
+      die();
+    };
+  }
+  if (proto && typeof proto.walView === "function") {
+    const origView = proto.walView;
+    let sent = false;
+    proto.walView = async function (...a) {
+      const view = await origView.apply(this, a);
+      if (!sent) {
+        sent = true;
+        process.send?.({ t: "firstWalView", label: LABEL, records: view.records });
+      }
+      return view;
+    };
+  }
 }

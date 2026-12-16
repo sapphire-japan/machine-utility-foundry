@@ -20,13 +20,27 @@ export function processView(label, events, self = null) {
   const placed = [];
   for (const e of events) {
     if (e.k === "place" && e.ok) placed.push({ name: e.name, t: e.t, released: null, takenBack: null });
-    if (e.k === "rel") for (const p of placed) if (e.name.startsWith(`${p.name}.`)) p.released = e.t;
+    // 05zj A: a hold ends when its release marker's write was CALLED (start), not when that write returned (t):
+    // the marker can be on disk, and the next ticket placed over it, before this process's write returns.
+    if (e.k === "rel") for (const p of placed) if (e.name.startsWith(`${p.name}.`)) Object.assign(p, { released: e.start ?? e.t, releaseReturned: e.t });
     if (e.k === "unlink") for (const p of placed) if (e.name === p.name && p.released === null) p.takenBack = e.t;
   }
   // A ticket counts as held only if this process entered the lock (lockIn) or wrote the WAL while it stood: the
   // SDK can place a ticket and give it up with a marker without ever taking the lock (walLock.ts:797-816).
   const usedIn = (p) => events.some((e) => (e.k === "lockIn" || e.k === "wal") && e.t >= p.t && e.t <= (p.released ?? Infinity));
-  for (const p of placed) if (p.takenBack === null && usedIn(p)) holds.push({ label, gen: Number(p.name.slice(2)), from: p.t, to: p.released ?? Infinity });
+  // lastWork: the last WAL write (synced) or the end of the locked function (lockOut) after the ticket was placed and
+  // before this process tries to place its next one, even AFTER its own release marker (review of 05zj A: a holder
+  // that releases early and goes on working must still count as holding). In a correct run all of it comes before
+  // the marker's write is called, so the hold ends there; otherwise it ends at the last work.
+  const nextPlace = (p) => events.find((e) => e.k === "place" && e.t > p.t)?.t ?? Infinity;
+  const lastWork = (p) => Math.max(-Infinity, ...events.filter((e) => (e.k === "wal" || e.k === "lockOut") && e.t >= p.t && e.t < nextPlace(p)).map((e) => e.t));
+  for (const p of placed) {
+    if (p.takenBack === null && usedIn(p)) {
+      const work = lastWork(p);
+      const end = p.released === null ? Infinity : Math.max(p.released, work);
+      holds.push({ label, gen: Number(p.name.slice(2)), from: p.t, to: end, toReturned: Math.max(p.releaseReturned ?? end, end), lastWork: work, workAfterRelease: p.released !== null && work > p.released });
+    }
+  }
   // Judgements: each read of another process's ticket, the liveness answers after it, and what came next.
   const judges = [];
   let lastDir = null;
@@ -55,15 +69,33 @@ export function processView(label, events, self = null) {
     else verdict = "read only (no liveness check after it)";
     judges.push({ t: e.t, ticket: e.name, inst: e.inst, pid: e.pid, lstart: e.lstart, kill: kill?.result, ps: ps ? { out: ps.out, err: ps.err, ms: ps.ms } : null, verdict });
   }
+  // 05zj A (review): for each hold, how this process judged the ticket just below its own before placing it. Clock-free
+  // evidence for an overlap: "released (its marker was in the folder)" means the earlier holder's marker was on disk
+  // before this ticket was placed, whatever the timestamps of two processes say.
+  for (const h of holds) {
+    const below = judges.filter((j) => j.ticket === `g-${h.gen - 1}` && j.t <= h.from).pop();
+    h.basis = below ? below.verdict : null;
+  }
   const lockDirs = [...new Set(by("place").filter((e) => e.ok && e.dir).map((e) => e.dir))];
   return { label, unpaid, arrival, lists, paidSend, insert, wal, holds, judges, lockDirs, lockEvents: events.filter((e) => /^lock/.test(e.k)), errors: by("lockErr") };
 }
 
-/** Two holders at once: a hold of one process that starts inside an unreleased hold of the other. */
-export function overlaps(a, b) {
+/**
+ * Two holders at once: a hold of one process that starts inside an unreleased hold of the other. A hold ends when
+ * its release marker's write was called (05zj A). With `end: "returned"`, when that write returned instead (the
+ * measure up to CI 4, kept to show how many of its overlaps were only that).
+ */
+export function overlaps(a, b, end = "start") {
   const out = [];
+  const to = (h) => (end === "returned" ? h.toReturned ?? h.to : h.to);
   for (const x of a.holds) for (const y of b.holds) {
-    if (x.from < y.to && y.from < x.to) out.push({ first: x.from <= y.from ? x : y, second: x.from <= y.from ? y : x });
+    if (x.from < to(y) && y.from < to(x)) {
+      const first = x.from <= y.from ? x : y;
+      const second = first === x ? y : x;
+      // workAfter: the first holder still wrote the WAL, or was still inside its locked function, after the
+      // second placed its ticket (the yardstick of 05zj A for a real overlap).
+      out.push({ first, second, overlapMs: +(Math.min(to(first), to(second)) - second.from).toFixed(3), workAfter: first.lastWork > second.from });
+    }
   }
   return out;
 }

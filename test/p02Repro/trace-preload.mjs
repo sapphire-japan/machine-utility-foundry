@@ -4,7 +4,7 @@
 // longer. Every hook calls the original at once and records what was asked and answered, in memory. The
 // repro asks for the record over IPC ({t:"trace-dump"}) between rounds; nothing is written to disk or stdout.
 //
-// Recorded (time = performance.timeOrigin + performance.now(), ms, comparable across processes on one host):
+// Recorded (time = process.hrtime in ms: host-wide monotonic, comparable across processes on one host; 05zj A):
 //  - list:     FileWriteAheadPaymentStore.listAttemptsOfRequest — inside or outside the payment lock (the one
 //              outside is the call's arrival copy, 05r J1) and the records it returned (id, state, nonce).
 //  - unres:    listUnresolved — the unresolved records it returned.
@@ -26,7 +26,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const now = () => performance.timeOrigin + performance.now();
+// 05zj A: the host-wide monotonic clock (ms); see stress-kill.repro.mjs (performance.timeOrigin differs per process).
+const now = () => Number(process.hrtime.bigint()) / 1e6;
 const events = [];
 const rec = (k, o) => events.push({ t: now(), k, ...o });
 const short = (s, n = 8) => (s === undefined || s === null ? s : String(s).slice(0, n));
@@ -133,9 +134,14 @@ wrap("link", async (orig, src, dst) => {
     throw e;
   }
 });
+// 05zj A: "start" is taken before the marker's write is called. The marker cannot exist on disk before that, so
+// no other process can pass over this ticket before it; and everything this process did in the lock (its WAL
+// writes are awaited) was done before it. The event's own t (the write returned) can come after another
+// process already saw the marker and placed the next ticket.
 wrap("writeFile", async (orig, p, data, opts) => {
+  const start = now();
   const out = await orig(p, data, opts);
-  if (isLockPath(p) && /\.rel$/.test(base(p))) rec("rel", { name: base(p) });
+  if (isLockPath(p) && /\.rel$/.test(base(p))) rec("rel", { name: base(p), start });
   return out;
 });
 wrap("unlink", async (orig, p) => {

@@ -21,6 +21,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -46,7 +47,8 @@ const withTimeout = (p, ms, what) => {
 // ---------- fake Foundry origin + payee + fake chain RPC (127.0.0.1 only) ----------
 function startFakes() {
   // blockTs: the fake chain's latest block time, pinned (seconds), or null for the real clock.
-  const st = { paid: [], settled: new Set(), blockTs: null, onPaid: null };
+  // requests: every tools/call the origin received (05zj D), with its path, raw body and payment signature.
+  const st = { paid: [], settled: new Set(), blockTs: null, onPaid: null, requests: [] };
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -72,6 +74,7 @@ function startFakes() {
       }
       if (body.method !== "tools/call") return json({ jsonrpc: "2.0", id: body.id ?? 1, result: { tools: [] } });
       const sigB64 = req.headers["payment-signature"];
+      st.requests.push({ proc: String(req.headers["x-p02-proc"] ?? "?"), path: req.url, method: req.method, body: raw, signature: sigB64 ?? null });
       if (!sigB64) {
         return json({ jsonrpc: "2.0", id: body.id ?? 1, result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: CHALLENGE_B64 } } });
       }
@@ -98,7 +101,7 @@ function startFakes() {
 }
 
 // ---------- a real `cli.js mcp` process ----------
-function startCli(label, { origin, walPath, crashAt = "" }) {
+function startCli(label, { origin, walPath, crashAt = "", crashOut = "" }) {
   const env = { ...process.env };
   delete env.MAX_PAYMENT_USD;
   delete env.SESSION_BUDGET_USD;
@@ -110,6 +113,7 @@ function startCli(label, { origin, walPath, crashAt = "" }) {
     P02_PROC_LABEL: label,
     P02_DIST: DIST,
     P02_CRASH_AT: crashAt,
+    P02_CRASH_OUT: crashOut,
     P02_PAUSE_COMPACT_RENAME: "0",
     P02_PAUSE_ARMED_APPEND: "0",
   });
@@ -138,11 +142,17 @@ function startCli(label, { origin, walPath, crashAt = "" }) {
   });
   child.stderr.on("data", (d) => (stderr += d));
   child.stdin.on("error", () => {});
-  child.on("message", () => {});
+  // 05zj D: the records of this process's first WAL read (crash-preload.mjs 3).
+  let gotView;
+  const firstView = new Promise((r) => (gotView = r));
+  child.on("message", (m) => {
+    if (m?.t === "firstWalView") gotView(m.records);
+  });
   let nextId = 1;
   const api = {
     label,
     exited,
+    firstView,
     get dead() {
       return dead;
     },
@@ -195,7 +205,31 @@ function outcome(msg) {
   if (/\(RECONCILED_SETTLED\), response was lost/.test(e)) return "reconciledSettled";
   return `other: ${e.slice(0, 200)}`;
 }
-const REFUSED_AFTER_SETTLE = new Set(["settledTogether", "cooldown", "reconciledSettled", "gone"]);
+// 05zj D: the digest of an MCP paid call, worked out here from the request itself, not with the SDK's code: SHA-256 of
+// "POST\n<url>\ntools/call\n<tool name>\n<arguments, keys sorted (RFC 8785 for these plain values)>" (the transient
+// JSON-RPC id is not part of it).
+const jcs = (v) =>
+  v === null || typeof v !== "object"
+    ? JSON.stringify(v)
+    : Array.isArray(v)
+      ? `[${v.map(jcs).join(",")}]`
+      : `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${jcs(v[k])}`).join(",")}}`;
+const digestOfRequest = (url, body) => {
+  const msg = JSON.parse(body);
+  return createHash("sha256").update(`POST\n${url}\ntools/call\n${msg.params.name}\n${jcs(msg.params.arguments)}`).digest("hex");
+};
+const nonceOfSignature = (b64) => JSON.parse(Buffer.from(String(b64), "base64").toString("utf8"))?.payload?.authorization?.nonce;
+// What the restarted process read back from the WAL for the killed call: the one SIGNED_IN_FLIGHT record of its first
+// read must name the killed call's request (digest, character for character) and its signed payment (nonce).
+async function checkReadBack(at, x2, expected) {
+  const records = await withTimeout(x2.firstView, 30_000, `${x2.label}'s first WAL read`);
+  const left = records.filter((r) => r.state === "SIGNED_IN_FLIGHT");
+  P(`${at} readBack digest=${left[0]?.requestDigest} expected=${expected.digest} nonce=${left[0]?.nonce} expected=${expected.nonce} (from ${expected.from})`);
+  assert.equal(left.length, 1, `${at}: the restarted process did not read back exactly one SIGNED_IN_FLIGHT record`);
+  assert.equal(left[0].requestDigest, expected.digest, `${at}: the record read back does not name the killed call's request (requestDigest)`);
+  assert.equal(left[0].nonce, expected.nonce, `${at}: the record read back does not carry the signed payment's nonce`);
+}
+const REFUSED_AFTER_SETTLE =new Set(["settledTogether", "cooldown", "reconciledSettled", "gone"]);
 const P = (s) => console.log(`P02CRASH ${s}`);
 
 async function setup(t) {
@@ -206,17 +240,19 @@ async function setup(t) {
     for (const p of procs) if (!p.dead) p.kill();
     await fakes.close();
   });
+  const crashOut = join(dirname(walPath), "crash-out.json");
   const start = async (label, crashAt) => {
-    const p = await startReady(label, { origin: fakes.origin, walPath, crashAt });
+    const p = await startReady(label, { origin: fakes.origin, walPath, crashAt, crashOut: crashAt ? crashOut : "" });
     procs.push(p);
     return p;
   };
-  return { fakes, st: fakes.st, walPath, start };
+  const crashNote = () => JSON.parse(readFileSync(crashOut, "utf8"));
+  return { fakes, st: fakes.st, walPath, start, crashNote };
 }
 
 for (const at of ["f1a", "f1b"]) {
   test(`P0-2 crash ${at}: killed ${at === "f1a" ? "inside the lock right after the record is durable" : "after the lock, right before the send"} -> 0 settlements while the window is open, then exactly 1`, { timeout: 180_000 }, async (t) => {
-    const { st, walPath, start } = await setup(t);
+    const { fakes, st, walPath, start, crashNote } = await setup(t);
     const x = await start("X", at);
     const first = await withTimeout(x.call({ k: 1 }), 30_000, "X's call");
     const exit = await withTimeout(x.exited, 10_000, "X's exit");
@@ -240,6 +276,18 @@ for (const at of ["f1a", "f1b"]) {
     const inWindow = await withTimeout(Promise.all([x2.call({ k: 1 }), y.call({ k: 1 })]), 60_000, "calls in the window");
     const inWindowOut = inWindow.map(outcome);
     P(`${at} exit=${JSON.stringify(exit)} inWindow=${JSON.stringify(inWindowOut)} settlements=${st.paid.length}`);
+    // 05zj D: the restarted process read back the killed call's request and payment. f1b: the signed request X was
+    // about to send. f1a: no request was built yet; its digest from X's own unpaid request of that call (as the origin
+    // received it), its nonce from the record X had just made durable (what X signed).
+    const note = crashNote();
+    if (at === "f1b") {
+      const s = note.aboutToSend;
+      await checkReadBack(at, x2, { digest: digestOfRequest(s.url, s.body), nonce: nonceOfSignature(s.signature), from: "the signed request X was about to send" });
+    } else {
+      const unpaid = st.requests.find((r) => r.proc === "X" && !r.signature);
+      assert.ok(unpaid, "the origin got no unpaid request from X");
+      await checkReadBack(at, x2, { digest: digestOfRequest(`${fakes.origin}${unpaid.path}`, unpaid.body), nonce: note.recorded.nonce, from: "X's unpaid request; the nonce X recorded" });
+    }
     assert.equal(st.paid.length, 0, "a payment was signed and settled while the killed call's authorization could still settle");
     assert.deepEqual(inWindowOut, ["unresolved", "unresolved"], "a call in the window was not refused as unresolved");
 
@@ -260,7 +308,7 @@ for (const at of ["f1a", "f1b"]) {
 }
 
 test("P0-2 crash f2: the payee has the payment, the process is killed before the answer -> exactly 1 settlement; the restarted and the live process both refuse", { timeout: 180_000 }, async (t) => {
-  const { st, walPath, start } = await setup(t);
+  const { fakes, st, walPath, start } = await setup(t);
   const x = await start("X");
   st.onPaid = (proc) => {
     if (proc !== "X") return "answer";
@@ -278,6 +326,10 @@ test("P0-2 crash f2: the payee has the payment, the process is killed before the
   const x2 = await start("X2");
   const y = await start("Y");
   const once = (await withTimeout(Promise.all([x2.call({ k: 2 }), y.call({ k: 2 })]), 60_000, "first calls")).map(outcome);
+  // 05zj D: the restarted process read back the request X sent and the payment the payee received.
+  const sent = st.requests.find((r) => r.proc === "X" && r.signature);
+  assert.ok(sent, "the origin got no signed request from X");
+  await checkReadBack("f2", x2, { digest: digestOfRequest(`${fakes.origin}${sent.path}`, sent.body), nonce: nonceOfSignature(sent.signature), from: "the signed request the payee received from X" });
   const twice = (await withTimeout(Promise.all([x2.call({ k: 2 }), y.call({ k: 2 })]), 60_000, "second calls")).map(outcome);
   const states = walRecords(walPath).map((r) => r.state);
   P(`f2 first=${JSON.stringify(once)} second=${JSON.stringify(twice)} settlements=${st.paid.length} walStates=${JSON.stringify(states)}`);

@@ -57,6 +57,10 @@ jobs:
         run: npm run typecheck
       - name: All repository tests (vitest)
         run: npx vitest run
+      # 05zj A: the lock trace's overlap judgement on made-up traces (a release seen before its write returned is
+      # not two holders; a holder that still works after the next ticket is).
+      - name: Lock-trace overlap judgement self-test (05zj A)
+        run: node test/p02Repro/evidence-selftest.mjs
       - name: Reproduction of GHSA-c6hv (two real CLI processes, one WAL)
         run: node test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       # 05v: these run even when the step before failed (the job still fails), so one failure hides nothing.

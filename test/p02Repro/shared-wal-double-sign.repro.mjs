@@ -35,7 +35,9 @@ const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
 const TRACE = process.env.P02_TRACE === "1";
 const TRACE_PRELOAD = pathToFileURL(join(HERE, "trace-preload.mjs")).href;
 const NATURAL_ROUNDS = Number(process.env.P02_NATURAL_ROUNDS ?? 20);
-const perfNow = () => performance.timeOrigin + performance.now();
+// 05zj A: the host-wide monotonic clock (ms). performance.timeOrigin is fixed per process at start and was
+// measured 5-11 ms apart between processes on one Windows host (04-build-12 1.3); hrtime is one clock for all.
+const perfNow = () => Number(process.hrtime.bigint()) / 1e6;
 const THROWAWAY_KEY = "0x" + "88".repeat(32);
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"; // official Base USDC (what the bridge requires)
 const FAKE_PAYEE = "0x" + "55".repeat(20);

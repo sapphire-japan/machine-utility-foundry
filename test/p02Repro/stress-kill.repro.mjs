@@ -39,7 +39,7 @@
 //                                     holds, late calls 1-80 ms, kill rate 0.3 at 0-60 ms (the natural-timing repro
 //                                     run with this tool's kills and late calls). Any option above still overrides.
 // Measured by call START (each process reports when a paid tool call started and when its first WAL read was
-// done, stress-preload.mjs 5; one clock, performance.timeOrigin + performance.now()). S = the time the earlier
+// done, stress-preload.mjs 5; one clock, process.hrtime: host-wide monotonic, 05zj A). S = the time the earlier
 // payment of the same round and key was first written settled in the WAL (writeStart of that write).
 //  5. startDoubles = 0: two payments (distinct nonces) of the same round and key where the later call STARTED
 //     before S of the earlier one and its first WAL read was done before S (so it could not have seen the settle).
@@ -105,7 +105,9 @@ const MODE = PAIR ? "pair" : "stress";
 const PRELOAD = pathToFileURL(join(HERE, "preload.mjs")).href;
 const STRESS_PRELOAD = pathToFileURL(join(HERE, "stress-preload.mjs")).href;
 const TRACE_PRELOAD = pathToFileURL(join(HERE, "trace-preload.mjs")).href;
-const perfNow = () => performance.timeOrigin + performance.now();
+// 05zj A: the host-wide monotonic clock (ms). performance.timeOrigin is fixed per process at start and was
+// measured 5-11 ms apart between processes on one Windows host (04-build-12 1.3); hrtime is one clock for all.
+const perfNow = () => Number(process.hrtime.bigint()) / 1e6;
 const THROWAWAY_KEY = "0x" + "88".repeat(32);
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const FAKE_PAYEE = "0x" + "55".repeat(20);
@@ -648,7 +650,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   }
 
   // 8 (05z K8): the lock itself, from the traces.
-  const lockCheck = { twoHoldersAtOnce: [], passOverKill0Exists: 0, passOverLive: [], passOverKilledHolder: 0 };
+  // twoHoldersAtOnce: holds overlapping when a hold ends where its release marker's write was called (05zj A).
+  // onReturn: the same with the end where that write returned (the measure up to CI 4), printed, not judged.
+  const lockCheck = { twoHoldersAtOnce: [], onReturn: [], passOverKill0Exists: 0, passOverLive: [], passOverKilledHolder: 0 };
   if (TRACE) {
     const byInst = new Map();
     for (const h of traced.holds) {
@@ -656,7 +660,12 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       byInst.get(h.inst).holds.push(h);
     }
     const insts = [...byInst.keys()];
-    for (let a = 0; a < insts.length; a++) for (let b = a + 1; b < insts.length; b++) lockCheck.twoHoldersAtOnce.push(...overlaps(byInst.get(insts[a]), byInst.get(insts[b])));
+    for (let a = 0; a < insts.length; a++) {
+      for (let b = a + 1; b < insts.length; b++) {
+        lockCheck.twoHoldersAtOnce.push(...overlaps(byInst.get(insts[a]), byInst.get(insts[b])));
+        lockCheck.onReturn.push(...overlaps(byInst.get(insts[a]), byInst.get(insts[b]), "returned"));
+      }
+    }
     for (const j of traced.judges) {
       if (!/^PASSED OVER WITHOUT A MARKER/.test(j.verdict) || j.kill !== "exists") continue;
       lockCheck.passOverKill0Exists += 1;
@@ -711,6 +720,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   P(`by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startDoubles.length + sm.startAmbiguous.length + sm.startReadAfterSettle} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startAmbiguous=${sm.startAmbiguous.length} startReadAfterSettle=${sm.startReadAfterSettle} startsReported=${startsReported} callsNoStart=${sm.callsNoStart} groupsNoSettleSeen=${sm.groupsNoSettleSeen}`);
   P(`same call at once: sameCallAtOnce=${sm.sameCallAtOnce} (of which read before the settle: ${sm.sameCallAtOnceReadBefore}) over ${byRoundKey.size} paid round-keys`);
   P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
+  if (TRACE) P(`lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} onReturnWorkAfter=${lockCheck.onReturn.filter((o) => o.workAfter).length} onReturnMs=${JSON.stringify(lockCheck.onReturn.slice(0, 20).map((o) => o.overlapMs))} basis=${JSON.stringify([...lockCheck.twoHoldersAtOnce, ...lockCheck.onReturn].slice(0, 20).map((o) => o.second.basis?.split(" ")[0] ?? null))} (basis: how the later holder judged the ticket below before placing; "released" = the marker was on disk first; hold end = release marker write called, or the holder's last WAL write or lockOut if later (workAfterRelease); onReturn = that write returned, printed only)`);
   if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
   else P(`lock trace: off (set P02_TRACE=1)`);
   // 05ze decision 2: every startLiteral item is printed with its gap; one whose gap is wider than its read fails.
@@ -728,23 +738,32 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   for (const o of others.slice(0, 5)) console.log(`  OTHER ERROR: ${JSON.stringify(o)}`);
   if (statusSc.walError) console.log(`  final status walError: ${statusSc.walError}`);
 
-  assert.equal(doubles.length, 0, "a call was signed twice in one round");
-  assert.ok(startsReported > 0, "no call start was reported (stress-preload.mjs 5): the start-time checks saw nothing");
-  assert.equal(sm.startDoubles.length, 0, "a call that started before the first payment of its key was settled was signed too");
-  assert.equal(sm.startGroupsOver1.length, 0, "more than one payment among calls that all started before the first settle");
-  assert.equal(literalWide.length, 0, "a call that started before the first settle was paid though its first read ended more than one read's width after the settle write began (05ze decision 2)");
+  // 05zj C: every check is judged and every failure printed (one failing check used to hide the ones after it, as
+  // decision 2's literalWide hid the lock checks in CI 4); the test then fails on the list.
+  const failed = [];
+  const check = (ok, what) => {
+    if (!ok) failed.push(what);
+  };
+  check(doubles.length === 0, `a call was signed twice in one round (doubles=${doubles.length})`);
+  check(startsReported > 0, "no call start was reported (stress-preload.mjs 5): the start-time checks saw nothing");
+  check(sm.startDoubles.length === 0, `a call that started before the first payment of its key was settled was signed too (startDoubles=${sm.startDoubles.length})`);
+  check(sm.startGroupsOver1.length === 0, `more than one payment among calls that all started before the first settle (startGroupsOver1=${sm.startGroupsOver1.length})`);
+  check(literalWide.length === 0, `a call that started before the first settle was paid though its first read ended more than one read's width after the settle write began (05ze decision 2; literalWide=${literalWide.length})`);
   if (TRACE) {
-    assert.ok(traced.holds.length > 0, "the lock trace shows no hold at all");
-    assert.equal(lockCheck.twoHoldersAtOnce.length, 0, "two processes held the payment lock at once");
-    assert.equal(lockCheck.passOverLive.length, 0, "a live holder's ticket was passed over without its release marker");
+    check(traced.holds.length > 0, "the lock trace shows no hold at all");
+    check(lockCheck.twoHoldersAtOnce.length === 0, `two processes held the payment lock at once (twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length})`);
+    check(lockCheck.passOverLive.length === 0, `a live holder's ticket was passed over without its release marker (passOverLive=${lockCheck.passOverLive.length})`);
+    check(traced.holds.every((h) => !h.workAfterRelease), `a holder wrote the WAL or was still in its locked function after its own release marker (workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length})`);
   }
-  assert.equal(crashRetryDoubles.length, 0, "a call was paid again over a settled payment of a killed process");
-  assert.equal(counts.other, 0, "an answer was neither a payment nor a known refusal");
-  assert.equal(leftoversWithoutKill, 0, "an unresolved record was left in a round without a kill");
-  assert.equal(unresolvedEnd.length, 0, "unresolved records remain after the final reconcile");
-  assert.equal(statusSc.walError, undefined);
-  assert.equal(wrongResolution.length, 0, "a leftover was reconciled to the wrong state");
-  assert.ok(counts.paid > 0, "nothing was paid");
-  if (KILL_RATE > 0 && ROUNDS >= 3) assert.ok(kills.length > 0, "no process was killed");
-  if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) assert.ok(midSend > 0, "no call arrived while another of its request was in flight");
+  check(crashRetryDoubles.length === 0, `a call was paid again over a settled payment of a killed process (crashRetryDoubles=${crashRetryDoubles.length})`);
+  check(counts.other === 0, `an answer was neither a payment nor a known refusal (other=${counts.other})`);
+  check(leftoversWithoutKill === 0, `an unresolved record was left in a round without a kill (${leftoversWithoutKill})`);
+  check(unresolvedEnd.length === 0, `unresolved records remain after the final reconcile (${unresolvedEnd.length})`);
+  check(statusSc.walError === undefined, `final status walError: ${statusSc.walError}`);
+  check(wrongResolution.length === 0, `a leftover was reconciled to the wrong state (${wrongResolution.length})`);
+  check(counts.paid > 0, "nothing was paid");
+  if (KILL_RATE > 0 && ROUNDS >= 3) check(kills.length > 0, "no process was killed");
+  if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) check(midSend > 0, "no call arrived while another of its request was in flight");
+  P(`failed checks: ${failed.length}${failed.length ? ` -> ${JSON.stringify(failed)}` : ""}`);
+  assert.deepEqual(failed, [], `failed checks: ${failed.join("; ")}`);
 });

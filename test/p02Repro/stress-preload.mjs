@@ -14,7 +14,7 @@
 //       (its own SETTLED_CONFIRMED, or RECONCILED_SETTLED by any process's RPC check) was written and synced.
 //     With them a "double" is judged by what the call could see, not guessed from the server's times.
 //  5. (05z K8) Tells the test when each paid tool call STARTED and when its first WAL read was done, in the
-//     clock performance.timeOrigin + performance.now() (ms, comparable across processes on one host):
+//     clock process.hrtime (ms; host-wide monotonic, comparable across processes on one host; 05zj A):
 //     - {t:"start", rpcId, name, key, at}: FoundryLocalMcpBridge.handleRemoteFoundryToolCall was entered (the
 //       call starts; 05z K3 takes the arrival copy right after this, before the unpaid request);
 //     - {t:"arrivalRead", rpcId, readStart, readDone}: the first WAL read (readRaw) made inside that call.
@@ -34,7 +34,9 @@ const DIST = process.env.P02_DIST;
 const DELAYS = process.env.P02_STRESS_DELAYS !== "0";
 const inner = globalThis.fetch;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const perfNow = () => performance.timeOrigin + performance.now();
+// 05zj A: the host-wide monotonic clock (ms). performance.timeOrigin is fixed per process at start and was
+// measured 5-11 ms apart between processes on one Windows host (04-build-12 1.3); hrtime is one clock for all.
+const perfNow = () => Number(process.hrtime.bigint()) / 1e6;
 const callCtx = new AsyncLocalStorage();
 const realOf = (p) => {
   try {
