@@ -35,7 +35,7 @@ jobs:
   light:
     name: light (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 65 # 05zzk: +2 steps (damaged WAL, the pair on three paths)
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +84,16 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: node test/p02Repro/crash-exactly-once.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      # 05zzk §2/§6: a damaged WAL line: the three paid paths sign nothing (WAL_UNREADABLE), free calls are answered.
+      - name: Damaged WAL, one real CLI process, the three paid paths and two free calls (05zzk)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: node test/p02Repro/unreadable-wal.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      # 05zzk §6: the pair with the three paid paths mixed (remote tool, safe_x402_request, the Oracle's paid check).
+      - name: Pair (05zzk) the three paid paths, 3 keys x 60 rounds
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --keys 3 --rounds 60 --paths remote,safe,oracle --seed "$(( ${{ strategy.job-index }} + 61 ))"
 
   # The heavy jobs (tests, natural-diagnostic, clock): a push to a preview branch, or by hand. Never on main or its
   # pull requests (05zzd).
@@ -91,7 +101,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}
     name: tests (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 110 # 05z K8: +2 steps (hold 0, pair)
+    timeout-minutes: 140 # 05z K8: +2 steps (hold 0, pair); 05zzk: +2 (three paths, damaged WAL)
     strategy:
       fail-fast: false
       matrix:
@@ -148,6 +158,15 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 31 ))"
+      # 05zzk §6: the stress with the three paid paths mixed, and the damaged WAL on one real process.
+      - name: Stress (05zzk) the three paid paths mixed (remote tool, safe_x402_request, the Oracle's paid check)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 9 --rounds 30 --kill 0.6 --late 0.5 --paths remote,safe,oracle --seed "$(( ${{ strategy.job-index }} + 71 ))"
+      - name: Damaged WAL, one real CLI process, the three paid paths and two free calls (05zzk)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: node test/p02Repro/unreadable-wal.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       # 05ze decision 4 (05zd): real SIGKILLs at fixed points (f1a in the lock after the durable record, f1b right
       # before the send, f2 after the payee has the payment), then a restarted and a live process call the same
       # call at once; settlements counted on the fake chain: 0 in the window then exactly 1 (f1), exactly 1 (f2).

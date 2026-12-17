@@ -9,7 +9,7 @@ import {
 } from "./evmSigner.js";
 import { readArrival, runGuardedPaidSection } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
-import { getPaymentAttemptForResponse, createSafeX402Fetch } from "./safeFetch.js";
+import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
 import {
@@ -645,6 +645,11 @@ export class FoundryLocalMcpBridge {
   }
 
   private async handleSafeX402RequestTool(args: Record<string, unknown>) {
+    // 05zzk P1/§5: what the WAL holds when this call starts, taken here once, before the DNS check is awaited (an
+    // attempt of the same call that another process adds after this is one that ran together with this call). The
+    // safe fetch below uses this copy and does not read again. Its read is issued in this tick and settled to a
+    // value (never a rejection) before anything else is awaited (05zzk §2: no promise left behind).
+    const arrival = await readArrival(this.attemptStore);
     if (!this.privateKeyHex || !this.walletAddress) {
       return this.buildMissingWalletError();
     }
@@ -732,7 +737,7 @@ export class FoundryLocalMcpBridge {
         ? Math.min(args.skipOracleForMicroUsdBelow, maxPerCallUsdNum)
         : 0;
 
-    const safeFetch = createSafeX402Fetch({
+    const safeFetch = createSafeX402FetchWithArrival({
       rawFetch: meteredRawFetch,
       foundryOrigin: this.foundryOrigin,
       trustedFoundryOrigins: this.trustedFoundryOrigins,
@@ -745,7 +750,7 @@ export class FoundryLocalMcpBridge {
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
       maxOracleFeeUsd: maxPerCallUsdNum,
       paidProbeThresholdUsd: skipBelowUsd,
-    });
+    }, arrival);
 
     const hasBody = args.body !== undefined && args.body !== null;
     const method =

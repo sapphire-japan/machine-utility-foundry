@@ -19,6 +19,13 @@
 //     sign. A call whose read overlaps that write is counted as "ambiguous", not judged. For a build that does not
 //     report arrivals (0.4.6, 9180caa), the server's answer to its unpaid request stands for the arrival (earlier
 //     than the real arrival, so a stricter test).
+//     05zzk M1: the arrival is the call's first WAL read as stress-preload.mjs 5 reports it (the old mark, a read of
+//     listAttemptsOfRequest, was no longer made), and every time is in one clock: the processes' hrtime, in which
+//     the payee takes its receipt too (it compared two processes' Date.now before, up to 8.6 ms apart on Windows).
+//  1c. (05zzk M1/§3, no clock) copyDoubles = 0: two payments (distinct nonces) of the same round and key on the
+//     fake chain where neither call's arrival copy (the text its arrival read returned) held the other's payment
+//     as settled. copyMissing = 0: every payment's call reported its arrival copy (fail-closed). A call that
+//     arrived mid-send is one whose arrival copy held an attempt of its request in flight.
 //  2. crash-retry doubles = 0: a payment of a key while an earlier payment of that key, whose process was
 //     killed and which settled on chain, was still unresolved in the WAL, or within 115 s of its
 //     reconciliation as RECONCILED_SETTLED (the CLI's cooldown is 120 s).
@@ -35,6 +42,8 @@
 //   --late-ms <min>-<max>             delay of a late call, ms (default 100-1300)
 //   --kill-ms <min>-<max>             delay of a kill after the round starts, ms (default 0-700)
 //   --delays 0|1                      stress-preload.mjs holds (signed send 400 ms, SETTLED write 500 ms; default 1)
+//   --paths remote,safe,oracle        the paid paths (05zzk §6), key k by the (k mod n)-th: the bridge's remote tool
+//                                     (default), safe_x402_request without and with the Oracle's paid check
 //   --pair                            the PAIR mode: 2 processes, 1 key, 150 rounds, payee answers at once, no preload
 //                                     holds, late calls 1-80 ms, kill rate 0.3 at 0-60 ms (the natural-timing repro
 //                                     run with this tool's kills and late calls). Any option above still overrides.
@@ -68,6 +77,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { overlaps, viewsByInstance } from "./evidence.mjs";
+import { PAYEE_HOST, fakeJwks, fakeVerdict } from "./fake-oracle.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -101,6 +111,11 @@ const LATE_MS = range("late-ms", PAIR ? [1, 80] : [100, 1300]);
 const KILL_MS = range("kill-ms", PAIR ? [0, 60] : [0, 700]);
 const DELAYS = opt("delays", PAIR ? 0 : 1) !== 0;
 const TRACE = process.env.P02_TRACE === "1";
+// 05zzk §6: the paid paths the calls take, key k by PATHS[k % PATHS.length]: "remote" (the bridge's remote Foundry
+// tool, as before), "safe" (the MCP tool safe_x402_request to a paid external target, the Oracle skipped), "oracle"
+// (the same with the Oracle's paid check first: the Oracle's fee is a paid call of its own, judged as key "o<k>").
+const PATHS = (optStr("paths") ?? "remote").split(",");
+if (!PATHS.length || PATHS.some((p) => !["remote", "safe", "oracle"].includes(p))) throw new Error(`--paths takes remote,safe,oracle, got "${optStr("paths")}"`);
 const MODE = PAIR ? "pair" : "stress";
 // 05zx: the provisional limit E of entryLag (call start -> arrival readFile issued), printed only; its value and
 // whether it judges anything are decided after outside bundle 2.
@@ -123,6 +138,12 @@ const CHALLENGE_B64 = Buffer.from(
     accepts: [{ scheme: "exact", network: "eip155:8453", asset: USDC, payTo: FAKE_PAYEE, amount: "500", maxTimeoutSeconds: 30 }],
   }),
 ).toString("base64");
+const ORACLE_CHALLENGE_B64 = Buffer.from(
+  JSON.stringify({
+    x402Version: 2,
+    accepts: [{ scheme: "exact", network: "eip155:8453", asset: USDC, payTo: "0x" + "22".repeat(20), amount: "1000", maxTimeoutSeconds: 30 }],
+  }),
+).toString("base64");
 const COOLDOWN_CHECK_MS = 115_000; // the CLI's cooldown is 120 s; 5 s of slack for clocks and scheduling
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -142,6 +163,25 @@ const rand = rng(SEED);
 // ---------- fake Foundry origin + payee + fake RPC (127.0.0.1 only) ----------
 function startFakes() {
   const st = { round: 0, unpaid: [], paid: [], settled: new Map(), pending: 0, rpcCalls: 0 };
+  let origin = "";
+  // A payment the payee received ("settled on chain"); answered after the payee's hold. `recvAtP`: the host-wide
+  // hrtime clock (05zzk M1: the clock check 1 now uses, the one the processes report in).
+  const receive = (key, callKey, sub, proc, sigB64, answerWith) => {
+    const sig = JSON.parse(Buffer.from(String(sigB64), "base64").toString("utf8"));
+    const nonce = String(sig?.payload?.authorization?.nonce ?? "").toLowerCase();
+    const rec = { round: st.round, proc, key, callKey, sub, nonce, recvAt: Date.now(), recvAtP: perfNow(), respAt: null };
+    st.paid.push(rec);
+    st.settled.set(nonce, rec);
+    st.pending += 1;
+    const answer = () => {
+      rec.respAt = Date.now();
+      st.pending -= 1;
+      answerWith();
+    };
+    // --hold 0: the payee answers at once (as in the natural-timing repro).
+    if (HOLD[1] === 0) answer();
+    else setTimeout(answer, inRange(HOLD, Math.random()));
+  };
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -166,34 +206,41 @@ function startFakes() {
         }
         return json({ jsonrpc: "2.0", id: body.id ?? 1, result: "0x" + "0".repeat(64) });
       }
-      if (body.method !== "tools/call") return json({ jsonrpc: "2.0", id: body.id ?? 1, result: { tools: [] } });
       const proc = String(req.headers["x-p02-proc"] ?? "?");
-      const key = body.params?.arguments?.k;
       const sigB64 = req.headers["payment-signature"];
+      // 05zzk §6: the Oracle (its JWKS, its paid check) and the external payee of safe_x402_request.
+      const path = new URL(req.url, "http://p02").pathname;
+      if (path === "/.well-known/jwks.json") return void fakeJwks().then(json);
+      const isOracle = path === "/v1/oracle/x402-counterparty";
+      if (isOracle || path.startsWith("/payee/")) {
+        const target = isOracle ? String(body.targetUrl ?? "") : `https://${PAYEE_HOST}${req.url.slice("/payee".length)}`;
+        const callKey = Number(new URL(target).searchParams.get("k"));
+        const key = isOracle ? `o${callKey}` : callKey;
+        if (!sigB64) {
+          st.unpaid.push({ round: st.round, proc, key, at: Date.now(), atP: perfNow() });
+          res.statusCode = 402;
+          res.setHeader("PAYMENT-REQUIRED", isOracle ? ORACLE_CHALLENGE_B64 : CHALLENGE_B64);
+          return json({});
+        }
+        return receive(key, callKey, isOracle ? "oracle" : "safe", proc, sigB64, () =>
+          isOracle ? void fakeVerdict(origin, target, FAKE_PAYEE, "500").then(json) : json({ ok: true, k: callKey }),
+        );
+      }
+      if (body.method !== "tools/call") return json({ jsonrpc: "2.0", id: body.id ?? 1, result: { tools: [] } });
+      const key = body.params?.arguments?.k;
       if (!sigB64) {
-        st.unpaid.push({ round: st.round, proc, key, at: Date.now() });
+        st.unpaid.push({ round: st.round, proc, key, at: Date.now(), atP: perfNow() });
         return json({ jsonrpc: "2.0", id: body.id ?? 1, result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: CHALLENGE_B64 } } });
       }
-      const sig = JSON.parse(Buffer.from(String(sigB64), "base64").toString("utf8"));
-      const nonce = String(sig?.payload?.authorization?.nonce ?? "").toLowerCase();
-      const rec = { round: st.round, proc, key, nonce, recvAt: Date.now(), respAt: null };
-      st.paid.push(rec);
-      st.settled.set(nonce, rec);
-      st.pending += 1;
-      const answer = () => {
-        rec.respAt = Date.now();
-        st.pending -= 1;
-        json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
-      };
-      // --hold 0: the payee answers at once (as in the natural-timing repro).
-      if (HOLD[1] === 0) answer();
-      else setTimeout(answer, inRange(HOLD, Math.random()));
+      receive(key, key, "remote", proc, sigB64, () =>
+        json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } }),
+      );
     });
   });
   return new Promise((resolve) =>
     server.listen(0, "127.0.0.1", () =>
       resolve({
-        origin: `http://127.0.0.1:${server.address().port}`,
+        origin: (origin = `http://127.0.0.1:${server.address().port}`),
         st,
         async idle() {
           while (st.pending > 0) await sleep(20);
@@ -344,7 +391,9 @@ function classify(msg, code) {
   const e = String(sc.error ?? "");
   if (code && LOCK_REFUSAL_CODES.has(code)) return { kind: "lockRefused", code };
   let m;
-  if ((m = /unresolved attempt (\S+) /.exec(e))) return { kind: "unresolved", id: m[1] };
+  // safe_x402_request returns its refusals as results (no code reaches the test): sorted by text; its texts are
+  // the SDK's (safeFetch.ts onBlocked), the bridge's remote tool has its own for the same blocks.
+  if ((m = /unresolved (?:signed )?attempt (\S+) /.exec(e))) return { kind: "unresolved", id: m[1] };
   if (/in flight when this call arrived and is no longer in the WAL/.test(e)) return { kind: "gone" };
   if (/while this call was waiting/.test(e)) return { kind: "settledTogether" };
   if (/automatic retry paused during cooldown/.test(e)) return { kind: "cooldown" };
@@ -352,11 +401,12 @@ function classify(msg, code) {
   if (/payment lock/i.test(e)) return { kind: "lockRefused", code: "WAL_LOCK_BUSY?" };
   if (/could not be read when this call started/.test(e)) return { kind: "lockRefused", code: "WAL_LOCK_BUSY?" };
   if (/payment WAL could not be read or written while this call checked it/.test(e)) return { kind: "lockRefused", code: "WAL_UNREADABLE?" };
+  if (/No copy of the WAL was taken when this call started/.test(e)) return { kind: "lockRefused", code: "WAL_LOCK_BUSY?" };
   if (/no payment is signed until/.test(e)) return { kind: "orphanPause" };
   return { kind: "other", error: e.slice(0, 300) };
 }
 
-test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, payee hold ${HOLD.join("-")} ms, late calls ${LATE} (${LATE_MS.join("-")} ms), kills ${KILL_RATE}${TRACE ? ", lock trace on" : ""} -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
+test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds, payee hold ${HOLD.join("-")} ms, late calls ${LATE} (${LATE_MS.join("-")} ms), kills ${KILL_RATE}, paths ${PATHS.join(",")}${TRACE ? ", lock trace on" : ""} -> no call signed twice`, { timeout: 30 * 60_000 }, async (t) => {
   const fakes = await startFakes();
   const st = fakes.st;
   const dir = mkdtempSync(join(tmpdir(), "p02stress-"));
@@ -427,9 +477,13 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
         // 05r: some calls arrive while others of the same key are being sent or settled.
         const late = rand() < LATE ? inRange(LATE_MS, rand()) : 0;
         if (late) counts.late += 1;
-        const c = { round, proc: p.label, inst: p.inst, key: k, late, rpcId: null };
+        const path = PATHS[k % PATHS.length];
+        const c = { round, proc: p.label, inst: p.inst, key: k, path, late, rpcId: null };
         const go = () => {
-          const r = p.call("stress_tool", { k });
+          const r =
+            path === "remote"
+              ? p.call("stress_tool", { k })
+              : p.call("safe_x402_request", { url: `https://${PAYEE_HOST}/paid?k=${k}`, method: "POST", body: { k }, skipOracleForMicroUsdBelow: path === "oracle" ? 0 : 1 });
           c.rpcId = p.lastId;
           return r;
         };
@@ -526,35 +580,74 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     byRoundKey.get(k).push(p);
   }
   const attemptOfNonce = new Map([...seen].map(([id, s]) => [s.nonce, { id, ...s }]));
-  // The first write that made each attempt settled in the WAL, by whichever process wrote it: from then on a
-  // newly arriving call sees it settled and is a new call (05r J1).
-  const settledEv = new Map();
-  for (const e of events) if (e.t === "settled" && !(settledEv.get(e.attemptId)?.writeStart <= e.writeStart)) settledEv.set(e.attemptId, e);
-  const arrivals = events.filter((e) => e.t === "arrival");
-  const arrivalMode = arrivals.length > 0 ? "reported arrival" : "402 answer (no arrival reported by this build)";
-  // Calls that arrived while an attempt of the same request was in flight: its record already written, its
-  // settlement not yet (05q 1). Every one of them must end without a payment of its own (check 1).
-  const midSend = arrivals.filter((e) =>
-    [...seen].some(([id, s]) => {
-      const w = settledEv.get(id);
-      return s.digest === e.digest && s.createdAt <= e.readStart && w && e.readDone < w.writeStart;
-    }),
-  ).length;
+  // The arrival copy of every call (stress-preload.mjs 5: the first WAL read issued inside the call, and what that
+  // copy held), by `${inst}:${rpcId}`; the Oracle's own arrival inside safe_x402_request apart (stress-preload 8).
+  const startOf = new Map(); // `${inst}:${rpcId}` -> { at, readStart, readDone, first, ok, settled: Set, inFlight: Set }
+  const oracleArrivalOf = new Map(); // the same, for the Oracle's paid call of that tool call
+  const stamp = (e) => {
+    const k = `${e.inst}:${e.rpcId}`;
+    if (!startOf.has(k)) startOf.set(k, {});
+    return startOf.get(k);
+  };
+  const copyOf = (e) => ({ readStart: e.readStart, readDone: e.readDone, ok: e.ok !== false && Array.isArray(e.settledNoncesSeen), settled: new Set(e.settledNoncesSeen ?? []), inFlight: new Set(e.inFlightNoncesSeen ?? []) });
+  for (const e of events) {
+    if (e.t === "start" && e.at !== undefined) stamp(e).at = e.at; // before 05zx
+    if (e.t === "startAt") stamp(e).at = e.at; // 05zx: taken after the "start" send, right before the call
+    if (e.t === "arrivalRead" && e.sub === "oracle") oracleArrivalOf.set(`${e.inst}:${e.rpcId}`, { at: e.readStart, first: false, ...copyOf(e) });
+    else if (e.t === "arrivalRead") Object.assign(stamp(e), { first: e.first === true, ...copyOf(e), ...(e.at !== undefined ? { at: e.at } : {}) });
+  }
+  const arrivalsReported = [...startOf.values()].filter((s) => s.readDone !== undefined).length + oracleArrivalOf.size;
+  const callsByRoundKey = new Map();
+  for (const c of allCalls) {
+    const k = `${c.round}:${c.key}`;
+    if (!callsByRoundKey.has(k)) callsByRoundKey.set(k, []);
+    callsByRoundKey.get(k).push(c);
+  }
+  // The call a payment belongs to (an Oracle fee belongs to the tool call of the key it checked), and its arrival.
+  const callOfPayment = (p) => (callsByRoundKey.get(`${p.round}:${p.callKey ?? p.key}`) ?? []).find((c) => c.proc === p.proc);
+  const arrivalOfPayment = (p) => {
+    const c = callOfPayment(p);
+    if (!c || c.rpcId === null) return undefined;
+    const k = `${c.inst}:${c.rpcId}`;
+    return p.sub === "oracle" ? oracleArrivalOf.get(k) : startOf.get(k);
+  };
+  // The first write that made an attempt settled, in the hrtime clock (05zzk M1: one clock, the processes').
+  const settledP = new Map();
+  for (const e of events) if (e.t === "settled" && e.writeStartP !== undefined && !(settledP.get(e.attemptId)?.writeStartP <= e.writeStartP)) settledP.set(e.attemptId, e);
+  const settleOfPayment = (p) => {
+    const a = attemptOfNonce.get(p.nonce);
+    return a ? settledP.get(a.id) : undefined;
+  };
+  const arrivalMode = arrivalsReported > 0 ? "reported arrival (hrtime)" : "402 answer (no arrival reported by this build)";
+  // The key of every attempt seen in the WAL (by its payment, else by its request's).
+  const keyOfNonce = new Map([...seen.values()].map((s) => [s.nonce, st.settled.get(s.nonce)?.key ?? keyOfDigest.get(s.digest)]));
+  // 05zzk M1: calls whose arrival copy held an attempt of the same request in flight (its record written, its
+  // settlement not): calls that arrived mid-send. Every one of them must end without a payment of its own.
+  let midSend = 0;
+  for (const c of allCalls) {
+    if (c.rpcId === null) continue;
+    const k = `${c.inst}:${c.rpcId}`;
+    for (const [a, key] of [[startOf.get(k), c.key], [oracleArrivalOf.get(k), `o${c.key}`]]) {
+      if (a?.inFlight && [...a.inFlight].some((n) => keyOfNonce.get(n) === key)) midSend += 1;
+    }
+  }
+  // 1 (05r J1, 05zzk M1: kept, in one clock: the processes' hrtime, which the payee's receipt is taken in too):
+  // the later call's arrival read was done before the earlier payment's first settled write began.
   let byLeftover = 0;
   let settledUnseen = 0;
   for (const pays of byRoundKey.values()) {
-    pays.sort((a, b) => a.recvAt - b.recvAt);
+    pays.sort((a, b) => a.recvAtP - b.recvAtP);
     for (let j = 1; j < pays.length; j++) {
       const p2 = pays[j];
-      const a2 = attemptOfNonce.get(p2.nonce);
-      const arr = arrivals.filter((e) => e.proc === p2.proc && a2 && e.digest === a2.digest && e.readDone <= p2.recvAt).pop();
-      const u2 = st.unpaid.filter((u) => u.round === p2.round && u.proc === p2.proc && u.key === p2.key && u.at <= p2.recvAt).pop();
-      const from = arr ? arr.readStart : u2?.at; // when its view of the WAL may start
-      const to = arr ? arr.readDone : u2?.at; // when it is complete
+      const arr0 = arrivalOfPayment(p2);
+      const arr = arr0?.readDone !== undefined && arr0.readDone <= p2.recvAtP ? arr0 : undefined;
+      const u2 = st.unpaid.filter((u) => u.round === p2.round && u.proc === p2.proc && u.key === p2.key && u.atP <= p2.recvAtP).pop();
+      const from = arr ? arr.readStart : u2?.atP; // when its view of the WAL may start
+      const to = arr ? arr.readDone : u2?.atP; // when it is complete
       for (let i = 0; i < j; i++) {
         const p1 = pays[i];
         const a1 = attemptOfNonce.get(p1.nonce);
-        const s1 = a1 ? settledEv.get(a1.id) : undefined;
+        const s1 = a1 ? settledP.get(a1.id) : undefined;
         if (!s1) {
           // p1 never wrote SETTLED_CONFIRMED itself: a leftover of a killed process (judged by check 2), or a
           // write whose report was lost with a kill.
@@ -562,9 +655,30 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
           else settledUnseen += 1;
           continue;
         }
-        const pair = { round: p1.round, key: p1.key, first: p1, second: p2, arrival: arr ?? null, unpaidAt: u2?.at ?? null, settledWrite: s1 };
-        if (from === undefined || to < s1.writeStart) doubles.push(pair);
-        else if (from < s1.writtenAt) ambiguous.push(pair);
+        const pair = { round: p1.round, key: p1.key, first: p1, second: p2, arrival: arr ?? null, unpaidAtP: u2?.atP ?? null, settledWrite: s1 };
+        if (from === undefined || to < s1.writeStartP) doubles.push(pair);
+        else if (from < s1.writtenAtP) ambiguous.push(pair);
+      }
+    }
+  }
+  // 1c (05zzk M1/§3, no clock): two payments (distinct nonces) of the same round and key on the fake chain, where
+  // neither call's arrival copy held the other's payment as settled: neither saw the other paid, so the two ran as
+  // one call and it was paid twice. A payment whose call reported no arrival copy fails too (fail-closed).
+  const copyCheck = { pairs: 0, sawOtherSettled: 0, doubles: [], noCopy: [] };
+  for (const pays of byRoundKey.values()) {
+    for (const p of pays) {
+      const a = arrivalOfPayment(p);
+      if (!a || !a.ok) copyCheck.noCopy.push({ round: p.round, key: p.key, proc: p.proc, sub: p.sub, nonce: p.nonce.slice(0, 12), arrival: a ? "read failed" : "none" });
+    }
+    for (let j = 1; j < pays.length; j++) {
+      for (let i = 0; i < j; i++) {
+        const [p1, p2] = [pays[i], pays[j]];
+        if (p1.nonce === p2.nonce) continue;
+        const [a1, a2] = [arrivalOfPayment(p1), arrivalOfPayment(p2)];
+        if (!a1?.ok || !a2?.ok) continue; // counted in noCopy
+        copyCheck.pairs += 1;
+        if (a2.settled.has(p1.nonce) || a1.settled.has(p2.nonce)) copyCheck.sawOtherSettled += 1;
+        else copyCheck.doubles.push({ round: p1.round, key: p1.key, first: { proc: p1.proc, sub: p1.sub, nonce: p1.nonce.slice(0, 12) }, second: { proc: p2.proc, sub: p2.sub, nonce: p2.nonce.slice(0, 12) }, firstCopy: { settled: a1.settled.size, inFlight: a1.inFlight.size }, secondCopy: { settled: a2.settled.size, inFlight: a2.inFlight.size } });
       }
     }
   }
@@ -587,34 +701,11 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const resolvedInRounds = [...leftovers.values()].filter((l) => l.resolvedBy === "a paid call").length;
   const resolvedAtEnd = [...leftovers.values()].filter((l) => l.resolvedBy === "final status").length;
 
-  // 5-7 (05z K8): judged by when each call STARTED (stress-preload.mjs 5), one clock for all processes.
-  const startOf = new Map(); // `${inst}:${rpcId}` -> { at, readStart, readDone }
-  const stamp = (e) => {
-    const k = `${e.inst}:${e.rpcId}`;
-    if (!startOf.has(k)) startOf.set(k, {});
-    return startOf.get(k);
-  };
-  for (const e of events) {
-    if (e.t === "start" && e.at !== undefined) stamp(e).at = e.at; // before 05zx
-    if (e.t === "startAt") stamp(e).at = e.at; // 05zx: taken after the "start" send, right before the call
-    if (e.t === "arrivalRead") Object.assign(stamp(e), { readStart: e.readStart, readDone: e.readDone, first: e.first === true, ...(e.at !== undefined ? { at: e.at } : {}) });
-  }
+  // 5-7 (05z K8): judged by when each call STARTED (stress-preload.mjs 5), one clock for all processes. An Oracle
+  // fee is a call of its own: its start is its arrival read.
   const startsReported = [...startOf.values()].filter((s) => s.at !== undefined).length;
   const callStart = (c) => (c && c.rpcId !== null ? startOf.get(`${c.inst}:${c.rpcId}`) : undefined);
-  const callsByRoundKey = new Map();
-  for (const c of allCalls) {
-    const k = `${c.round}:${c.key}`;
-    if (!callsByRoundKey.has(k)) callsByRoundKey.set(k, []);
-    callsByRoundKey.get(k).push(c);
-  }
-  const callOfPayment = (p) => (callsByRoundKey.get(`${p.round}:${p.key}`) ?? []).find((c) => c.proc === p.proc);
-  // The first write that made an attempt settled, in the perf clock.
-  const settledP = new Map();
-  for (const e of events) if (e.t === "settled" && e.writeStartP !== undefined && !(settledP.get(e.attemptId)?.writeStartP <= e.writeStartP)) settledP.set(e.attemptId, e);
-  const settleOfPayment = (p) => {
-    const a = attemptOfNonce.get(p.nonce);
-    return a ? settledP.get(a.id) : undefined;
-  };
+  const startOfPayment = (p) => arrivalOfPayment(p);
   const sm = { startDoubles: [], startAmbiguous: [], startReadAfterSettle: 0, startLiteral: [], startGroupsOver1: [], maxPaidBeforeFirstSettle: 0, sameCallAtOnce: 0, sameCallAtOnceReadBefore: 0, groupsNoSettleSeen: 0, callsNoStart: 0 };
   // Where a call stood to a settle write w: "before" (started before it and read before it), "overlap" (started
   // before it, read while it was written), "readAfter" (started before it, read after it was synced), "after".
@@ -644,7 +735,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       }
       // 6: payments of calls that started (and read) before the first settle.
       const before = sorted.filter((p) => {
-        const s = callStart(callOfPayment(p));
+        const s = startOfPayment(p);
         return p === sorted[0] || (s?.at !== undefined && standing(s, w1) === "before");
       });
       sm.maxPaidBeforeFirstSettle = Math.max(sm.maxPaidBeforeFirstSettle, before.length);
@@ -653,7 +744,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     // 5: every later payment against every earlier one.
     for (let j = 1; j < sorted.length; j++) {
       const p2 = sorted[j];
-      const s2 = callStart(callOfPayment(p2));
+      const s2 = startOfPayment(p2);
       for (let i = 0; i < j; i++) {
         const p1 = sorted[i];
         if (p1.nonce === p2.nonce) continue;
@@ -740,8 +831,14 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     unresolvedAtEnd: unresolvedEnd.length,
     statusUnresolvedCount: statusSc.unresolvedOutcomeUnknownCount ?? null,
     doubleCheckBy: arrivalMode,
-    arrivalsReported: arrivals.length,
-    settledWritesReported: settledEv.size,
+    arrivalsReported,
+    settledWritesReported: settledP.size,
+    copyPairs: copyCheck.pairs,
+    copySawOtherSettled: copyCheck.sawOtherSettled,
+    copyDoubles: copyCheck.doubles.length,
+    copyMissing: copyCheck.noCopy.length,
+    paths: PATHS.join(","),
+    paymentsBySub: st.paid.reduce((a, p) => ((a[p.sub] = (a[p.sub] ?? 0) + 1), a), {}),
     laterPaymentsOverLeftover: byLeftover,
     laterPaymentsOverUnreportedSettle: settledUnseen,
     arrivalsMidSend: midSend,
@@ -753,9 +850,12 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   };
   console.log(`  stress summary: ${JSON.stringify(summary)}`);
   const P = (s) => console.log(`P02STRESS ${s}`);
-  P(`mode=${MODE} procs=${PROCS} keys=${KEYS} rounds=${ROUNDS} seed=${SEED} hold=${HOLD.join("-")}ms late=${LATE}@${LATE_MS.join("-")}ms kill=${KILL_RATE}@${KILL_MS.join("-")}ms preloadDelays=${DELAYS ? 1 : 0} trace=${TRACE ? 1 : 0} seconds=${summary.seconds}`);
+  P(`mode=${MODE} procs=${PROCS} keys=${KEYS} rounds=${ROUNDS} seed=${SEED} hold=${HOLD.join("-")}ms late=${LATE}@${LATE_MS.join("-")}ms kill=${KILL_RATE}@${KILL_MS.join("-")}ms preloadDelays=${DELAYS ? 1 : 0} trace=${TRACE ? 1 : 0} paths=${PATHS.join(",")} seconds=${summary.seconds}`);
   P(`calls=${counts.calls} payments=${st.paid.length} paid=${counts.paid} killed=${counts.killed} killRounds=${kills.length} processesKilled=${summary.processesKilled} outcomes=${JSON.stringify(counts)}`);
-  P(`by arrival (05r, check 1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
+  P(`by arrival copy (05zzk M1, check 1c, no clock): copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} pairs=${copyCheck.pairs} sawOtherSettled=${copyCheck.sawOtherSettled} paths=${PATHS.join(",")} paymentsBySub=${JSON.stringify(summary.paymentsBySub)}`);
+  P(`by arrival (05r, check 1, hrtime since 05zzk M1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsReported=${arrivalsReported} arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
+  for (const d of copyCheck.doubles.slice(0, 5)) P(`COPY-DOUBLE ${JSON.stringify(d)}`);
+  for (const d of copyCheck.noCopy.slice(0, 5)) P(`COPY-MISSING ${JSON.stringify(d)}`);
   // startLiteral: every later payment whose call started before the earlier payment's settled write began, however
   // its first read stood to that write (= startDoubles + startAmbiguous + startReadAfterSettle). Printed, not judged.
   P(`by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startDoubles.length + sm.startAmbiguous.length + sm.startReadAfterSettle} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startAmbiguous=${sm.startAmbiguous.length} startReadAfterSettle=${sm.startReadAfterSettle} startsReported=${startsReported} callsNoStart=${sm.callsNoStart} groupsNoSettleSeen=${sm.groupsNoSettleSeen}`);
@@ -806,12 +906,12 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   // payee's times are moved to it by the settle write's two clocks), and the second call's own start and first read.
   if (TRACE) {
     for (const d of doubles.slice(0, 3)) {
-      const off = d.settledWrite.writeStartP - d.settledWrite.writeStart;
-      const lo = (d.unpaidAt ?? d.second.recvAt) + off - 400;
-      const hi = d.second.recvAt + off + 100;
+      // 05zzk M1: every time here is in the one hrtime clock (the payee's receipt too).
+      const lo = (d.unpaidAtP ?? d.second.recvAtP) - 400;
+      const hi = d.second.recvAtP + 100;
       const c2 = callOfPayment(d.second);
       const s2 = callStart(c2);
-      console.log(`  DOUBLE-EVIDENCE second call ${JSON.stringify({ call: c2 ? { proc: c2.proc, inst: c2.inst, rpcId: c2.rpcId, late: c2.late } : null, start: s2 ?? null, settleWriteP: [d.settledWrite.writeStartP, d.settledWrite.writtenAtP], unpaidAtP: d.unpaidAt === null ? null : d.unpaidAt + off, paid1AtP: d.first.recvAt + off, paid2AtP: d.second.recvAt + off })}`);
+      console.log(`  DOUBLE-EVIDENCE second call ${JSON.stringify({ call: c2 ? { proc: c2.proc, inst: c2.inst, rpcId: c2.rpcId, late: c2.late } : null, start: s2 ?? null, settleWriteP: [d.settledWrite.writeStartP, d.settledWrite.writtenAtP], unpaidAtP: d.unpaidAtP, paid1AtP: d.first.recvAtP, paid2AtP: d.second.recvAtP })}`);
       const rows = [];
       for (const r of traced.raw) for (const e of r.events) if (e.t >= lo && e.t <= hi) rows.push([e.t, r.label, e]);
       rows.sort((a, b) => a[0] - b[0]);
@@ -850,10 +950,15 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   check(wrongResolution.length === 0, `a leftover was reconciled to the wrong state (${wrongResolution.length})`);
   check(counts.paid > 0, "nothing was paid");
   if (KILL_RATE > 0 && ROUNDS >= 3) check(kills.length > 0, "no process was killed");
-  if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) check(midSend > 0, "no call arrived while another of its request was in flight");
+  if (LATE > 0 && ROUNDS >= 3 && arrivalsReported > 0) check(midSend > 0, "no call's arrival copy held an attempt of its request in flight (no call arrived mid-send)");
+  // 05zzk M1/§3: the clock-free net.
+  check(copyCheck.doubles.length === 0, `two payments of one call where neither call's arrival copy held the other as settled (copyDoubles=${copyCheck.doubles.length})`);
+  check(copyCheck.noCopy.length === 0, `a payment on the chain whose call reported no arrival copy (copyMissing=${copyCheck.noCopy.length})`);
+  for (const p of PATHS) check(st.paid.some((x) => x.sub === (p === "oracle" ? "oracle" : p)), `no payment on the ${p} path`);
   P(`failed checks: ${failed.length}${failed.length ? ` -> ${JSON.stringify(failed)}` : ""}`);
   // 05zm E: the key numbers as one GitHub ::notice (only on GitHub Actions); a failure adds one ::error at exit.
   notice(`stress-kill ${MODE} seed=${SEED}${TRACE ? " trace" : ""} ${failed.length ? "FAILED" : "passed"}`, [
+    `paths=${PATHS.join(",")} copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} copyPairs=${copyCheck.pairs} (05zzk M1, no clock)`,
     `calls=${counts.calls} payments=${st.paid.length} doubles=${doubles.length} crashRetryDoubles=${crashRetryDoubles.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`,
     `by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startLiteral.length} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startsReported=${startsReported}`,
     TRACE

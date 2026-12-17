@@ -206,7 +206,45 @@ interface Mods {
 let modsPromise: Promise<Mods> | null = null;
 /** The modules once loaded (05zx B1: read without waiting by `holdsNoWalLockNow`). */
 let modsLoaded: Mods | null = null;
+
+/** `process.getBuiltinModule` (Node 20.16+, 22.3+), or null where the runtime has none (05zzk P2). */
+export function builtinModuleGetter(): ((id: string) => unknown) | null {
+  try {
+    const p = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+    return typeof p?.getBuiltinModule === "function" ? (id: string) => p.getBuiltinModule!(id) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 05zzk P2: loads this module's Node modules synchronously where the runtime can (`process.getBuiltinModule`), so
+ * that the lock store (als) exists in the same tick as a store is made. One set of modules per process: an import
+ * started before keeps (and returns) the same set. Returns whether they are loaded now.
+ */
+export function loadWalLockModulesNow(): boolean {
+  if (modsLoaded) return true;
+  const get = builtinModuleGetter();
+  if (!get) return false;
+  try {
+    const ah = get("node:async_hooks") as AsyncHooksMod;
+    modsLoaded = {
+      fs: get("node:fs/promises") as FsMod,
+      path: get("node:path") as PathMod,
+      os: get("node:os") as OsMod,
+      net: get("node:net") as NetMod,
+      cp: get("node:child_process") as CpMod,
+      als: new ah.AsyncLocalStorage<ReadonlyMap<string, WalLockContext>>(),
+    };
+    modsPromise ??= Promise.resolve(modsLoaded);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function loadMods(): Promise<Mods> {
+  if (!modsPromise && loadWalLockModulesNow()) return modsPromise!;
   if (!modsPromise) {
     modsPromise = (async () => {
       const imp = (spec: string) => import(spec) as Promise<unknown>;
@@ -218,6 +256,8 @@ function loadMods(): Promise<Mods> {
         imp("node:child_process"),
         imp("node:async_hooks"),
       ]);
+      // One lock store (als) per process: if the modules were loaded synchronously meanwhile, those are kept.
+      if (modsLoaded) return modsLoaded;
       const AsyncLocalStorage = (ah as AsyncHooksMod).AsyncLocalStorage;
       modsLoaded = {
         fs: fs as FsMod,
@@ -1179,9 +1219,31 @@ export function preloadWalLock(): Promise<void> {
  * modules are not loaded yet (nothing is known then): the caller takes the path that waits (`currentWalLock`).
  */
 export function holdsNoWalLockNow(): boolean {
+  if (!modsLoaded) loadWalLockModulesNow();
   if (!modsLoaded) return false;
   const held = modsLoaded.als.getStore();
   return !held || held.size === 0;
+}
+
+/**
+ * 05zzk P2: whether the current async call chain holds the payment lock of the WAL at `absWalPath`, known without
+ * waiting: false (it holds no lock of that WAL), true (it holds it), or null (not known now: the modules are not
+ * loaded, or the WAL's real path cannot be read). A lock of ANOTHER WAL held by the chain does not make it null:
+ * the locks held are compared by the absolute path, then by `realOf(absWalPath)` (the WAL's real path, read
+ * synchronously; undefined when the file does not exist, which no held lock can be about, since taking the lock
+ * creates the file).
+ */
+export function holdsLockOfNow(absWalPath: string, realOf: () => string | undefined | null): boolean | null {
+  if (!modsLoaded) loadWalLockModulesNow();
+  if (!modsLoaded) return null;
+  const held = modsLoaded.als.getStore();
+  if (!held || held.size === 0) return false;
+  for (const ctx of held.values()) if (ctx.walPath === absWalPath) return true;
+  const real = realOf();
+  if (real === null) return null;
+  if (real === undefined) return false;
+  for (const ctx of held.values()) if (ctx.realWalPath === real) return true;
+  return false;
 }
 
 /**

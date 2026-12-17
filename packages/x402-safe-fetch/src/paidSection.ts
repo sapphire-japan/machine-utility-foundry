@@ -29,9 +29,10 @@ export interface GuardedPaidSectionParams<T> {
   settledRetryCooldownMs: number;
   /**
    * What the store held when this call arrived, read by the path at its very start, before its unpaid request
-   * (05z K3; see `readArrival`). Undefined: read at the start of this section instead.
+   * (05z K3; see `readArrival`). Required (05zzk §2): the section never reads it itself. A failed copy refuses
+   * the call at the section's entry, before the digest mutex.
    */
-  arrival?: PaymentWalView;
+  arrival: ArrivalCopy;
   /** The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). */
   localCooldownGet(nowMs: number): PaymentAttemptRecord | null;
   localCooldownSet(record: PaymentAttemptRecord): void;
@@ -54,40 +55,93 @@ const isUnresolved = (r: PaymentAttemptRecord) => r.state === "SIGNED_IN_FLIGHT"
 const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" || r.state === "RECONCILED_SETTLED";
 
 /**
- * What a store shared between processes holds now, read by a paid call at its very start: before its unpaid
- * request, and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same
- * call at once then see each other's attempt as one that ran together, however fast the 402 answers.
- * Undefined for stores that are not shared, and for a shared store without a view (whose paid calls are then
- * refused, 05ze decision 1). A read that fails refuses the call at once (WAL_LOCK_BUSY), with no second read.
+ * A call's arrival copy (05zzk §2, plan A): one value per call, never a flag of the process.
+ *  - `notShared`: the store is not shared between processes (no payment lock); 0.4.6's behaviour.
+ *  - `view`: what the shared WAL held when the call started.
+ *  - `failed`: the copy could not be taken. A free call goes on as before; a paid call is refused before anything
+ *    is signed (`refuseIfArrivalFailed`), with `code` and `message` (and `cause`) as built here.
  */
-export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<PaymentWalView | undefined> {
-  if (!store || !store.withPaymentLock) return undefined;
+export type ArrivalCopy =
+  | { readonly kind: "notShared" }
+  | { readonly kind: "view"; readonly view: PaymentWalView }
+  | {
+      readonly kind: "failed";
+      readonly code: "WAL_LOCK_BUSY" | "WAL_UNREADABLE" | "WAL_STORE_WITHOUT_VIEW";
+      readonly message: string;
+      readonly cause?: unknown;
+    };
+
+const NOT_SHARED: ArrivalCopy = Object.freeze({ kind: "notShared" as const });
+
+/** Whether `err` says the WAL's content is damaged (a line that is not JSON; walStore `replayWal`), not a passing failure. */
+function isWalCorruption(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { walCorrupt?: unknown }).walCorrupt === true);
+}
+
+/**
+ * What a store shared between processes holds now, read by a call at its very start: before its unpaid request,
+ * and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same call at once
+ * then see each other's attempt as one that ran together, however fast the 402 answers.
+ * The read is issued in the same tick as this function is called (no await before `walView`). It is read once,
+ * never again (05zzd), and never rejects: its result is a value (05zzk §2), awaited before the unpaid request.
+ * A failure is `failed`: a passing one (the file held by a reader or AV, or a copy that could not be taken at the
+ * call's start) as WAL_LOCK_BUSY; a damaged WAL as WAL_UNREADABLE with the original text (05zzk P5), since trying
+ * again does not help. `wal_lock_refused` is recorded only when a paid call is refused for it.
+ */
+export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<ArrivalCopy> {
+  if (!store || !store.withPaymentLock) return NOT_SHARED;
   if (!store.walView) {
     // A store with a payment lock but no view (for example a wrapper around FileWriteAheadPaymentStore): free
-    // calls go on; a paid call is refused at the start of the paid section (05ze decision 1).
+    // calls go on; a paid call is refused (05ze decision 1).
     if (!warnedNoView) {
       warnedNoView = true;
       recordSdkDiagnostic("wal_store_without_view", new Error("store has withPaymentLock but no walView"));
     }
-    return undefined;
+    return { kind: "failed", code: "WAL_STORE_WITHOUT_VIEW", message: STORE_WITHOUT_VIEW_MESSAGE };
   }
   // 05z K3 (review 2026-12-16): a failed read must not fall back to a later one, which would open again the
   // window this read closes. 05zzd (outside bundle 2, question 2 (b)): no second read either, however short the
   // wait (a copy read again after the same call was settled meanwhile would show that settle as already there,
-  // and the call would be signed as a new one). The first failure refuses the call; nothing is signed.
+  // and the call would be signed as a new one).
   try {
-    return await store.walView();
+    return { kind: "view", view: await store.walView() };
   } catch (err) {
     recordSdkDiagnostic("wal_arrival_read_failed", err);
-    const refused = new WalLockError(
-      "WAL_LOCK_BUSY",
-      "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
-    );
-    recordSdkDiagnostic("wal_lock_refused", refused);
-    throw refused;
+    if (isWalCorruption(err)) {
+      return {
+        kind: "failed",
+        code: "WAL_UNREADABLE",
+        message: `The payment WAL is damaged (${err instanceof Error ? err.message : String(err)}), so a payment of the same call by another process could not be told apart; no payment was signed. Trying again does not help until the WAL is repaired.`,
+        cause: err,
+      };
+    }
+    return {
+      kind: "failed",
+      code: "WAL_LOCK_BUSY",
+      message:
+        "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
+      cause: err,
+    };
   }
 }
 let warnedNoView = false;
+
+const STORE_WITHOUT_VIEW_MESSAGE =
+  "This payment store has a payment lock but no walView (for example a wrapper around FileWriteAheadPaymentStore), so a payment of the same call by another process could not be told apart; no payment was signed. To fix it, pass walView through the wrapper as well (walView: () => inner.walView()).";
+
+/**
+ * Refuses a paid call whose arrival copy could not be taken (05zzk §2): throws the WalLockError the copy carries
+ * (so `fetchWithSafeFailover` never goes on to another URL) and records `wal_lock_refused`. Does nothing for a
+ * copy that was taken or a store that is not shared. Called once a call is known to be paid, before anything is
+ * signed or paid for it (in `safeFetch` before the Oracle too), and at the start of the paid section.
+ */
+export function refuseIfArrivalFailed(arrival: ArrivalCopy): void {
+  if (arrival.kind !== "failed") return;
+  const err = new WalLockError(arrival.code, arrival.message);
+  if (arrival.cause !== undefined) (err as { cause?: unknown }).cause = arrival.cause;
+  recordSdkDiagnostic("wal_lock_refused", err);
+  throw err;
+}
 
 /**
  * The guarded part of one paid call (P0-2, 03-design 4.1), shared by the SDK path and the MCP paid-tool path.
@@ -102,6 +156,9 @@ let warnedNoView = false;
  * Stores without a payment lock (in memory) run the same steps under the in-process digest mutex only.
  */
 export async function runGuardedPaidSection<T>(p0: GuardedPaidSectionParams<T>): Promise<T> {
+  // 05zzk §2: the one check at the section's entry, before the digest mutex: a call whose arrival copy could not be
+  // taken is refused before anything is signed (the last line of defence; safeFetch refuses before the Oracle).
+  refuseIfArrivalFailed(p0.arrival);
   // Review of 05z (2026-12-16): an error of the store while this call checks the WAL (before signing) means
   // that whether the same call was paid by another process is not known. It becomes a WalLockError, so that
   // fetchWithSafeFailover stops instead of paying the next URL. Errors of the path's own steps (signing,
@@ -151,10 +208,7 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   // 05ze decision 1: a shared store without a view cannot tell the same call run at once by another process
   // (05z K2 and K3 need the view), so a paid call on it is refused before anything is signed.
   if (store && store.withPaymentLock && !store.walView) {
-    const err = new WalLockError(
-      "WAL_STORE_WITHOUT_VIEW",
-      "This payment store has a payment lock but no walView (for example a wrapper around FileWriteAheadPaymentStore), so a payment of the same call by another process could not be told apart; no payment was signed. To fix it, pass walView through the wrapper as well (walView: () => inner.walView()).",
-    );
+    const err = new WalLockError("WAL_STORE_WITHOUT_VIEW", STORE_WITHOUT_VIEW_MESSAGE);
     recordSdkDiagnostic("wal_lock_refused", err);
     throw err;
   }
@@ -177,14 +231,19 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   // attempt settled sees it settled already and is a new call, as in 0.4.6. Only stores shared between
   // processes have it; the in-memory store keeps 0.4.6's behaviour.
   // `compaction` (05z K2): the WAL's last compaction then; undefined for stores that do not report it.
+  // 05zzk §2: the copy the path took at the call's start, never one read here (the branch that read it here when
+  // none was given is gone). A shared store with no copy is refused: nothing tells this call apart otherwise.
   let arrival: { byId: Map<string, PaymentAttemptRecord>; compaction: string | null | undefined } | null = null;
   if (store?.withPaymentLock) {
-    const view = p.arrival ?? (store.walView ? await store.walView() : undefined);
-    if (view) {
-      arrival = { byId: ofRequest(view.records), compaction: view.compaction?.id ?? null };
-    } else if (store.listAttemptsOfRequest) {
-      arrival = { byId: ofRequest(await store.listAttemptsOfRequest(p.requestDigest)), compaction: undefined };
+    if (p.arrival.kind !== "view") {
+      const err = new WalLockError(
+        "WAL_LOCK_BUSY",
+        "No copy of the WAL was taken when this call started, so a payment of the same call by another process could not be told apart; no payment was signed.",
+      );
+      recordSdkDiagnostic("wal_lock_refused", err);
+      throw err;
     }
+    arrival = { byId: ofRequest(p.arrival.view.records), compaction: p.arrival.view.compaction?.id ?? null };
   }
   const readNow = async () => {
     if (store!.walView) {

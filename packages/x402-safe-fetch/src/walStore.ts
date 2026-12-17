@@ -3,8 +3,10 @@ import type { PaymentAttemptRecord, PaymentAttemptStore, PaymentLock, PaymentWal
 import {
   WalLockError,
   currentWalLock,
+  builtinModuleGetter,
   getWalLockInstanceId,
-  holdsNoWalLockNow,
+  holdsLockOfNow,
+  loadWalLockModulesNow,
   preloadWalLock,
   withWalLock,
   type WalLockContext,
@@ -413,9 +415,14 @@ function replayWal(raw: string): {
       if ((i === lastNonEmptyIdx && !endsWithNewline) || nextTrimmed === '{"op":"tail_barrier"}') {
         continue;
       }
-      throw new Error(
+      // 05zzk P5: marked as damage (`walCorrupt`), so a paid call is refused as WAL_UNREADABLE with this text,
+      // never as a passing failure to try again; the parse error is its cause.
+      const corrupt = new Error(
         `Corrupted WAL entry at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      ) as Error & { walCorrupt: true; cause?: unknown };
+      corrupt.walCorrupt = true;
+      corrupt.cause = err;
+      throw corrupt;
     }
 
     if (parsed.op === "tail_barrier") {
@@ -459,6 +466,19 @@ function replayUnresolvedFromRaw(raw: string, nowMs = Date.now()): PaymentAttemp
 function walViewOf(raw: string): PaymentWalView {
   const { byId, compaction } = replayWal(raw);
   return { records: Array.from(byId.values(), (r) => ({ ...r })), compaction };
+}
+
+/**
+ * The WAL's real path now, read synchronously (05zzk P2): undefined if the file does not exist, null if it is not
+ * known (no synchronous realpath, or another error).
+ */
+function realPathNowOrNull(ready: { walPath: string; realpathNow?: (p: string) => string }): string | undefined | null {
+  if (!ready.realpathNow) return null;
+  try {
+    return ready.realpathNow(ready.walPath);
+  } catch (err) {
+    return (err as { code?: string } | null)?.code === "ENOENT" ? undefined : null;
+  }
 }
 
 let nodeModulesPromise: Promise<{ fs: StructuralFsPromises; path: StructuralPathMod }> | null = null;
@@ -522,14 +542,40 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
       lockWaitMs = MAX_LOCK_WAIT_MS;
     }
     this.lockWaitMs = lockWaitMs;
+    this.prepareNow();
     this.preloading = this.preload();
+  }
+
+  /**
+   * 05zzk P2: where the runtime has `process.getBuiltinModule`, makes ready in this very tick what the arrival read
+   * needs (fs, the WAL's absolute path, walLock's modules and its lock store), so that a paid call started right
+   * after the store is made issues its arrival read at once too. Opens nothing. With no working folder at creation
+   * (05z K4), or no `getBuiltinModule`, nothing is done here (`preload` and the first use do it).
+   */
+  private prepareNow(): void {
+    const get = builtinModuleGetter();
+    if (!get || this.cwdAtCreate === undefined) return;
+    try {
+      const fs = get("node:fs/promises") as StructuralFsPromises;
+      const path = get("node:path") as StructuralPathMod;
+      const fsSync = get("node:fs") as { realpathSync?: { native?: (p: string) => string } };
+      if (!loadWalLockModulesNow()) return;
+      const walPath = path.resolve(this.cwdAtCreate, this.filePath);
+      this.absolutePath = Promise.resolve(walPath);
+      this.arrivalReady = { fs, walPath, realpathNow: fsSync.realpathSync?.native };
+    } catch {
+      // left to `preload`
+    }
   }
 
   /** Automatic compaction is skipped until then (after a compaction whose rename failed twice; 05c F5). */
   private autoCompactPausedUntilMs = 0;
 
-  /** 05zx B1: what a call's arrival read needs, once ready (see `preload` and `walView`). */
-  private arrivalReady: { fs: StructuralFsPromises; walPath: string } | null = null;
+  /**
+   * 05zx B1: what a call's arrival read needs, once ready (see `prepareNow`, `preload` and `walView`).
+   * `realpathNow`: the WAL's real path read synchronously (05zzk P2), when the runtime gives one.
+   */
+  private arrivalReady: { fs: StructuralFsPromises; walPath: string; realpathNow?: (p: string) => string } | null = null;
   private readonly preloading: Promise<void>;
 
   /**
@@ -539,10 +585,11 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
    * at creation the path is fixed on first use (05z K4) and the arrival read keeps the path that waits.
    */
   private preload(): Promise<void> {
+    if (this.arrivalReady) return Promise.resolve();
     if (this.cwdAtCreate === undefined) return Promise.resolve();
     return Promise.all([loadNodeModulesOnce(), this.walPath(), preloadWalLock()]).then(
       ([{ fs }, walPath]) => {
-        this.arrivalReady = { fs, walPath };
+        this.arrivalReady ??= { fs, walPath };
       },
       () => undefined,
     );
@@ -571,9 +618,18 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
    * `process.chdir` never moves the WAL (or splits it from its lock) for this store.
    */
   private walPath(): Promise<string> {
-    this.absolutePath ??= this.loadNodeModules().then(({ path }) =>
-      this.cwdAtCreate === undefined ? path.resolve(this.filePath) : path.resolve(this.cwdAtCreate, this.filePath),
-    );
+    this.absolutePath ??= this.loadNodeModules().then(({ fs, path }) => {
+      const p =
+        this.cwdAtCreate === undefined ? path.resolve(this.filePath) : path.resolve(this.cwdAtCreate, this.filePath);
+      // 05zzk P2: once the path is fixed (also when it was fixed on first use, 05z K4), later calls' arrival reads
+      // can be issued at once (the walLock modules load with it).
+      if (!this.arrivalReady) {
+        void preloadWalLock().then(() => {
+          this.arrivalReady ??= { fs, walPath: p };
+        });
+      }
+      return p;
+    });
     return this.absolutePath;
   }
 
@@ -912,8 +968,11 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     // copy's readFile is issued in this very call, with no await before it: nothing else of this process can run
     // between the call's start and its read. readFile follows a link as realpath + readFile did; a missing file
     // is an empty WAL, as before. Otherwise (not preloaded yet, or this chain may hold a lock): the path below.
+    // 05zzk P2: "outside any lock" is now "outside this WAL's lock", known without waiting (a lock of another WAL
+    // held by this chain no longer sends the read to the path that waits).
     const ready = this.arrivalReady;
-    if (ready && holdsNoWalLockNow()) {
+    const holds = ready ? holdsLockOfNow(ready.walPath, () => realPathNowOrNull(ready)) : null;
+    if (ready && holds === false) {
       let raw: Promise<string>;
       try {
         raw = ready.fs.readFile(ready.walPath, "utf8");
@@ -928,21 +987,26 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     return this.walViewAfterPreload();
   }
 
-  /** `walView` before the preload is done (waits for it first) or when a lock may be held: the path up to 05ze. */
+  /**
+   * `walView` when it could not be issued at once: before the store is ready, or when this chain may hold this
+   * WAL's lock. Inside the lock it reads in the op queue (the paid section's own reads). Outside the lock it is a
+   * call's arrival copy that could not be read at the call's start (05zzk P2): it is never returned as a copy taken
+   * then (another process may have paid and settled the same call meanwhile, and this call would be signed as a new
+   * one); it rejects instead, and a paid call is refused for it (WAL_LOCK_BUSY), a free one goes on.
+   */
   private async walViewAfterPreload(): Promise<PaymentWalView> {
     await this.preloading;
-    const read = async () => {
-      const { fs } = await this.loadNodeModules();
-      return walViewOf(await this.readRaw(fs));
-    };
-    // 05ze (2026-12-16, found by decision 2's gap check): outside the payment lock this is a call's arrival copy,
-    // read the moment the call starts. It must not wait in this store's op queue behind other calls' writes,
-    // which wait for the cross-process lock (a 2 s wait was seen): the copy would then be taken after another
-    // process had paid and settled the same call. A plain read is safe here: other processes read the WAL
-    // without this queue all the time, a line cut by an append in progress is skipped, and a compaction's
-    // rename shows either the whole old file or the whole new one. Inside the lock it stays in the queue.
-    if (!(await currentWalLock(await this.walPath()))) return read();
-    return this.enqueueOp(read);
+    if (await currentWalLock(await this.walPath())) {
+      return this.enqueueOp(async () => {
+        const { fs } = await this.loadNodeModules();
+        return walViewOf(await this.readRaw(fs));
+      });
+    }
+    const late = new Error(
+      "The WAL's arrival copy could not be read at the start of this call (the store was not ready yet), so it is not taken later.",
+    ) as Error & { code: string };
+    late.code = "WAL_ARRIVAL_NOT_READY";
+    throw late;
   }
 
   /** Whether the current async call chain already holds this WAL's payment lock (05r J3). Touches no disk. */

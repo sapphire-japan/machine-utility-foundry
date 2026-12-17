@@ -21,7 +21,7 @@ import {
   X402BlockedError,
   X402OutcomeUnknownError,
 } from "./types.js";
-import { readArrival, runGuardedPaidSection } from "./paidSection.js";
+import { readArrival, refuseIfArrivalFailed, runGuardedPaidSection, type ArrivalCopy } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
 import {
   InMemoryPaymentAttemptStore,
@@ -513,6 +513,10 @@ export function wrapFetchWithSafeX402(
   const foundryOriginNorm = new URL(foundryOrigin).origin.toLowerCase();
   const policy = options?.policy ?? "block-do-not-pay";
   const attemptStore = options?.attemptStore === false ? undefined : options?.attemptStore;
+  // 05zzk §5: an arrival copy for this fetch's first call, given only inside the package (the MCP bridge's
+  // safe_x402_request; `createSafeX402FetchWithArrival`), never by an option or a field of init.
+  let presetArrival: ArrivalCopy | undefined = options ? presetArrivals.get(options) : undefined;
+  if (options) presetArrivals.delete(options);
   if (attemptStore && !options?.paymentAdapter) {
     throw new Error(
       "attemptStore requires paymentAdapter so EIP-3009 nonce/authorizer/validBefore can be durably persisted before socket egress",
@@ -574,8 +578,8 @@ export function wrapFetchWithSafeX402(
     parsedChallenge: ParsedX402Challenge;
     method: string;
     body: BodyInit | null | undefined;
-    /** What the WAL held when this call started, before its unpaid request (05z K3; `readArrival`). */
-    arrival: PaymentWalView | undefined;
+    /** What the WAL held when this call started, before its unpaid request (05z K3; `readArrival`; 05zzk §2). */
+    arrival: ArrivalCopy;
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
@@ -860,7 +864,14 @@ export function wrapFetchWithSafeX402(
   ): Promise<Response> {
     // 05z K3: what the WAL holds when this call starts, before its unpaid request and before the Oracle and
     // JWKS steps. An attempt of the same call that another process adds after this is one that ran together.
-    const arrival = await readArrival(attemptStore);
+    // 05zzk §5: a copy the MCP bridge took at its tool's entry (before its DNS check) is used instead, once.
+    let arrival: ArrivalCopy;
+    if (presetArrival !== undefined) {
+      arrival = presetArrival;
+      presetArrival = undefined;
+    } else {
+      arrival = await readArrival(attemptStore);
+    }
     const prepared = await prepareReplayableRequest(input, init);
     const parsedTarget = new URL(prepared.url);
 
@@ -962,6 +973,13 @@ export function wrapFetchWithSafeX402(
           challenge,
         });
       }
+    }
+
+    // 05zzk §2: the call is paid from here. If its arrival copy could not be taken it is refused now, before the
+    // Oracle's fee is paid for it (the paid section's entry refuses it too, as the last line of defence).
+    if (arrival.kind === "failed") {
+      await challengeRes.body?.cancel().catch(() => {});
+      refuseIfArrivalFailed(arrival);
     }
 
     // Foundry's own endpoints: skip the Oracle (no self-probe) and go straight to settlement.
@@ -1217,6 +1235,29 @@ export function createSafeX402Fetch(
     digestMutex?: KeyedMutex;
   },
 ): SafeX402Fetch {
+  return createSafeX402FetchInner(options, undefined);
+}
+
+type CreateSafeX402FetchOptions = SafeX402FetchOptions & {
+  paymentAdapter: NonNullable<SafeX402FetchOptions["paymentAdapter"]>;
+  verifier?: JwksVerdictVerifier;
+  digestMutex?: KeyedMutex;
+};
+
+/** 05zzk §5: arrival copies handed to `wrapFetchWithSafeX402` inside the package, keyed by its options object. */
+const presetArrivals = new WeakMap<object, ArrivalCopy>();
+
+/**
+ * Package-internal (not exported from index.ts): `createSafeX402Fetch` whose FIRST call uses `arrival`, a copy the
+ * caller took itself at its own entry (the MCP bridge's safe_x402_request, before its DNS check; 05zzk §5),
+ * instead of reading the WAL again. Later calls read their own copy. `arrival` must come from `readArrival` of the
+ * same `attemptStore`.
+ */
+export function createSafeX402FetchWithArrival(options: CreateSafeX402FetchOptions, arrival: ArrivalCopy): SafeX402Fetch {
+  return createSafeX402FetchInner(options, arrival);
+}
+
+function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: ArrivalCopy | undefined): SafeX402Fetch {
   const rawFetch = options.rawFetch ?? globalThis.fetch.bind(globalThis);
   const directAdapterFetch: FetchLike = async (input, init) => {
     const prepared = await prepareReplayableRequest(input, init);
@@ -1228,13 +1269,15 @@ export function createSafeX402Fetch(
     await first.body?.cancel().catch(() => {});
     return rawFetch(prepared.url, prepared.buildInit(headers));
   };
-  return wrapFetchWithSafeX402(directAdapterFetch, {
+  const wrapOptions = {
     ...options,
     attemptStore:
       options.attemptStore === undefined
         ? new InMemoryPaymentAttemptStore()
         : options.attemptStore,
-  });
+  };
+  if (arrival !== undefined) presetArrivals.set(wrapOptions, arrival);
+  return wrapFetchWithSafeX402(directAdapterFetch, wrapOptions);
 }
 
 export type FailoverAttemptOutcomeState =

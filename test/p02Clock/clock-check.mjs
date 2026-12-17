@@ -142,7 +142,7 @@ try {
       digestMutex: createKeyedMutex(),
       requestDigest: DIGEST,
       settledRetryCooldownMs: 0,
-      arrival: state.arrival,
+      arrival: { kind: "view", view: state.arrival }, // 05zzk §2: the arrival copy is a value of three states
       localCooldownGet: () => null,
       localCooldownSet: () => {},
       reconcile: () => null,

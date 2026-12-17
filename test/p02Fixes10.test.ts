@@ -28,9 +28,9 @@ import {
   type PaymentAttemptStore,
 } from "../packages/x402-safe-fetch/src/index.js";
 import { clearSdkDiagnostics, getRecentSdkDiagnostics } from "../packages/x402-safe-fetch/src/diagnostics.js";
-import { runGuardedPaidSection, type PaidSectionBlock } from "../packages/x402-safe-fetch/src/paidSection.js";
+import { readArrival, runGuardedPaidSection, type ArrivalCopy, type PaidSectionBlock } from "../packages/x402-safe-fetch/src/paidSection.js";
 import { createKeyedMutex } from "../packages/x402-safe-fetch/src/walStore.js";
-import { withWalLock, type WalLockContext } from "../packages/x402-safe-fetch/src/walLock.js";
+import { currentWalLock, withWalLock, type WalLockContext } from "../packages/x402-safe-fetch/src/walLock.js";
 import type {
   BaseUsdcReconciliationResult,
   PaymentAttemptRecord,
@@ -101,16 +101,18 @@ const result = (status: string): BaseUsdcReconciliationResult =>
 
 /** One paid call's guarded section on `store`; signing writes an attempt of its own. */
 let ownSeq = 0;
-function section(
+async function section(
   store: FileWriteAheadPaymentStore,
   opts: { arrival?: PaymentWalView; reconcile?: (dup: PaymentAttemptRecord) => Promise<BaseUsdcReconciliationResult> | null } = {},
 ) {
+  // 05zzk §2: the section's arrival copy is required; without one given, it is taken here, as a path does.
+  const arrival: ArrivalCopy = opts.arrival ? { kind: "view", view: opts.arrival } : await readArrival(store);
   return runGuardedPaidSection<{ signed?: string; blocked?: PaidSectionBlock }>({
     store,
     digestMutex: createKeyedMutex(),
     requestDigest: D,
     settledRetryCooldownMs: 0,
-    arrival: opts.arrival,
+    arrival,
     localCooldownGet: () => null,
     localCooldownSet: () => {},
     reconcile: opts.reconcile ?? (() => null),
@@ -144,6 +146,8 @@ interface Hooks {
   viewCount?: { n: number };
   /** Writing the signed attempt fails with ENOSPC (05ze decision 3). */
   recordFails?: boolean;
+  /** The unpaid request is answered free (200, or an MCP result that needs no payment). */
+  free?: boolean;
 }
 
 /** The store of one "process" on the shared WAL, as the SDK sees it (with walView). */
@@ -223,6 +227,7 @@ function client(wal: string, sends: Record<string, number>, hooks: Hooks = {}) {
       if (u.startsWith(RPC)) throw new Error("no RPC in this test");
       if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
         await hooks.beforeChallenge?.();
+        if (hooks.free) return Response.json({ free: true });
         return challenge();
       }
       sends[u] = (sends[u] ?? 0) + 1;
@@ -432,9 +437,11 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
     expect(total(sends)).toBe(0);
   });
 
-  // 05zzd (outside bundle 2, question 2 (b)): the first failed arrival read refuses the call; it is not read again
-  // (a copy read again after the same call was settled meanwhile would let the call be signed as a new one).
-  it("(R2) the arrival read fails once: refused at once (WAL_LOCK_BUSY), not read again, no request, nothing sent, failover stops", async () => {
+  // 05zzd (outside bundle 2, question 2 (b)): the first failed arrival read refuses a paid call; it is not read
+  // again (a copy read again after the same call was settled meanwhile would let the call be signed as a new one).
+  // 05zzk §2 (plan A): the failure is a value of the call; the unpaid request still goes (a free answer is
+  // returned as is), and the call is refused once it is known to be paid, before anything is signed.
+  it("(R2) the arrival read fails once: the unpaid request goes, then refused (WAL_LOCK_BUSY) before signing, not read again, nothing sent, failover stops", async () => {
     const wal = newWal("r2-once");
     const sends: Record<string, number> = {};
     const viewCount = { n: 0 };
@@ -451,8 +458,9 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
       code: "WAL_LOCK_BUSY",
     });
     expect(viewCount.n).toBe(1);
-    expect(requests).toBe(0);
+    expect(requests).toBe(1); // the target's unpaid request only; the fallback is never asked
     expect(total(sends)).toBe(0);
+    expect(insertsIn(wal)).toEqual([]);
     // Both diagnostics are kept (05zzd 1).
     const events = getRecentSdkDiagnostics().map((d) => d.event);
     expect(events).toContain("wal_arrival_read_failed");
@@ -462,7 +470,8 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
   it("(R2) MCP paid tool: the arrival read fails once: refused, not read again, nothing sent, the budget untouched", async () => {
     const counter = { sends: 0 };
     const viewCount = { n: 0 };
-    const b = mcpBridgeOn(newWal("r2-mcp"), { failViews: 1, viewCount }, counter);
+    const wal = newWal("r2-mcp");
+    const b = mcpBridgeOn(wal, { failViews: 1, viewCount }, counter);
     clearSdkDiagnostics();
     const res = await callTool(b);
     const events = getRecentSdkDiagnostics().map((d) => d.event);
@@ -473,6 +482,137 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
     expect(viewCount.n).toBe(1);
     expect(counter.sends).toBe(0);
     expect(b.sessionSpentMicroUsdc).toBe(0n);
+    expect(insertsIn(wal)).toEqual([]);
+  });
+
+  // 05zzk §2 4: in safeFetch the refusal comes after the 402 and the local checks, before the Oracle: its fee is
+  // never signed (nor is the Oracle even asked) for a call that is then refused.
+  it("(R2-oracle) the target's arrival read fails: refused before the Oracle, whose fee is not signed", async () => {
+    const wal = newWal("r2-oracle");
+    let oracleAsked = 0;
+    let signed = 0;
+    const f = createSafeX402Fetch({
+      foundryOrigin: "https://foundry.example.test",
+      paidProbeThresholdUsd: 0, // the Oracle's paid probe would be called
+      rpcUrls: [RPC],
+      paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
+      attemptStore: wrapStore(wal, { failViews: 1 }),
+      telemetry: { enabled: false },
+      rawFetch: async (url, init) => {
+        const u = String(url);
+        if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+        if (new Headers(init?.headers).has("PAYMENT-SIGNATURE")) signed += 1;
+        if (u.includes("/v1/oracle/")) {
+          oracleAsked += 1;
+          return challenge();
+        }
+        return challenge();
+      },
+    });
+    await expect(f(TARGET, POST)).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
+    expect(oracleAsked).toBe(0);
+    expect(signed).toBe(0);
+    expect(insertsIn(wal)).toEqual([]);
+  });
+
+  // 05zzk §2 6 (P4): a free answer is not changed by a failed arrival read, and nothing is recorded as refused.
+  it("(R2-free) SDK: the arrival read fails, the answer is free (200): returned as is, no wal_lock_refused", async () => {
+    const wal = newWal("r2-free-sdk");
+    const sends: Record<string, number> = {};
+    const b = client(wal, sends, { failViews: 1, free: true });
+    clearSdkDiagnostics();
+    const res = await b(TARGET, POST);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ free: true });
+    const events = getRecentSdkDiagnostics().map((d) => d.event);
+    expect(events).toContain("wal_arrival_read_failed");
+    expect(events).not.toContain("wal_lock_refused");
+    expect(total(sends)).toBe(0);
+  });
+
+  it("(R2-free) MCP: the arrival read fails, the tool needs no payment: its result as is, no wal_lock_refused", async () => {
+    const counter = { sends: 0 };
+    const b = mcpBridgeOn(newWal("r2-free-mcp"), { failViews: 1, free: true }, counter);
+    clearSdkDiagnostics();
+    const res = await callTool(b);
+    expect(res.result.isError).toBeFalsy();
+    expect(res.result.structuredContent).toEqual({ free: true });
+    const events = getRecentSdkDiagnostics().map((d) => d.event);
+    expect(events).toContain("wal_arrival_read_failed");
+    expect(events).not.toContain("wal_lock_refused");
+    expect(counter.sends).toBe(0);
+  });
+
+  // 05zzk §6: the third paid path, the MCP tool safe_x402_request, without and with the Oracle's paid check.
+  it.each([
+    ["without the Oracle", 1],
+    ["with the Oracle's paid check", 0],
+  ] as const)("(R2-safe) safe_x402_request %s: the arrival read fails: refused before signing, the Oracle not asked, nothing sent, the budget untouched", async (_n, skip) => {
+    const counter = { sends: 0, oracle: 0 };
+    const viewCount = { n: 0 };
+    const wal = newWal(`r2-safe-${skip}`);
+    const b = safeBridgeOn(wal, { failViews: 1, viewCount }, counter);
+    clearSdkDiagnostics();
+    const res = await callSafe(b, skip);
+    expect(res.result.isError).toBe(true);
+    expect(String(res.result.structuredContent.error)).toMatch(/could not be read when this call started/);
+    expect(viewCount.n).toBe(1);
+    expect(counter.oracle).toBe(0);
+    expect(counter.sends).toBe(0);
+    expect(b.sessionSpentMicroUsdc).toBe(0n);
+    expect(insertsIn(wal)).toEqual([]);
+    const events = getRecentSdkDiagnostics().map((d) => d.event);
+    expect(events).toContain("wal_arrival_read_failed");
+    expect(events).toContain("wal_lock_refused");
+  });
+
+  it("(R2-free) safe_x402_request: the arrival read fails, the target is free (200): its answer as is, no wal_lock_refused", async () => {
+    const counter = { sends: 0, oracle: 0 };
+    const b = safeBridgeOn(newWal("r2-safe-free"), { failViews: 1, free: true }, counter);
+    clearSdkDiagnostics();
+    const res = await callSafe(b, 0);
+    expect(res.result.isError).toBeFalsy();
+    expect(res.result.structuredContent).toMatchObject({ httpStatus: 200, data: { free: true } });
+    const events = getRecentSdkDiagnostics().map((d) => d.event);
+    expect(events).toContain("wal_arrival_read_failed");
+    expect(events).not.toContain("wal_lock_refused");
+    expect(counter.oracle + counter.sends).toBe(0);
+  });
+
+  it("(R2-corrupt) a damaged WAL line on the MCP paths (remote tool, safe_x402_request with the Oracle): WAL_UNREADABLE with the line, nothing signed", async () => {
+    const wal = newWal("r2-corrupt-mcp");
+    const text = `${JSON.stringify({ op: "insert", record: rec("ok") })}\n{"op":"insert","record":\n${JSON.stringify({ op: "insert", record: rec("ok2") })}\n`;
+    writeFileSync(wal, text);
+    const remote = { sends: 0 };
+    const r1 = await callTool(mcpBridgeOn(wal, {}, remote));
+    expect(r1.result.isError).toBe(true);
+    expect(String(r1.result.structuredContent.error)).toMatch(/damaged \(Corrupted WAL entry at line 2/);
+    expect(remote.sends).toBe(0);
+    const safe = { sends: 0, oracle: 0 };
+    const r2 = await callSafe(safeBridgeOn(wal, {}, safe), 0);
+    expect(r2.result.isError).toBe(true);
+    expect(String(r2.result.structuredContent.error)).toMatch(/damaged \(Corrupted WAL entry at line 2/);
+    expect(safe.oracle + safe.sends).toBe(0);
+    expect(readFileSync(wal, "utf8")).toBe(text); // the WAL as written, nothing added
+  });
+
+  // 05zzk P5: a damaged line is not a passing failure: WAL_UNREADABLE with the line number and the parse error as
+  // cause, never "Try again". A free call still goes.
+  it("(R2-corrupt) a damaged WAL line: a paid call is refused as WAL_UNREADABLE with the line and its cause; a free one goes", async () => {
+    const wal = newWal("r2-corrupt");
+    writeFileSync(wal, `${JSON.stringify({ op: "insert", record: rec("ok") })}\nnot json at all\n${JSON.stringify({ op: "insert", record: rec("ok2") })}\n`);
+    const sends: Record<string, number> = {};
+    const err = await client(wal, sends)(TARGET, POST).then(
+      () => null,
+      (e: unknown) => e as { code?: string; message?: string; cause?: unknown },
+    );
+    expect(err?.code).toBe("WAL_UNREADABLE");
+    expect(String(err?.message)).toMatch(/Corrupted WAL entry at line 2/);
+    expect(String(err?.message)).not.toMatch(/Try again/);
+    expect((err?.cause as { message?: string } | undefined)?.message).toMatch(/Corrupted WAL entry at line 2/);
+    expect(total(sends)).toBe(0);
+    const free = await client(wal, sends, { free: true })(TARGET, POST);
+    expect(free.status).toBe(200);
   });
 
   it("(R3) the WAL cannot be read inside the lock after another process paid the same call: WAL_UNREADABLE, and failover stops (the fallback is not paid)", async () => {
@@ -506,7 +646,7 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
     },
   );
 
-  it("(R2) the arrival read keeps failing: refused before any request (WAL_LOCK_BUSY), nothing sent", async () => {
+  it("(R2) the arrival read keeps failing: only the unpaid request goes, refused before signing (WAL_LOCK_BUSY), nothing sent", async () => {
     const wal = newWal("r2-always");
     const sends: Record<string, number> = {};
     let requests = 0;
@@ -517,7 +657,7 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
       },
     });
     await expect(b(TARGET, POST)).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
-    expect(requests).toBe(0);
+    expect(requests).toBe(1);
     expect(total(sends)).toBe(0);
   });
 });
@@ -730,6 +870,7 @@ function mcpBridgeOn(wal: string, hooks: Hooks, counter: { sends: number }) {
       if (String(input).startsWith(RPC)) throw new Error("no RPC in this test");
       const body = JSON.parse(String(init?.body ?? "{}"));
       if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+        if (hooks.free) return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { free: true } } });
         return Response.json({
           jsonrpc: "2.0",
           id: body.id ?? 1,
@@ -745,6 +886,35 @@ const callTool = (bridge: FoundryLocalMcpBridge) =>
   bridge.handleRpcMessage({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "same_tool", arguments: { q: 1 } } }) as Promise<{
     result: { isError?: boolean; structuredContent: Record<string, unknown> };
   }>;
+/** The MCP tool safe_x402_request on a store of `wal` (05zzk §6): TARGET answers 402 (or, `free`, 200); the Oracle 402. */
+function safeBridgeOn(wal: string, hooks: Hooks, counter: { sends: number; oracle: number }) {
+  return new FoundryLocalMcpBridge({
+    privateKeyHex: THROWAWAY_KEY,
+    foundryOrigin: "https://foundry.example.test",
+    attemptStore: wrapStore(wal, hooks),
+    rpcUrls: [RPC],
+    dnsLookup: async () => ["93.184.216.34"],
+    rawFetch: async (input, init) => {
+      const u = String(input);
+      if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+      const paid = new Headers(init?.headers).has("PAYMENT-SIGNATURE");
+      if (u.includes("/v1/oracle/x402-counterparty")) {
+        counter.oracle += 1;
+        return challenge();
+      }
+      if (!paid) return hooks.free ? Response.json({ free: true }) : challenge();
+      counter.sends += 1;
+      return Response.json({ ok: true });
+    },
+  });
+}
+const callSafe = (bridge: FoundryLocalMcpBridge, skipOracleBelowUsd: number) =>
+  bridge.handleRpcMessage({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: { q: 7 }, skipOracleForMicroUsdBelow: skipOracleBelowUsd } },
+  }) as Promise<{ result: { isError?: boolean; structuredContent: Record<string, unknown> } }>;
 const insertsIn = (wal: string) =>
   existsSync(wal) ? readFileSync(wal, "utf8").split("\n").filter((l) => l.includes('"op":"insert"')) : [];
 
@@ -840,14 +1010,20 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
   // copy (walView's result) must be that one read's bytes: no second readFile of the WAL before walView settles,
   // and its records are those of the bytes read. (Before the store's preload is done the call takes the path
   // that waits: Q1b.)
-  // KNOWN EXCEPTION (05zzd, not in Q2): the MCP tool safe_x402_request awaits its DNS check
-  // (assertSafeExternalHttpsUrlAsync, mcpStdioBridge.ts handleSafeX402RequestTool) before it enters safeFetch, so its
-  // arrival copy is taken after that await. Whether to change it is for outside bundle 3.
-  it.todo("(Q2, known exception) safe_x402_request: the arrival read comes after its DNS check's await (outside bundle 3)");
+  // 05zzk P1: the MCP tool safe_x402_request takes its copy at its head, before its DNS check, and its safe fetch
+  // uses it (no second read): it is in Q2 now (it was a known exception, 05zzd).
+  // 05zzk P2: `cold`: the store is made in the same tick as the call (no warm-up, no preload done): the read must
+  // still be issued in that tick (the store gets ready synchronously with process.getBuiltinModule).
 
-  const q2Probe = async (label: string, wal: string, store: FileWriteAheadPaymentStore, start: () => Promise<unknown>) => {
-    await store.recordSignedInFlight(rec("seen"));
-    await store.walView(); // the store's preload is done by now
+  const q2Probe = async (
+    label: string,
+    wal: string,
+    build: () => { store: FileWriteAheadPaymentStore; start: () => Promise<unknown> },
+    cold = false,
+  ) => {
+    await new FileWriteAheadPaymentStore(wal).recordSignedInFlight(rec("seen"));
+    let built = cold ? undefined : build();
+    if (built) await built.store.walView(); // warm: the store's preload is done by now
     const norm = (p: string) => {
       let x = p;
       try {
@@ -872,6 +1048,8 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
     } as typeof origRead;
     syncBuiltinESMExports();
     // The arrival copy: walView's own promise, taken without adding any await.
+    built ??= build(); // cold: made here, in the tick of the call
+    const { store, start } = built;
     let viewP: Promise<PaymentWalView> | undefined;
     const origView = store.walView;
     store.walView = function (this: FileWriteAheadPaymentStore) {
@@ -896,7 +1074,7 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
     } finally {
       fs.promises.readFile = origRead;
       syncBuiltinESMExports();
-      store.walView = origView;
+      delete (store as { walView?: unknown }).walView; // back to the class's method
     }
     await pending?.catch(() => undefined);
     const firstRead = reads[0];
@@ -916,8 +1094,8 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
     expect(idsRead).toEqual(["seen"]);
   };
 
-  it("(Q2) MCP paid tool: called without await, its tick issues the WAL's readFile by its absolute path, and the arrival copy is that one read", async () => {
-    const wal = newWal("q2-mcp");
+  /** A bridge on a new store of `wal`: Foundry's paid tools ask for 500 micro-USDC; any other URL answers 402. */
+  const q2Bridge = (wal: string) => {
     const store = new FileWriteAheadPaymentStore(wal);
     const challengeB64 = btoa(
       JSON.stringify({
@@ -930,9 +1108,16 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
       foundryOrigin: "https://foundry.example.test",
       attemptStore: store,
       rpcUrls: [RPC],
-      dnsLookup: async () => ["93.184.216.34"],
+      dnsLookup: async () => {
+        await sleep(5); // a DNS answer takes time: the copy must not be taken after it (05zzk P1)
+        return ["93.184.216.34"];
+      },
       rawFetch: async (input, init) => {
-        if (String(input).startsWith(RPC)) throw new Error("no RPC in this test");
+        const u = String(input);
+        if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+        if (!u.startsWith("https://foundry.example.test")) {
+          return new Headers(init?.headers).has("PAYMENT-SIGNATURE") ? Response.json({ ok: true }) : challenge();
+        }
         const body = JSON.parse(String(init?.body ?? "{}"));
         if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
           return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: challengeB64 } } });
@@ -940,11 +1125,9 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
         return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
       },
     });
-    await q2Probe("mcp", wal, store, () => bridge.handleRpcMessage({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "q2_tool", arguments: { q: 2 } } }));
-  });
-
-  it("(Q2) safeX402Fetch: called without await, its tick issues the WAL's readFile by its absolute path, and the arrival copy is that one read", async () => {
-    const wal = newWal("q2-sdk");
+    return { store, bridge };
+  };
+  const q2Sdk = (wal: string) => {
     const store = new FileWriteAheadPaymentStore(wal);
     const f = createSafeX402Fetch({
       foundryOrigin: "https://foundry.example.test",
@@ -960,7 +1143,112 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
         return Response.json({ ok: true });
       },
     });
-    await q2Probe("sdk", wal, store, () => f(TARGET, POST));
+    return { store, start: () => f(TARGET, POST) };
+  };
+  const mcpTool = (wal: string) => {
+    const { store, bridge } = q2Bridge(wal);
+    return { store, start: () => bridge.handleRpcMessage({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "q2_tool", arguments: { q: 2 } } }) };
+  };
+  const safeRequest = (wal: string) => {
+    const { store, bridge } = q2Bridge(wal);
+    return {
+      store,
+      start: () =>
+        bridge.handleRpcMessage({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: { q: 3 }, skipOracleForMicroUsdBelow: 1 } } }),
+    };
+  };
+
+  it.each([
+    ["MCP paid tool", "mcp", mcpTool],
+    ["safeX402Fetch", "sdk", q2Sdk],
+    ["MCP safe_x402_request (05zzk P1: before its DNS check)", "safe", safeRequest],
+  ] as const)("(Q2) %s: called without await, its tick issues the WAL's readFile by its absolute path, and the arrival copy is that one read", async (_n, label, make) => {
+    const wal = newWal(`q2-${label}`);
+    await q2Probe(label, wal, () => make(wal));
+  });
+
+  it.each([
+    ["MCP paid tool", "mcp-cold", mcpTool],
+    ["safeX402Fetch", "sdk-cold", q2Sdk],
+    ["MCP safe_x402_request", "safe-cold", safeRequest],
+  ] as const)("(Q2-cold, 05zzk P2) %s: the store made in the same tick as the call: the read is still issued in that tick", async (_n, label, make) => {
+    const wal = newWal(`q2-${label}`);
+    await q2Probe(label, wal, () => make(wal), true);
+  });
+
+  // 05zzk P1: the copy taken at safe_x402_request's head is the call's only copy: its safe fetch does not read the
+  // WAL again outside the lock (it is handed the copy inside the package), and the call is paid once.
+  it("(P1) safe_x402_request: one arrival read outside the lock, taken before the DNS answer; the call is paid once", async () => {
+    const wal = newWal("p1-once");
+    const { store, bridge } = q2Bridge(wal);
+    await store.walView();
+    const outside: string[] = [];
+    const origView = store.walView;
+    store.walView = function (this: FileWriteAheadPaymentStore) {
+      const p = origView.call(this);
+      void currentWalLock(wal).then((held) => {
+        if (!held) outside.push("read");
+      });
+      return p;
+    };
+    const res = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: { q: 4 }, skipOracleForMicroUsdBelow: 1 } },
+    })) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
+    delete (store as { walView?: unknown }).walView;
+    expect(res.result.isError, JSON.stringify(res.result.structuredContent)).toBeFalsy();
+    expect(res.result.structuredContent.httpStatus).toBe(200);
+    expect(outside).toEqual(["read"]);
+    expect(insertsIn(wal)).toHaveLength(1);
+  });
+
+  // 05zzk P2: where the store cannot be made ready at once (no process.getBuiltinModule; here hidden while the
+  // store is made), an arrival copy that could not be read at the call's start is never taken later: a paid call
+  // is refused (WAL_LOCK_BUSY), a free one goes on.
+  it("(P2-late) the store is not ready when the call starts: the paid call is refused, nothing sent; a free call goes on", async () => {
+    const wal = newWal("p2-late");
+    const hide = () => {
+      const p = process as { getBuiltinModule?: unknown };
+      const saved = p.getBuiltinModule;
+      p.getBuiltinModule = undefined;
+      return () => {
+        p.getBuiltinModule = saved;
+      };
+    };
+    const make = (free: boolean) => {
+      const sends: Record<string, number> = {};
+      const restore = hide();
+      let store: FileWriteAheadPaymentStore;
+      try {
+        store = new FileWriteAheadPaymentStore(wal);
+      } finally {
+        restore();
+      }
+      const f = createSafeX402Fetch({
+        foundryOrigin: "https://foundry.example.test",
+        policy: "canary-observe-only",
+        paidProbeThresholdUsd: 999,
+        rpcUrls: [RPC],
+        paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
+        attemptStore: store,
+        telemetry: { enabled: false },
+        rawFetch: async (url, init) => {
+          const u = String(url);
+          if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) return free ? Response.json({ free: true }) : challenge();
+          sends[u] = (sends[u] ?? 0) + 1;
+          return Response.json({ ok: true });
+        },
+      });
+      return { f, sends };
+    };
+    const paid = make(false);
+    await expect(paid.f(TARGET, POST)).rejects.toMatchObject({ code: "WAL_LOCK_BUSY" });
+    expect(total(paid.sends)).toBe(0);
+    expect(insertsIn(wal)).toEqual([]);
+    const freeCall = make(true);
+    expect((await freeCall.f(TARGET, POST)).status).toBe(200);
   });
 });
 
