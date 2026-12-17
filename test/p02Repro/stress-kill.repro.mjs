@@ -102,6 +102,9 @@ const KILL_MS = range("kill-ms", PAIR ? [0, 60] : [0, 700]);
 const DELAYS = opt("delays", PAIR ? 0 : 1) !== 0;
 const TRACE = process.env.P02_TRACE === "1";
 const MODE = PAIR ? "pair" : "stress";
+// 05zx: the provisional limit E of entryLag (call start -> arrival readFile issued), printed only; its value and
+// whether it judges anything are decided after outside bundle 2.
+const ENTRY_LAG_LIMIT_MS = 100;
 // 05zm E: on GitHub, one ::error with every failed check of this run (title: mode and seed).
 const test = withCiAnnotations(nodeTest, () => `stress-kill ${MODE} seed=${SEED}${TRACE ? " trace" : ""} failed`);
 
@@ -567,8 +570,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     return startOf.get(k);
   };
   for (const e of events) {
-    if (e.t === "start") stamp(e).at = e.at;
-    if (e.t === "arrivalRead") Object.assign(stamp(e), { readStart: e.readStart, readDone: e.readDone });
+    if (e.t === "start" && e.at !== undefined) stamp(e).at = e.at; // before 05zx
+    if (e.t === "startAt") stamp(e).at = e.at; // 05zx: taken after the "start" send, right before the call
+    if (e.t === "arrivalRead") Object.assign(stamp(e), { readStart: e.readStart, readDone: e.readDone, first: e.first === true, ...(e.at !== undefined ? { at: e.at } : {}) });
   }
   const startsReported = [...startOf.values()].filter((s) => s.at !== undefined).length;
   const callStart = (c) => (c && c.rpcId !== null ? startOf.get(`${c.inst}:${c.rpcId}`) : undefined);
@@ -726,8 +730,29 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   if (TRACE) P(`lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} onReturnWorkAfter=${lockCheck.onReturn.filter((o) => o.workAfter).length} onReturnMs=${JSON.stringify(lockCheck.onReturn.slice(0, 20).map((o) => o.overlapMs))} basis=${JSON.stringify([...lockCheck.twoHoldersAtOnce, ...lockCheck.onReturn].slice(0, 20).map((o) => o.second.basis?.split(" ")[0] ?? null))} (basis: how the later holder judged the ticket below before placing; "released" = the marker was on disk first; hold end = release marker write called, or the holder's last WAL write or lockOut if later (workAfterRelease); onReturn = that write returned, printed only)`);
   if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
   else P(`lock trace: off (set P02_TRACE=1)`);
-  // 05ze decision 2: every startLiteral item is printed with its gap; one whose gap is wider than its read fails.
+  // 05ze decision 2: every startLiteral item is printed with its gap. 05zx: "gap wider than the read" no longer
+  // fails the run (both outside reviews, 05zs/05zt: it demands entryLag 0); it is printed only.
   const literalWide = sm.startLiteral.filter((x) => x.gapMs === null || x.gapMs > x.readMs);
+  // 05zx: the replacement yardstick, PRINTED ONLY (rule 2: a stop yardstick goes to the two outside reviews before
+  // it decides anything; its limit is set after outside bundle 2): the largest entryLag of a startLiteral item,
+  // how many are over ENTRY_LAG_LIMIT_MS, and how many have no entryLag measured.
+  const litLags = sm.startLiteral.map((x) => x.entryLagMs).filter((v) => typeof v === "number");
+  const litNoLag = sm.startLiteral.length - litLags.length;
+  const litOverE = litLags.filter((v) => v > ENTRY_LAG_LIMIT_MS).length;
+  P(`entryLag limit (05zx, printed only, not judged): limitMs=${ENTRY_LAG_LIMIT_MS} startLiteral=${sm.startLiteral.length} maxEntryLagMs=${litLags.length ? Math.max(...litLags) : "-"} overLimit=${litOverE} entryLagUnmeasured=${litNoLag}`);
+  // 05zx: entryLag and read length over all calls with a start and a first read, first read of each process apart.
+  const lagRows = [...startOf.values()].filter((s) => s.at !== undefined && s.readStart !== undefined && s.readDone !== undefined);
+  const dist = (xs) => {
+    if (!xs.length) return "n=0";
+    const v = [...xs].sort((a, b) => a - b);
+    const q = (p) => v[Math.min(v.length - 1, Math.ceil(p * v.length) - 1)].toFixed(3);
+    return `n=${v.length} p50=${q(0.5)} p99=${q(0.99)} max=${v[v.length - 1].toFixed(3)}`;
+  };
+  const lagLines = [];
+  for (const [name, rows] of [["warm", lagRows.filter((s) => !s.first)], ["firstOfProcess", lagRows.filter((s) => s.first)]]) {
+    lagLines.push(`entryLag/read (05zx, ${name}): entryLagMs ${dist(rows.map((s) => s.readStart - s.at))} | readMs ${dist(rows.map((s) => s.readDone - s.readStart))}`);
+    P(lagLines.at(-1));
+  }
   P(`startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} gapsMs=${JSON.stringify(sm.startLiteral.map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))} (each [kind, read end - settle write start, read length, read start - call start])`);
   for (const x of literalWide.slice(0, 5)) P(`START-LITERAL-WIDE ${JSON.stringify(x)}`);
   for (const d of sm.startDoubles.slice(0, 5)) P(`START-DOUBLE ${JSON.stringify(d)}`);
@@ -751,7 +776,6 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   check(startsReported > 0, "no call start was reported (stress-preload.mjs 5): the start-time checks saw nothing");
   check(sm.startDoubles.length === 0, `a call that started before the first payment of its key was settled was signed too (startDoubles=${sm.startDoubles.length})`);
   check(sm.startGroupsOver1.length === 0, `more than one payment among calls that all started before the first settle (startGroupsOver1=${sm.startGroupsOver1.length})`);
-  check(literalWide.length === 0, `a call that started before the first settle was paid though its first read ended more than one read's width after the settle write began (05ze decision 2; literalWide=${literalWide.length})`);
   if (TRACE) {
     check(traced.holds.length > 0, "the lock trace shows no hold at all");
     check(lockCheck.twoHoldersAtOnce.length === 0, `two processes held the payment lock at once (twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length})`);
@@ -769,14 +793,14 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   if (LATE > 0 && ROUNDS >= 3 && arrivals.length > 0) check(midSend > 0, "no call arrived while another of its request was in flight");
   P(`failed checks: ${failed.length}${failed.length ? ` -> ${JSON.stringify(failed)}` : ""}`);
   // 05zm E: the key numbers as one GitHub ::notice (only on GitHub Actions); a failure adds one ::error at exit.
-  const lags = sm.startLiteral.map((x) => x.entryLagMs).filter((v) => typeof v === "number");
   notice(`stress-kill ${MODE} seed=${SEED}${TRACE ? " trace" : ""} ${failed.length ? "FAILED" : "passed"}`, [
     `calls=${counts.calls} payments=${st.paid.length} doubles=${doubles.length} crashRetryDoubles=${crashRetryDoubles.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`,
     `by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startLiteral.length} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startsReported=${startsReported}`,
     TRACE
       ? `lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} maxOnReturnMs=${Math.max(0, ...lockCheck.onReturn.map((o) => o.overlapMs))} passOverLive=${lockCheck.passOverLive.length} holds=${traced.holds.length} lostDumps=${traced.lostDumps}`
       : "lock trace: off",
-    `startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} maxEntryLagMs=${lags.length ? Math.max(...lags) : "-"} items=${JSON.stringify(sm.startLiteral.slice(0, 5).map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))}`,
+    `startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} (printed only) maxEntryLagMs=${litLags.length ? Math.max(...litLags) : "-"} overLimit${ENTRY_LAG_LIMIT_MS}=${litOverE} entryLagUnmeasured=${litNoLag} items=${JSON.stringify(sm.startLiteral.slice(0, 5).map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))}`,
+    ...lagLines,
     `failed checks: ${failed.length}`,
   ]);
   assert.deepEqual(failed, [], `failed checks: ${failed.join("; ")}`);

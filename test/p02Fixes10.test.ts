@@ -778,6 +778,65 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
     expect(tookMs).toBeLessThan(1000);
     expect(view!.records.map((r) => r.attemptId)).toEqual(["seen"]);
   });
+
+  // 05zx: after B1, Q1 runs the path without awaits. The path that waits keeps 05ze's rule too (not in the queue
+  // outside this WAL's lock): it is taken before the store's preload is done, and when the chain holds a lock,
+  // as here, another WAL's.
+  it("(Q1b) the same, on the path that waits: the call's chain holds another WAL's lock", async () => {
+    const wal = newWal("q1b");
+    const other = newWal("q1b-other");
+    const store = new FileWriteAheadPaymentStore(wal);
+    await store.recordSignedInFlight(rec("seen"));
+    const slow = deferred();
+    const queued = (store as unknown as { enqueueOp: (fn: () => Promise<void>) => Promise<void> }).enqueueOp(() => slow.promise);
+    await sleep(20);
+    const { view, tookMs } = await withWalLock(other, async () => {
+      const t0 = Date.now();
+      const v = await Promise.race([store.walView(), sleep(1500).then(() => null)]);
+      return { view: v, tookMs: Date.now() - t0 };
+    });
+    slow.resolve();
+    await queued;
+    expect(view, "walView waited behind the slow write in the queue").not.toBeNull();
+    expect(tookMs).toBeLessThan(1000);
+    expect(view!.records.map((r) => r.attemptId)).toEqual(["seen"]);
+  });
+
+  // 05zx Q2: PRINTED ONLY until outside bundle 2 decides it (rule 2); P02_Q2_JUDGE=1 judges it (the local mutation
+  // check of 04-build-14).
+  it("(Q2, printed only) outside the lock, once the store is ready, walView issues the WAL's readFile in the same tick it is called", async () => {
+    const wal = newWal("q2");
+    const store = new FileWriteAheadPaymentStore(wal);
+    await store.recordSignedInFlight(rec("seen"));
+    await store.walView(); // the store's preload is done by now
+    const norm = (p: string) => {
+      let x = p;
+      try {
+        x = realpathSync.native(p);
+      } catch {
+        // not there: compare as given
+      }
+      return process.platform === "win32" ? x.toLowerCase() : x;
+    };
+    const issued: string[] = [];
+    const orig = fs.promises.readFile;
+    fs.promises.readFile = function (this: unknown, p: unknown, ...rest: unknown[]) {
+      issued.push(String(p));
+      return (orig as (...a: unknown[]) => Promise<unknown>).call(this, p, ...rest);
+    } as typeof orig;
+    syncBuiltinESMExports();
+    let sameTick = false;
+    try {
+      const pending = store.walView();
+      sameTick = issued.some((p) => norm(p) === norm(wal));
+      await pending;
+    } finally {
+      fs.promises.readFile = orig;
+      syncBuiltinESMExports();
+    }
+    console.log(`P02Q2 sameTick=${sameTick} (printed only until outside bundle 2; P02_Q2_JUDGE=1 judges it)`);
+    if (process.env.P02_Q2_JUDGE === "1") expect(sameTick, "walView did not issue the WAL's readFile in the same tick").toBe(true);
+  });
 });
 
 describe("P0-2 05ze decision 3: a signed payment that was not sent gives its debit back, whatever stopped it", { timeout: 30_000 }, () => {

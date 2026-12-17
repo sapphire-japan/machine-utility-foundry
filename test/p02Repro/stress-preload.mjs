@@ -15,9 +15,11 @@
 //     With them a "double" is judged by what the call could see, not guessed from the server's times.
 //  5. (05z K8) Tells the test when each paid tool call STARTED and when its first WAL read was done, in the
 //     clock process.hrtime (ms; host-wide monotonic, comparable across processes on one host; 05zj A):
-//     - {t:"start", rpcId, name, key, at}: FoundryLocalMcpBridge.handleRemoteFoundryToolCall was entered (the
+//     - {t:"start", rpcId, name, key} then {t:"startAt", rpcId, at}: FoundryLocalMcpBridge.handleRemoteFoundryToolCall
+//       was entered; `at` is taken after the first send, right before the call (05zx) (the
 //       call starts; 05z K3 takes the arrival copy right after this, before the unpaid request);
-//     - {t:"arrivalRead", rpcId, readStart, readDone}: the first WAL read (readRaw) made inside that call.
+//     - {t:"arrivalRead", rpcId, at, readStart, readDone, first}: the first WAL readFile issued inside that call
+//       (05zx: where readFile is issued; first = the process's first one).
 //     The "settled" message also carries writeStartP / writtenAtP in the same clock.
 //  P02_STRESS_DELAYS=0 turns the holds of 2 and 3 off (natural timing); anything else keeps them (default).
 // Nothing is written to stdout.
@@ -104,28 +106,51 @@ if (DIST) {
       return out;
     };
   }
-  // 5: the first WAL read inside a call (the arrival copy at HEAD: readArrival -> walView -> readRaw). The
-  // store's op queue runs it in the call's async context, so the call it belongs to is known.
-  if (proto && typeof proto.readRaw === "function") {
-    const origRead = proto.readRaw;
-    proto.readRaw = async function (...a) {
-      const ctx = callCtx.getStore();
-      if (!ctx || ctx.read) return origRead.apply(this, a);
-      ctx.read = true;
-      const readStart = perfNow();
-      const out = await origRead.apply(this, a);
-      process.send?.({ t: "arrivalRead", rpcId: ctx.id, readStart, readDone: perfNow() });
-      return out;
-    };
-  }
-  // 5: the call's start, before anything of the SDK's runs for it.
+  // 5: the call's start, before anything of the SDK's runs for it. 05zx: `at` is taken after the IPC send of
+  // "start" and right before the call, so the send is not in entryLag (04-build-12 2.2: p99 2.6 ms); it goes
+  // to the test in "startAt", sent once the call's synchronous part has run (the arrival read is issued by then
+  // where it has no await before it).
   const bridge = (await import(pathToFileURL(join(DIST, "mcpStdioBridge.js")).href)).FoundryLocalMcpBridge?.prototype;
   if (bridge && typeof bridge.handleRemoteFoundryToolCall === "function") {
     const origCall = bridge.handleRemoteFoundryToolCall;
     bridge.handleRemoteFoundryToolCall = function (id, name, args) {
-      const at = perfNow();
-      process.send?.({ t: "start", rpcId: id, name, key: args?.k, at });
-      return callCtx.run({ id, read: false }, () => origCall.call(this, id, name, args));
+      process.send?.({ t: "start", rpcId: id, name, key: args?.k });
+      const ctx = { id, read: false, at: 0 };
+      ctx.at = perfNow();
+      const out = callCtx.run(ctx, () => origCall.call(this, id, name, args));
+      process.send?.({ t: "startAt", rpcId: id, at: ctx.at });
+      return out;
     };
   }
+}
+
+// 5: the first WAL read inside a call (the arrival copy: readArrival -> walView -> readFile of the WAL, outside the
+// lock). 05zx: measured where fs.promises.readFile is ISSUED for the WAL, so the same moment is measured before
+// and after the store reads without awaits first (05zx B1); the read runs in the call's async context, so the
+// call it belongs to is known. `first`: the first such read of this process (just after it started: modules
+// load then).
+let arrivalReadsSeen = 0;
+// Whether `p` is the WAL, with as little synchronous work as can be (the read is in flight meanwhile): the path as
+// given first (the SDK reads it by its absolute path after B1), then the WAL's real path, found once it exists.
+let walReal = null;
+const isWal = (p) => {
+  if (same(p, WAL)) return true;
+  if (walReal === null && fs.existsSync(WAL)) walReal = realOf(WAL);
+  return walReal !== null && same(realOf(p), walReal);
+};
+if (DIST && WAL) {
+  const origReadFile = fs.promises.readFile;
+  fs.promises.readFile = function (p, ...rest) {
+    const ctx = callCtx.getStore();
+    if (!ctx || ctx.read || typeof p !== "string") return origReadFile.call(this, p, ...rest);
+    const readStart = perfNow();
+    const out = origReadFile.call(this, p, ...rest);
+    if (!isWal(p)) return out;
+    ctx.read = true;
+    const first = arrivalReadsSeen++ === 0;
+    const tell = () => process.send?.({ t: "arrivalRead", rpcId: ctx.id, at: ctx.at, readStart, readDone: perfNow(), first });
+    out.then(tell, tell);
+    return out;
+  };
+  syncBuiltinESMExports();
 }

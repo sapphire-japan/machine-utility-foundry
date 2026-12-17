@@ -204,6 +204,8 @@ interface Mods {
 }
 
 let modsPromise: Promise<Mods> | null = null;
+/** The modules once loaded (05zx B1: read without waiting by `holdsNoWalLockNow`). */
+let modsLoaded: Mods | null = null;
 function loadMods(): Promise<Mods> {
   if (!modsPromise) {
     modsPromise = (async () => {
@@ -217,7 +219,7 @@ function loadMods(): Promise<Mods> {
         imp("node:async_hooks"),
       ]);
       const AsyncLocalStorage = (ah as AsyncHooksMod).AsyncLocalStorage;
-      return {
+      modsLoaded = {
         fs: fs as FsMod,
         path: path as PathMod,
         os: os as OsMod,
@@ -225,6 +227,7 @@ function loadMods(): Promise<Mods> {
         cp: cp as CpMod,
         als: new AsyncLocalStorage<ReadonlyMap<string, WalLockContext>>(),
       };
+      return modsLoaded;
     })();
     modsPromise.catch(() => {
       modsPromise = null;
@@ -1160,6 +1163,25 @@ export async function withWalLock<T>(
     releaseQueue();
     if (inProcessTails.get(key) === tail) inProcessTails.delete(key);
   }
+}
+
+/** 05zx B1: starts loading this module's Node modules (once). Opens nothing; never rejects (a later use retries). */
+export function preloadWalLock(): Promise<void> {
+  return loadMods().then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/**
+ * 05zx B1: true only when it is known, without waiting, that the current async call chain holds no payment lock
+ * of any WAL: the modules are loaded and the chain's lock store is empty. False when it holds one, or when the
+ * modules are not loaded yet (nothing is known then): the caller takes the path that waits (`currentWalLock`).
+ */
+export function holdsNoWalLockNow(): boolean {
+  if (!modsLoaded) return false;
+  const held = modsLoaded.als.getStore();
+  return !held || held.size === 0;
 }
 
 /**
