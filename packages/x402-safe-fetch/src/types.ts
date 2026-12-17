@@ -489,6 +489,15 @@ export class X402OutcomeUnknownError extends Error {
    * `failoverOnUnknownOutcome: true` (P0-2, 05z K1).
    */
   public readonly haltFailover: boolean;
+  /**
+   * "oracle" (05zzp P6): this is about the paid Foundry Oracle probe made before paying `probedTargetUrl`
+   * (`targetUrl` and `attempt` are the Oracle call's). The endpoint asked for was NOT signed or paid by this call,
+   * and `fetchWithSafeFailover` goes on to its next URL, unless `haltFailover` (another attempt of the same Oracle
+   * call blocked it: another process running the same step, or an earlier call whose attempt is still unresolved). "target": about the endpoint asked for.
+   */
+  public readonly stage: "target" | "oracle";
+  /** With stage "oracle": the endpoint the Oracle was probing (not paid by this call). */
+  public readonly probedTargetUrl?: string;
 
   constructor(params: {
     message: string;
@@ -496,11 +505,15 @@ export class X402OutcomeUnknownError extends Error {
     attempt: PaymentAttemptRecord;
     cause?: unknown;
     haltFailover?: boolean;
+    stage?: "target" | "oracle";
+    probedTargetUrl?: string;
   }) {
     super(params.message, params.cause !== undefined ? { cause: params.cause } : undefined);
     this.name = "X402OutcomeUnknownError";
     this.targetUrl = params.targetUrl;
     this.attempt = params.attempt;
     this.haltFailover = params.haltFailover === true;
+    this.stage = params.stage ?? "target";
+    if (params.probedTargetUrl !== undefined) this.probedTargetUrl = params.probedTargetUrl;
   }
 }

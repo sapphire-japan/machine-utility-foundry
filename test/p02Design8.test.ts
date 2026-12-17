@@ -231,6 +231,27 @@ afterAll(() => {
 describe("P0-2 03-design 8 (missing per 05x 4-4) and 05z K9", { timeout: 30_000 }, () => {
   // ------------------------------------------------------------------------------------------- (c2) pidNs
   it.runIf(IS_LINUX)(
+    "(c3, Linux, 05zzp P12) a ticket of this kernel and pid namespace but another time namespace is unverifiable: never passed over, even with a dead pid",
+    async () => {
+      const id = await realIdentity();
+      expect(typeof id.timeNs).toBe("string"); // a time namespace, or "none" where the kernel has none
+      const pid = await deadPid();
+      const b = await startChild();
+      const wal = newWal("other-timens");
+      await b.run({ op: "paths", wals: [wal] });
+      writeTicket(wal, 7, { ...id, pid, timeNs: "time:[4026531999]", instanceId: "a".repeat(32) });
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+      expect(ticketNames(wal)).toEqual(["g-7"]);
+
+      // Sanity: the same ticket with THIS time namespace is judged (dead pid) and taken.
+      const wal2 = newWal("same-timens");
+      await b.run({ op: "paths", wals: [wal2] });
+      writeTicket(wal2, 7, { ...id, pid, instanceId: "a".repeat(32) });
+      expect(await b.run({ op: "lock", wal: wal2, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 8 });
+    },
+  );
+
+  it.runIf(IS_LINUX)(
     "(c2, Linux) a ticket of this kernel but another pid namespace is unverifiable: never passed over, even with a dead pid",
     async () => {
       const id = await realIdentity();

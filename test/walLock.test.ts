@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -30,6 +31,9 @@ const NO_SPAWN = join(HERE, "walLock", "no-spawn-preload.mjs");
 const FAIL_REL = join(HERE, "walLock", "fail-rel-preload.mjs");
 const EMPTY_TICKET = join(HERE, "walLock", "empty-ticket-preload.mjs");
 const STALE = join(HERE, "walLock", "stale-view-preload.mjs");
+const FLAKY_READBACK = join(HERE, "walLock", "flaky-readback-preload.mjs");
+const FAKE_LINUX = join(HERE, "walLock", "fake-linux-preload.mjs");
+const CLOCK_BACK = join(HERE, "walLock", "clock-back-preload.mjs");
 const IS_WIN = process.platform === "win32";
 
 let BUILD = "";
@@ -433,6 +437,76 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     await sleep(2500);
     expect(existsSync(join(lockDirOf(wal), `g-${r1.gen}.${a.instanceId}.rel`))).toBe(true);
     expect((await b.run({ op: "lock", wal, diskWaitMs: 600 })).ok).toBe(true);
+  }, 30_000);
+
+  // 05zzp P12, on any OS through a process that says it is Linux (test/walLock/fake-linux-preload.mjs; the real
+  // Linux test is p02Design8 (c3)). The ticket's holder is alive (this test process) but its start ticks differ from
+  // what this "kernel" says: judged, it reads as dead and is passed over. Only a ticket of the same time namespace is
+  // judged; another, or an unknown one, is unverifiable (never passed over).
+  it.each([
+    ["another time namespace", "time:[4026531834]", "time:[4026532999]", "unverifiable"],
+    ["the same time namespace (judged)", "time:[4026531834]", "time:[4026531834]", "judged"],
+    ["a ticket written before timeNs, in a kernel with time namespaces", "time:[4026531834]", undefined, "unverifiable"],
+    ["a ticket written before timeNs, in a kernel without them (ENOENT: none)", "ENOENT", undefined, "judged"],
+    ["this process's time namespace could not be read (EACCES)", "EACCES", "time:[4026531834]", "unverifiable"],
+  ] as const)("(P12, 05zzp) a Linux ticket of %s", async (_n, mine, ticketNs, expected) => {
+    const wal = newWal("timens");
+    const b = await startChild({
+      execArgv: ["--import", pathToFileURL(FAKE_LINUX).href],
+      env: { P02_FAKE_TIMENS: mine, P02_FAKE_OTHER_TICKS: "999" },
+    });
+    await b.run({ op: "paths", wals: [wal] });
+    writeTicket(wal, 7, {
+      v: 1,
+      instanceId: "a".repeat(32),
+      pid: process.pid, // alive
+      platform: "linux",
+      acquiredAtMs: Date.now(),
+      kernelId: "11111111-2222-3333-4444-555555555555",
+      pidNs: "pid:[4026531836]",
+      startTicks: "555", // not what this "kernel" says for that pid: judged, the holder reads as dead
+      ...(ticketNs === undefined ? {} : { timeNs: ticketNs }),
+    });
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
+    if (expected === "unverifiable") {
+      expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+      expect(ticketNames(wal)).toEqual(["g-7"]);
+    } else {
+      expect(r).toMatchObject({ ok: true, gen: 8 });
+    }
+  });
+
+  it("(P13-1, 05zzp) the wall clock is set back 10 minutes while a call waits for the lock: the wait still ends after diskWaitMs", async () => {
+    const wal = newWal("clock-back");
+    const flag = join(dirname(wal), "clock-back.flag");
+    const a = await startChild();
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(CLOCK_BACK).href], env: { P02_CLOCK_BACK_FLAG: flag } });
+    const hold = startLock(a, { wal, waitRelease: true });
+    await hold.held();
+    writeFileSync(flag, "");
+    const t0 = performance.now();
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 800 });
+    const waited = performance.now() - t0;
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    expect(waited).toBeGreaterThanOrEqual(700);
+    expect(waited).toBeLessThan(8000); // before 05zzp P13-1: 10 minutes more (the deadline was on the wall clock)
+    a.release(hold.id);
+    await hold.done;
+  }, 30_000);
+
+  it("(P8, 05zzp) our ticket does not read back once and its release marker fails once: it is released all the same, the lock is not kept from everyone", async () => {
+    const wal = newWal("flaky-readback");
+    // The lock folder as the lock names it (next to the WAL's real path; macOS's /var is /private/var).
+    const lockDir = join(realpathSync.native(dirname(wal)), "wal.jsonl.lock.d");
+    const a = await startChild({ execArgv: ["--import", pathToFileURL(FLAKY_READBACK).href], env: { P02_FLAKY_DIR: lockDir } });
+    const b = await startChild();
+    const ra = await a.run({ op: "lock", wal, diskWaitMs: 2000 });
+    // g-1 did not read back as a's, and its marker failed once: before 05zzp P8 nothing tried again, so g-1 stayed a
+    // live ticket of a (a and everyone else refused for as long as a lives).
+    expect(existsSync(join(lockDirOf(wal), `g-1.${a.instanceId}.rel`))).toBe(true);
+    expect(ra).toMatchObject({ ok: true });
+    expect(ra.gen).toBeGreaterThan(1);
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 2000 })).toMatchObject({ ok: true });
   }, 30_000);
 
   it("(e6) without hard links the lock falls back to O_EXCL tickets and still excludes other processes", async () => {

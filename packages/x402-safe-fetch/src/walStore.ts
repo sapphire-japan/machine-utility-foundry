@@ -373,6 +373,49 @@ async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): P
   await handle.sync();
 }
 
+/** The barrier `ensureTailBarrier` writes: a line of its own that seals off a fragment before it. */
+const TAIL_BARRIER_LINE = '{"op":"tail_barrier"}';
+
+/** A barrier line, or the start of one that a crash cut short (05zzp P7). */
+function isBarrierOrCutBarrier(trimmed: string): boolean {
+  return trimmed.length > 0 && TAIL_BARRIER_LINE.startsWith(trimmed);
+}
+
+/** Whether the last non-empty line of `tail` (the end of the WAL) cannot be read as an entry (05zzp P7). */
+function lastLineUnreadable(tail: string): boolean {
+  const lines = tail.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i]!.trim();
+    if (!t) continue;
+    try {
+      JSON.parse(t);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The end of the WAL, long enough to hold its whole last non-empty line (read backwards in growing pieces, at most
+ * the whole file). A piece that starts inside a line only cuts a line before the last one.
+ */
+async function readTail(rh: StructuralFsHandle, size: number): Promise<string> {
+  const decoder = new TextDecoder();
+  for (let len = Math.min(size, 4096); ; len = Math.min(size, len * 4)) {
+    const buf = new Uint8Array(len);
+    let got = 0;
+    while (got < len) {
+      const { bytesRead } = await rh.read(buf, got, len - got, size - len + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    const text = decoder.decode(buf.subarray(0, got));
+    if (len >= size || /\n[^\n]*\S[^\n]*\s*$/.test(text)) return text;
+  }
+}
+
 function replayRecordsFromRaw(raw: string): Map<string, PaymentAttemptRecord> {
   return replayWal(raw).byId;
 }
@@ -391,13 +434,26 @@ function replayWal(raw: string): {
   let compaction: { id: string; prev: string | null } | null = null;
   const addedSinceCompaction = new Set<string>();
   const lines = raw.split(/\r?\n/);
-  const endsWithNewline = raw.endsWith("\n");
   let lastNonEmptyIdx = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i]!.trim().length > 0) {
       lastNonEmptyIdx = i;
       break;
     }
+  }
+
+  // 05zzp P7: whether line i is sealed: past the barriers cut short after it (a writer that died mid-barrier leaves
+  // the fragment it sealed followed by part of the barrier, or by its leading newline alone), the next non-empty line
+  // is a whole barrier, or there is none. This holds where every non-empty line after it is a barrier or a cut one
+  // (05zzo), and also where a cut barrier was followed by a whole one and then by new entries (the next writer seals
+  // the cut barrier with a whole one before it appends).
+  const sealedAfter: boolean[] = new Array(lines.length).fill(true);
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const next = lines[i + 1]!.trim();
+    if (next.length === 0) sealedAfter[i] = sealedAfter[i + 1]!;
+    else if (next === TAIL_BARRIER_LINE) sealedAfter[i] = true;
+    else if (isBarrierOrCutBarrier(next)) sealedAfter[i] = sealedAfter[i + 1]!;
+    else sealedAfter[i] = false;
   }
 
   const byId = new Map<string, PaymentAttemptRecord>();
@@ -409,10 +465,11 @@ function replayWal(raw: string): {
     try {
       parsed = JSON.parse(trimmed) as WalEntry;
     } catch (err) {
-      // Tolerate an incomplete EOF fragment only if it is still at the tail without `\n` OR was
-      // explicitly sealed off by `ensureTailBarrier` (`op: tail_barrier`) on recovery.
+      // An incomplete fragment left by a writer that died mid-line is tolerated: at the tail (the last non-empty
+      // line, with or without its newline; 05zzp P7), or sealed off by `ensureTailBarrier` (the next line is a
+      // barrier, as 0.4.6 also reads it), or sealed past barriers cut short (05zzp P7).
       const nextTrimmed = i + 1 < lines.length ? lines[i + 1]!.trim() : "";
-      if ((i === lastNonEmptyIdx && !endsWithNewline) || nextTrimmed === '{"op":"tail_barrier"}') {
+      if (i === lastNonEmptyIdx || nextTrimmed === TAIL_BARRIER_LINE || sealedAfter[i]) {
         continue;
       }
       // 05zzk P5: marked as damage (`walCorrupt`), so a paid call is refused as WAL_UNREADABLE with this text,
@@ -724,24 +781,30 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   }
 
   /** Checks the last byte on every append (another process may have died mid-line; 03-design 4.4). */
+  // 05zzp P7: also when the WAL ends with a newline but its last non-empty line cannot be read (a writer died while
+  // writing a barrier: the fragment then ends with the barrier's leading newline, or with part of the barrier). The
+  // barrier stays a line of its own (0.4.6 reads a fragment followed by a barrier line): a newline is put first only
+  // where the WAL does not end with one.
   private async ensureTailBarrier(fs: StructuralFsPromises, ctx: WalLockContext): Promise<void> {
     const rh = await this.openWalInLock(fs, ctx, "r");
     let lastByte = 0x0a;
+    let unreadableTail = false;
     try {
       const size = Number((await rh.stat()).size);
       if (size > 0) {
         const buf = new Uint8Array(1);
         const { bytesRead } = await rh.read(buf, 0, 1, size - 1);
         if (bytesRead === 1) lastByte = buf[0]!;
+        if (lastByte === 0x0a) unreadableTail = lastLineUnreadable(await readTail(rh, size));
       }
     } finally {
       await rh.close();
     }
-    if (lastByte !== 0x0a) {
+    if (lastByte !== 0x0a || unreadableTail) {
       await ctx.assertHeld();
       const ah = await this.openWalInLock(fs, ctx, "a");
       try {
-        await writeFullAndSync(ah, '\n{"op":"tail_barrier"}\n');
+        await writeFullAndSync(ah, `${lastByte === 0x0a ? "" : "\n"}${TAIL_BARRIER_LINE}\n`);
       } finally {
         await ah.close();
       }

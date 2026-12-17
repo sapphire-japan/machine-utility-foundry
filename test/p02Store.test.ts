@@ -659,6 +659,31 @@ describe.skipIf(!RUN_046)("P0-2 stage 3 (l): WALs written by 0.4.6 and by this v
     const s046 = new old.FileWriteAheadPaymentStore(wal);
     expect((await s046.listUnresolved()).map((r) => r.attemptId)).toEqual(["u1"]); // 0.4.6 ignores the orphan
   });
+
+  // 05zzp P7: the barrier stays a line of its own, so a WAL this version sealed reads in 0.4.6 too.
+  it.each([
+    ["the barrier was not begun", ""],
+    ["only the barrier's leading newline was written (05zzp P7)", "\n"],
+  ])("(l, 05zzp P7) a fragment that %s, sealed by this version's next append, is read by 0.4.6", async (_n, tail) => {
+    const old = await load046();
+    const wal = newWal("l3");
+    writeFileSync(wal, `${JSON.stringify({ op: "insert", record: rec("u1") })}\n{"op":"insert","record":{"attemptId":"cut${tail}`);
+    const now = new FileWriteAheadPaymentStore(wal);
+    await now.recordSignedInFlight(rec("u2"));
+    const s046 = new old.FileWriteAheadPaymentStore(wal);
+    expect((await s046.listUnresolved()).map((r) => r.attemptId).sort()).toEqual(["u1", "u2"]);
+  });
+
+  // 05zzp P7, the limit: a barrier cut short is read by this version only (0.4.6 never read it either).
+  it("(l, 05zzp P7) a fragment followed by a barrier cut short, sealed by this version: read by this version; 0.4.6 still calls it damaged", async () => {
+    const old = await load046();
+    const wal = newWal("l4");
+    writeFileSync(wal, `${JSON.stringify({ op: "insert", record: rec("u1") })}\n{"op":"insert","record":{"attemptId":"cut\n{"op":"tail_`);
+    const now = new FileWriteAheadPaymentStore(wal);
+    await now.recordSignedInFlight(rec("u2"));
+    expect((await new FileWriteAheadPaymentStore(wal).listUnresolved()).map((r) => r.attemptId).sort()).toEqual(["u1", "u2"]);
+    await expect(new old.FileWriteAheadPaymentStore(wal).listUnresolved()).rejects.toThrow(/Corrupted WAL entry at line 2/);
+  });
 });
 
 // ---------- a real second process holding the lock (test/walLock/child.mjs) ----------

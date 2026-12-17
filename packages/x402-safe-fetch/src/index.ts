@@ -27,6 +27,7 @@ export {
   type PaymentAttemptState,
   type PaymentAttemptStore,
   type PaymentLock,
+  type PaymentWalView,
   type QuarantinedCandidateSummary,
   type RecommendPick,
   type RecommendX402Result,

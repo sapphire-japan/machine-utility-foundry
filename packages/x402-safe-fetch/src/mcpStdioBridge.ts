@@ -602,11 +602,19 @@ export class FoundryLocalMcpBridge {
                   state: "RECONCILED_SETTLED",
                   updatedAtUtc: reconIso,
                 };
-                await writeIfUnchanged(u, { state: "RECONCILED_SETTLED", updatedAtUtc: reconIso });
-                if (this.settledRetryCooldownMs > 0) {
+                // 05zzp P9-3: the cooldown stands only for what the WAL says: this result was written, or the record
+                // is RECONCILED_SETTLED now anyway. A result not written (the record changed meanwhile) sets none.
+                let cooldownRec: PaymentAttemptRecord | undefined;
+                if (await writeIfUnchanged(u, { state: "RECONCILED_SETTLED", updatedAtUtc: reconIso })) {
+                  cooldownRec = settledRec;
+                } else if (store.listAttemptsOfRequest) {
+                  const now = (await store.listAttemptsOfRequest(u.requestDigest)).find((r) => r.attemptId === u.attemptId);
+                  if (now?.state === "RECONCILED_SETTLED") cooldownRec = now;
+                }
+                if (cooldownRec && this.settledRetryCooldownMs > 0) {
                   this.localSettledCooldowns.set(u.requestDigest, {
                     atMs: Date.now(),
-                    record: settledRec,
+                    record: cooldownRec,
                   });
                 }
               }
@@ -846,6 +854,23 @@ export class FoundryLocalMcpBridge {
         this.sessionSpentMicro -= unsentDebitMicro;
         settledThisCallMicro -= unsentDebitMicro;
         unsentDebitMicro = 0n;
+      }
+      // 05zzp P6: the Oracle's own paid call failed or was refused before this URL was signed. Reported apart: this
+      // URL was not paid (no settled state, no doNotRetry for it); the Oracle call's record is given as its own.
+      if (err instanceof X402OutcomeUnknownError && err.stage === "oracle") {
+        return toolResultPayload(
+          {
+            url: safeUrl.toString(),
+            blockedOrFailed: true,
+            code: "ORACLE_STAGE_FAILED",
+            targetSigned: false,
+            oracleStage: { url: err.targetUrl, state: err.attempt.state, attempt: err.attempt },
+            error: err.message,
+            signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
+            sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
+          },
+          true,
+        );
       }
       if (err instanceof X402OutcomeUnknownError) {
         return toolResultPayload(

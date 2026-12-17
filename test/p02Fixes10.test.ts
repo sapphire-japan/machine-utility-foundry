@@ -1250,6 +1250,28 @@ describe("P0-2 05ze: the arrival copy does not wait in the store's op queue", { 
     const freeCall = make(true);
     expect((await freeCall.f(TARGET, POST)).status).toBe(200);
   });
+
+  // 05zzr 2 (05zzq §2): a process with no getBuiltinModule at all (Node 20.0-20.15; engines ">=20.0.0") is never left
+  // refusing: once the store's preload is done, a paid call on each entry is paid once. In a child process, so that
+  // the SDK's modules are loaded by the asynchronous path only (this test process has them loaded already).
+  it("(P2-after-preload, 05zzr) no getBuiltinModule in the process: after the preload, a paid call on each entry is paid once, never WAL_LOCK_BUSY", async () => {
+    const work = mkdtempSync(join(tmpdir(), "p02-s10-nbg-"));
+    const child = spawn(process.execPath, [join(HERE, "p02Clock", "no-builtin-getter.mjs"), DIST, work], { stdio: ["ignore", "pipe", "pipe"] });
+    children.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.on("data", (d) => (stdout += d));
+    child.stderr!.on("data", (d) => (stderr += d));
+    const code = await new Promise<number | null>((r) => child.once("exit", r));
+    expect(code, stderr).toBe(0);
+    const out = JSON.parse(stdout.trim().split("\n").pop()!);
+    console.log(`P02NBG ${JSON.stringify(out)}`);
+    expect(out.getter).toBe("none");
+    expect(out.paths.sdk).toEqual({ status: 200, sends: 1, inserts: 1 });
+    expect(out.paths.mcp).toMatchObject({ isError: false, sends: 1, inserts: 1 });
+    expect(out.paths.safe).toMatchObject({ isError: false, httpStatus: 200, sends: 1, inserts: 1 });
+    expect(JSON.stringify(out)).not.toMatch(/WAL_LOCK_BUSY|could not be read when this call started/);
+  });
 });
 
 describe("P0-2 05ze decision 3: a signed payment that was not sent gives its debit back, whatever stopped it", { timeout: 30_000 }, () => {

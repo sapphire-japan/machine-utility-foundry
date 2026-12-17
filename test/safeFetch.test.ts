@@ -2081,15 +2081,17 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       expect(postCompactOps).toEqual(["compact"]);
 
       // Interior corruption followed by valid lines MUST fail closed instead of silently ignoring
-      await writeFile(
-        crashWalPath,
-        `{"op":"insert","record":{"attemptId":"x","requestDigest":"${"b".repeat(64)}","targetUrl":"${primaryUrl}","method":"GET","authorizer":null,"payTo":null,"asset":null,"amountAtomic":null,"nonce":null,"validBefore":null,"state":"SIGNED_IN_FLIGHT","createdAtUtc":"2026-12-04T00:00:00.000Z","updatedAtUtc":"2026-12-04T00:00:00.000Z"}}\nCORRUPTED_INTERIOR_LINE\n`,
-        "utf8",
-      );
+      const insertX = `{"op":"insert","record":{"attemptId":"x","requestDigest":"${"b".repeat(64)}","targetUrl":"${primaryUrl}","method":"GET","authorizer":null,"payTo":null,"asset":null,"amountAtomic":null,"nonce":null,"validBefore":null,"state":"SIGNED_IN_FLIGHT","createdAtUtc":"2026-12-04T00:00:00.000Z","updatedAtUtc":"2026-12-04T00:00:00.000Z"}}`;
+      await writeFile(crashWalPath, `${insertX}\nCORRUPTED_INTERIOR_LINE\n${insertX.replace('"attemptId":"x"', '"attemptId":"y"')}\n`, "utf8");
       await appendFile(crashWalPath, "", "utf8");
       await expect(new FileWriteAheadPaymentStore(crashWalPath).listUnresolved()).rejects.toThrow(
         "Corrupted WAL entry",
       );
+      // P0-2 05zzp P7 (decision of 05zzo): an unreadable LAST non-empty line is a write cut short (also when its
+      // newline, or part of the tail barrier after it, was written) and is skipped; the next append seals it with
+      // a barrier. Before 05zzp this case (nothing after the damaged line) was refused as corrupt.
+      await writeFile(crashWalPath, `${insertX}\nCORRUPTED_INTERIOR_LINE\n`, "utf8");
+      expect((await new FileWriteAheadPaymentStore(crashWalPath).listUnresolved()).map((r) => r.attemptId)).toEqual(["x"]);
     } finally {
       await unlink(crashWalPath).catch(() => {});
     }

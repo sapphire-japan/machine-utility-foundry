@@ -625,7 +625,7 @@ export function wrapFetchWithSafeX402(
           rawFetch,
         });
       },
-      onBlocked: async (block) => {
+      onBlocked: (block) => markBlocked(async () => {
         await cancelChallenge();
         if (block.kind === "cooldown") {
           throw new X402OutcomeUnknownError({
@@ -656,7 +656,7 @@ export function wrapFetchWithSafeX402(
           attempt: block.record,
           message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) exists in WAL`,
         });
-      },
+      }),
       signAndRecord: async (lock) => {
         let signedHeaders: Record<string, string> | null = null;
         if (options?.paymentAdapter) {
@@ -872,6 +872,15 @@ export function wrapFetchWithSafeX402(
     } else {
       arrival = await readArrival(attemptStore);
     }
+    return safeX402FetchFrom(arrival, input, init);
+  };
+
+  // 05zzp P3: one call with a copy its caller took (fetchWithSafeFailover at its entry); never reads the WAL itself.
+  const safeX402FetchFrom = async (
+    arrival: ArrivalCopy,
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
     const prepared = await prepareReplayableRequest(input, init);
     const parsedTarget = new URL(prepared.url);
 
@@ -1040,6 +1049,23 @@ export function wrapFetchWithSafeX402(
       // The target's 402 body is closed if the Oracle's call throws (review of 05z: its arrival read may refuse).
       const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod).catch(async (oracleErr: unknown) => {
         await challengeRes.body?.cancel().catch(() => {});
+        // 05zzp P6: a refusal or unknown outcome of the Oracle's own paid call is returned apart from the target's
+        // settlement: the target was not signed. Its record stays the Oracle call's (never the target's).
+        // A block by another attempt of the same Oracle call (another process running the same step, or an earlier
+        // call whose Oracle attempt is still unresolved) keeps failover from going on (haltFailover): another process
+        // may be paying this target now. Only the Oracle call's own
+        // failure (its request dropped, or a non-2xx after its fee was signed) lets failover try the next URL.
+        if (oracleErr instanceof X402OutcomeUnknownError && oracleErr.stage === "target") {
+          throw new X402OutcomeUnknownError({
+            message: `Oracle stage before paying ${prepared.url} (not signed): ${oracleErr.message}`,
+            targetUrl: oracleErr.targetUrl,
+            attempt: oracleErr.attempt,
+            haltFailover: oracleErr.haltFailover || blockedErrors.has(oracleErr),
+            stage: "oracle",
+            probedTargetUrl: prepared.url,
+            cause: oracleErr,
+          });
+        }
         throw oracleErr;
       });
       const sigOk = await verifier.verifyCounterpartyProbeResult(freshVerdict);
@@ -1214,6 +1240,10 @@ export function wrapFetchWithSafeX402(
     return paidRes;
   };
 
+  failoverRoutes.set(safeX402Fetch, {
+    takeArrival: () => readArrival(attemptStore),
+    fetchFrom: safeX402FetchFrom,
+  });
   return Object.assign(safeX402Fetch, {
     async seedVerifiedVerdict(probe: CounterpartyProbeResult): Promise<boolean> {
       const ok = await verifier.verifyCounterpartyProbeResult(probe);
@@ -1244,8 +1274,37 @@ type CreateSafeX402FetchOptions = SafeX402FetchOptions & {
   digestMutex?: KeyedMutex;
 };
 
+/**
+ * 05zzp P6 (review of the change): the errors a paid section threw because of ANOTHER attempt of the same call (in
+ * flight, settled, settled together, or in its cooldown), as opposed to the call's own payment failing. For the
+ * Oracle's call, such a block means another process is running the same failover step: failover must stop then.
+ */
+const blockedErrors = new WeakSet<object>();
+async function markBlocked<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err !== null && typeof err === "object") blockedErrors.add(err);
+    throw err;
+  }
+}
+
 /** 05zzk §5: arrival copies handed to `wrapFetchWithSafeX402` inside the package, keyed by its options object. */
 const presetArrivals = new WeakMap<object, ArrivalCopy>();
+
+/**
+ * 05zzp P3: package-internal (never an option, a field or an export): for each fetch `wrapFetchWithSafeX402` made,
+ * how `fetchWithSafeFailover` takes one arrival copy from its WAL at its own entry and calls each candidate with
+ * that copy. A fetch the user wrapped around it is not in here: each of its calls reads its own copy (a remaining
+ * way, written in 04-build-17).
+ */
+const failoverRoutes = new WeakMap<
+  object,
+  {
+    takeArrival: () => Promise<ArrivalCopy>;
+    fetchFrom: (arrival: ArrivalCopy, input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  }
+>();
 
 /**
  * Package-internal (not exported from index.ts): `createSafeX402Fetch` whose FIRST call uses `arrival`, a copy the
@@ -1292,6 +1351,8 @@ export interface SafeFailoverAttempt {
   error?: string;
   outcomeState?: FailoverAttemptOutcomeState;
   attemptRecord?: PaymentAttemptRecord;
+  /** 05zzp P6: the record of the Oracle's own paid call when that stage failed (this URL itself was not signed). */
+  oracleAttempt?: PaymentAttemptRecord;
 }
 
 export interface SafeFailoverResult {
@@ -1330,6 +1391,15 @@ export async function fetchWithSafeFailover(params: {
   rawFetch?: FetchLike;
   verifier?: JwksVerdictVerifier;
 }): Promise<SafeFailoverResult> {
+  // 05zzp P3: what the WAL holds when this failover starts, taken once, before route-plan and recommend. Every
+  // candidate is called with this copy (none reads again), so an attempt of a candidate's call that another process
+  // adds while this failover runs is one that ran together with it. A copy that could not be taken is refused at
+  // the first paid point (a free candidate still passes). Never given to the Oracle's own calls.
+  const route = failoverRoutes.get(params.safeFetch);
+  const failoverArrival = route ? await route.takeArrival() : undefined;
+  const callCandidate = (url: string, init: RequestInit | undefined): Promise<Response> =>
+    route && failoverArrival !== undefined ? route.fetchFrom(failoverArrival, url, init) : params.safeFetch(url, init);
+
   const foundryOrigin = (params.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
   const verifier =
     params.verifier ??
@@ -1437,7 +1507,7 @@ export async function fetchWithSafeFailover(params: {
         : undefined;
 
     try {
-      const res = await params.safeFetch(target.url, effectiveInit);
+      const res = await callCandidate(target.url, effectiveInit);
       const tracked = getPaymentAttemptForResponse(res);
       if (res.ok) {
         attempts.push({
@@ -1492,6 +1562,22 @@ export async function fetchWithSafeFailover(params: {
         outcomeState: "PRE_SIGN_FAILED",
       });
     } catch (err) {
+      // 05zzp P6: the Oracle stage failed before this target was signed: the target was not paid. If the Oracle's
+      // own call failed, the next URL is tried (its Oracle call is a call of its own). If another attempt of the same
+      // Oracle call blocked it (haltFailover: another process is running this same step and may be paying this
+      // target), failover stops, as 05z K1 does for the target itself.
+      if (err instanceof X402OutcomeUnknownError && err.stage === "oracle") {
+        lastError = err;
+        attempts.push({
+          url: target.url,
+          ok: false,
+          error: err.message,
+          outcomeState: "PRE_SIGN_FAILED",
+          oracleAttempt: err.attempt,
+        });
+        if (err.haltFailover) throw err;
+        continue;
+      }
       if (err instanceof X402OutcomeUnknownError) {
         lastError = err;
         attempts.push({

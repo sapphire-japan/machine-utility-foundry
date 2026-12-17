@@ -49,6 +49,14 @@ export type WalLockErrorCode =
    */
   | "WAL_STORE_WITHOUT_VIEW";
 
+/**
+ * 05zzp P10: how a paid call refused with WAL_LOCK_BUSY tells the caller to go on. Calling again at once could pay a
+ * call that another process has paid meanwhile (a call made after that payment settled is a new call), so it does
+ * not hurry the caller; it names no tool (foundry_wallet_status shows only this process's own records).
+ */
+export const BUSY_RETRY_ADVICE =
+  "If this exact call may also have been sent by another process, check whether it was paid before calling it again; otherwise, try again.";
+
 export class WalLockError extends Error {
   public readonly code: WalLockErrorCode;
   constructor(code: WalLockErrorCode, message: string) {
@@ -99,6 +107,8 @@ export interface WalLockTicket {
   acquiredAtMs: number;
   kernelId?: string;
   pidNs?: string;
+  /** 05zzp P12 (Linux). A ticket without it (written before) counts as "none". */
+  timeNs?: string;
   startTicks?: string;
   lstart?: string;
   machineGuid?: string;
@@ -115,6 +125,12 @@ const IDENTITY_TIMEOUT_MS = 5000;
 /** An incomplete own identity is read again at most this often. */
 const IDENTITY_RETRY_MS = 60_000;
 const PS_MIN_INTERVAL_MS = 1000;
+/**
+ * 05zzp P13-1: a clock that only goes forward, for how long this process waits (the lock wait's deadline and what
+ * is left of it) and how old its own readings are (its identity, macOS's `ps`). The wall clock (Date.now) stays only
+ * where a time is written in a ticket or compared with a file's time.
+ */
+const monoNow = (): number => performance.now();
 const TMP_GARBAGE_AGE_MS = 60_000;
 const WIN_BOOT_TOLERANCE_SEC = 2;
 const FIXED_CHILD_ENV = { LC_ALL: "C", LANG: "C", TZ: "UTC", PATH: "/usr/bin:/bin" };
@@ -304,6 +320,11 @@ export function getWalLockInstanceId(): string {
 interface StaticIdentity {
   kernelId?: string;
   pidNs?: string;
+  /**
+   * 05zzp P12 (Linux): the time namespace (`readlink /proc/self/ns/time`), or "none" where the kernel has none
+   * (ENOENT). Unknown (undefined) when it could not be read otherwise: then no ticket is judged (unverifiable).
+   */
+  timeNs?: string;
   startTicks?: string;
   lstart?: string;
   machineGuid?: string;
@@ -416,6 +437,12 @@ async function gatherStaticIdentity(mods: Mods): Promise<StaticIdentity> {
     try {
       id.pidNs = await mods.fs.readlink("/proc/self/ns/pid");
     } catch {}
+    // 05zzp P12: a process in another time namespace sees other start times; its tickets are not judged here.
+    try {
+      id.timeNs = await mods.fs.readlink("/proc/self/ns/time");
+    } catch (err) {
+      if (errCode(err) === "ENOENT") id.timeNs = "none";
+    }
     try {
       const st = parseProcStat(await mods.fs.readFile(`/proc/${p.pid}/stat`, "utf8"));
       if (st) id.startTicks = st.startTicks;
@@ -440,7 +467,7 @@ async function gatherStaticIdentity(mods: Mods): Promise<StaticIdentity> {
 
 function identityComplete(id: StaticIdentity): boolean {
   const platform = proc().platform;
-  if (platform === "linux") return Boolean(id.kernelId && id.pidNs && id.startTicks);
+  if (platform === "linux") return Boolean(id.kernelId && id.pidNs && id.timeNs && id.startTicks);
   if (platform === "darwin") return Boolean(id.kernelId && id.lstart);
   if (platform === "win32") return Boolean(id.machineGuid && id.pipe);
   return true;
@@ -453,12 +480,12 @@ function identityComplete(id: StaticIdentity): boolean {
  */
 function getStaticIdentity(mods: Mods): Promise<StaticIdentity> {
   const c = staticIdentityCache;
-  if (c && (c.complete || Date.now() - c.atMs < IDENTITY_RETRY_MS)) return Promise.resolve(c.id);
+  if (c && (c.complete || monoNow() - c.atMs < IDENTITY_RETRY_MS)) return Promise.resolve(c.id);
   if (!staticIdentityInFlight) {
     staticIdentityInFlight = gatherStaticIdentity(mods)
       .then((id) => {
         const complete = identityComplete(id);
-        staticIdentityCache = { id, complete, atMs: Date.now() };
+        staticIdentityCache = { id, complete, atMs: monoNow() };
         if (!complete) {
           recordSdkDiagnostic("wal_lock_identity_incomplete", new WalLockError("WAL_LOCK_BUSY", "own identity incomplete"));
         }
@@ -513,7 +540,15 @@ function samePlace(mods: Mods, me: StaticIdentity, t: WalLockTicket): boolean {
   const p = proc();
   if (t.platform !== p.platform) return false;
   if (p.platform === "linux") {
-    return Boolean(me.kernelId && me.pidNs && t.kernelId === me.kernelId && t.pidNs === me.pidNs);
+    // 05zzp P12: and the same time namespace (a ticket written before it was recorded counts as "none").
+    return Boolean(
+      me.kernelId &&
+        me.pidNs &&
+        me.timeNs &&
+        t.kernelId === me.kernelId &&
+        t.pidNs === me.pidNs &&
+        (t.timeNs ?? "none") === me.timeNs,
+    );
   }
   if (p.platform === "darwin") {
     return Boolean(me.kernelId && t.kernelId === me.kernelId);
@@ -595,7 +630,7 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
       return "alive";
     };
     const cached = psCache.get(t.pid);
-    if (cached && Date.now() - cached.atMs < PS_MIN_INTERVAL_MS) {
+    if (cached && monoNow() - cached.atMs < PS_MIN_INTERVAL_MS) {
       const v = judgePs(cached.ps);
       // A cached reading may only hold a ticket back. "dead" is said only from a fresh reading: within the
       // interval the pid may have been reused by the process that wrote this ticket.
@@ -603,7 +638,7 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
     }
     const ps = await readPsStatLstart(mods, t.pid);
     if (psCache.size > 256) psCache.clear();
-    psCache.set(t.pid, { atMs: Date.now(), ps });
+    psCache.set(t.pid, { atMs: monoNow(), ps });
     return judgePs(ps);
   }
   if (platform === "win32") {
@@ -895,7 +930,7 @@ async function liveYounger(
 }
 
 async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWaitMs: number): Promise<number> {
-  const deadline = Date.now() + diskWaitMs;
+  const deadline = monoNow() + diskWaitMs;
   let backoff = 10;
   // The blocking ticket we saw first, and whether it stayed the same and unverifiable throughout.
   let firstBlock: { gen: number; instanceId: string | null } | null = null;
@@ -974,7 +1009,7 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
             scheduleBackgroundRemoval(mods, lockDir, gen);
             const err = new WalLockError(
               "WAL_LOCK_BUSY",
-              `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+              `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. ${BUSY_RETRY_ADVICE}`,
             );
             recordSdkDiagnostic("wal_lock_ticket_remove_failed", err);
             throw err;
@@ -982,10 +1017,10 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
           backoff = 10;
           firstBlock = null;
           sameUnverifiableThroughout = true;
-          if (Date.now() < deadline) continue;
+          if (monoNow() < deadline) continue;
           throw new WalLockError(
             "WAL_LOCK_BUSY",
-            `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+            `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. ${BUSY_RETRY_ADVICE}`,
           );
         }
         // The ticket must read back as ours (the O_EXCL fallback may leave it empty or partial).
@@ -1001,20 +1036,21 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
           );
         }
         // Not taken (stale view, the lock directory was replaced, or an unreadable ticket):
-        // never leave a live-looking ticket.
-        await writeOwnRel(mods, lockDir, gen);
+        // never leave a live-looking ticket. 05zzp P8: as every release (a second try, then in the background and
+        // RELEASE_STUCK for this process meanwhile), so that a marker that failed once never leaves our ticket live.
+        await releaseDisk(mods, lockDir, gen);
       }
       backoff = 10;
       firstBlock = null;
       sameUnverifiableThroughout = true;
-      if (Date.now() < deadline) continue;
+      if (monoNow() < deadline) continue;
       throw new WalLockError(
         "WAL_LOCK_BUSY",
-        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. ${BUSY_RETRY_ADVICE}`,
       );
     }
 
-    if (Date.now() >= deadline) {
+    if (monoNow() >= deadline) {
       const own = firstBlock?.instanceId === INSTANCE_ID;
       if (own && hasStuckRelease(lockDir)) {
         throw new WalLockError(
@@ -1030,11 +1066,11 @@ async function acquireDisk(mods: Mods, walLabel: string, lockDir: string, diskWa
       }
       throw new WalLockError(
         "WAL_LOCK_BUSY",
-        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. Try again.`,
+        `Another foundry-x402 process is using the payment lock for ${walLabel}; no payment was signed. ${BUSY_RETRY_ADVICE}`,
       );
     }
     const jitter = Math.floor(Math.random() * 5);
-    await sleep(Math.min(backoff, Math.max(1, deadline - Date.now())) + jitter);
+    await sleep(Math.min(backoff, Math.max(1, deadline - monoNow())) + jitter);
     backoff = Math.min(100, backoff * 2);
   }
 }
@@ -1160,15 +1196,28 @@ export async function withWalLock<T>(
     // 05z K7: the WAL file this lock is about, by identity. Its entry must be the file itself (never a link),
     // and every open inside the lock must find the same file there.
     let walId: { dev: bigint; ino: bigint } | null;
+    let linksNow: bigint;
     try {
       const st = await mods.fs.lstat(realWalPath, { bigint: true });
       if (st.isSymbolicLink()) throw new Error("the WAL path is a link now");
       walId = idOf(st);
+      linksNow = BigInt(st.nlink);
     } catch (err) {
       await releaseDisk(mods, lockDir, gen);
       throw lost(
         `The WAL file ${realWalPath} is no longer the file the payment lock was taken for (${errCode(err) ?? "replaced"}); nothing was written or sent.`,
       );
+    }
+    // 05zzp P9-2: the hard links are looked at again inside the lock (a link made while this call waited would let
+    // another path take a second lock). Thrown here, outside the catch above, so that it stays WAL_LOCK_HARD_LINKED.
+    if (linksNow > 1n) {
+      await releaseDisk(mods, lockDir, gen);
+      const err = new WalLockError(
+        "WAL_LOCK_HARD_LINKED",
+        `The WAL file ${realWalPath} has ${linksNow} hard links, so another path could take a second payment lock for it; no payment was signed. Keep one path to the WAL and do not hard-link it.`,
+      );
+      recordSdkDiagnostic("wal_lock_refused", err);
+      throw err;
     }
     const ctx: WalLockContext = {
       walPath: mods.path.resolve(walPath), // 05l H2: absolute, so a relative path and a later chdir never mix two WALs

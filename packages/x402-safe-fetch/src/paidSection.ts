@@ -1,6 +1,6 @@
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { KeyedMutex } from "./walStore.js";
-import { WalLockError } from "./walLock.js";
+import { BUSY_RETRY_ADVICE, WalLockError } from "./walLock.js";
 import type {
   BaseUsdcReconciliationResult,
   PaymentAttemptRecord,
@@ -118,8 +118,7 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
     return {
       kind: "failed",
       code: "WAL_LOCK_BUSY",
-      message:
-        "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
+      message: `The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. ${BUSY_RETRY_ADVICE}`,
       cause: err,
     };
   }
