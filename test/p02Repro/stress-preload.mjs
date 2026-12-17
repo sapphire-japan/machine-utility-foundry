@@ -21,6 +21,8 @@
 //     - {t:"arrivalRead", rpcId, at, readStart, readDone, first}: the first WAL readFile issued inside that call
 //       (05zx: where readFile is issued; first = the process's first one).
 //     The "settled" message also carries writeStartP / writtenAtP in the same clock.
+//  6. (05zzd) {t:"callError", rpcId, code}: the code of what refused a paid tool call (WalLockError.code), and
+//     {t:"arrivalReadFailed", rpcId, code}: its arrival read failed (wal_arrival_read_failed). Watched only.
 //  P02_STRESS_DELAYS=0 turns the holds of 2 and 3 off (natural timing); anything else keeps them (default).
 // Nothing is written to stdout.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -115,10 +117,28 @@ if (DIST) {
     const origCall = bridge.handleRemoteFoundryToolCall;
     bridge.handleRemoteFoundryToolCall = function (id, name, args) {
       process.send?.({ t: "start", rpcId: id, name, key: args?.k });
-      const ctx = { id, read: false, at: 0 };
+      const ctx = { id, read: false, view: false, at: 0 };
       ctx.at = perfNow();
       const out = callCtx.run(ctx, () => origCall.call(this, id, name, args));
       process.send?.({ t: "startAt", rpcId: id, at: ctx.at });
+      // 05zzd: what refused the call, by its code (WalLockError.code), so the test sorts refusals by code, not by
+      // text. Only watches: `out` itself is returned unchanged.
+      out.then(undefined, (err) => process.send?.({ t: "callError", rpcId: id, code: typeof err?.code === "string" ? err.code : null, name: err?.name ?? null }));
+      return out;
+    };
+  }
+  // 05zzd: a failed arrival read (readArrival -> walView, the first walView of the call; it refuses the call with
+  // WAL_LOCK_BUSY and records wal_arrival_read_failed). Only watches: walView is called as before, with no await
+  // added, and its promise is returned unchanged.
+  if (proto && typeof proto.walView === "function") {
+    const origView = proto.walView;
+    proto.walView = function (...a) {
+      const ctx = callCtx.getStore();
+      const out = origView.apply(this, a);
+      if (ctx && !ctx.view) {
+        ctx.view = true;
+        Promise.resolve(out).then(undefined, (err) => process.send?.({ t: "arrivalReadFailed", rpcId: ctx.id, code: typeof err?.code === "string" ? err.code : null }));
+      }
       return out;
     };
   }

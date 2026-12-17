@@ -25,14 +25,18 @@ export function processView(label, events, self = null) {
     if (e.k === "rel") for (const p of placed) if (e.name.startsWith(`${p.name}.`)) Object.assign(p, { released: e.start ?? e.t, releaseReturned: e.t });
     if (e.k === "unlink") for (const p of placed) if (e.name === p.name && p.released === null) p.takenBack = e.t;
   }
-  // A ticket counts as held only if this process entered the lock (lockIn) or wrote the WAL while it stood: the
-  // SDK can place a ticket and give it up with a marker without ever taking the lock (walLock.ts:797-816).
-  const usedIn = (p) => events.some((e) => (e.k === "lockIn" || e.k === "wal") && e.t >= p.t && e.t <= (p.released ?? Infinity));
-  // lastWork: the last WAL write (synced) or the end of the locked function (lockOut) after the ticket was placed and
-  // before this process tries to place its next one, even AFTER its own release marker (review of 05zj A: a holder
-  // that releases early and goes on working must still count as holding). In a correct run all of it comes before
-  // the marker's write is called, so the hold ends there; otherwise it ends at the last work.
-  const nextPlace = (p) => events.find((e) => e.k === "place" && e.t > p.t)?.t ?? Infinity;
+  // 05zzd (iii): a ticket's window runs from its placing to the next ticket this process PLACED (place ok): a try
+  // that failed (EEXIST) placed nothing and does not end it. Both questions below use that window.
+  const nextPlace = (p) => events.find((e) => e.k === "place" && e.ok && e.t > p.t)?.t ?? Infinity;
+  // A ticket counts as held only if this process entered the lock (lockIn) or wrote the WAL in its window: the SDK
+  // can place a ticket and give it up with a marker without ever taking the lock (walLock.ts:797-816). 05zzd (iii):
+  // the window does not stop at the ticket's own release marker, so a holder that writes its marker first and the
+  // WAL after it still counts as holding (it did not before: the patch path had no lockIn).
+  const usedIn = (p) => events.some((e) => (e.k === "lockIn" || e.k === "wal") && e.t >= p.t && e.t < nextPlace(p));
+  // lastWork: the last WAL write (synced, or compaction's rename) or the end of the locked function (lockOut) in the
+  // ticket's window, even AFTER its own release marker (review of 05zj A: a holder that releases early and goes on
+  // working must still count as holding). In a correct run all of it comes before the marker's write is called, so
+  // the hold ends there; otherwise it ends at the last work.
   const lastWork = (p) => Math.max(-Infinity, ...events.filter((e) => (e.k === "wal" || e.k === "lockOut") && e.t >= p.t && e.t < nextPlace(p)).map((e) => e.t));
   for (const p of placed) {
     if (p.takenBack === null && usedIn(p)) {
@@ -78,6 +82,23 @@ export function processView(label, events, self = null) {
   }
   const lockDirs = [...new Set(by("place").filter((e) => e.ok && e.dir).map((e) => e.dir))];
   return { label, unpaid, arrival, lists, paidSend, insert, wal, holds, judges, lockDirs, lockEvents: events.filter((e) => /^lock/.test(e.k)), errors: by("lockErr") };
+}
+
+/**
+ * 05zzd (iv): the views of a run whose traces were read in several dumps (one per round). The dumps of ONE child
+ * process (`inst`: one per process started, so a child restarted after a kill under the same label is another)
+ * are joined in order, then read once by processView: a hold that spans two dumps is one hold, with its real end.
+ * Dumps of different processes are never joined. `dumps`: [{ inst, label, self, events }] in the order read.
+ */
+export function viewsByInstance(dumps) {
+  const byInst = new Map();
+  for (const d of dumps) {
+    if (!byInst.has(d.inst)) byInst.set(d.inst, { label: d.label, self: d.self ?? null, events: [] });
+    const x = byInst.get(d.inst);
+    for (const e of d.events) x.events.push(e);
+    if (x.self === null && d.self) x.self = d.self;
+  }
+  return [...byInst].map(([inst, x]) => ({ inst, view: processView(x.label, x.events, x.self) }));
 }
 
 /**

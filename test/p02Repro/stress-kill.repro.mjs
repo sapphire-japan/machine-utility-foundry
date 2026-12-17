@@ -51,7 +51,7 @@
 //  7. sameCallAtOnce: pairs (the round's first paid call, another call of the same key) where the other call
 //     started before S. How much "same call at once" the run really contained (printed, no pass rule).
 //  8. With P02_TRACE=1 the processes also load trace-preload.mjs (records only), the test reads their traces after
-//     every round (evidence.mjs processView) and checks:
+//     every round, joined per child process and read once at the end (05zzd: evidence.mjs viewsByInstance), and checks:
 //     twoHoldersAtOnce = 0: lock holds of two different processes overlapping in time;
 //     passOverLive = 0: a ticket passed over without its release marker while process.kill(pid, 0) said the pid
 //     exists and the holder had not been killed by this test. A pass-over of a holder this test had already
@@ -67,7 +67,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { overlaps, processView } from "./evidence.mjs";
+import { overlaps, viewsByInstance } from "./evidence.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -332,18 +332,26 @@ function replayWal(walPath) {
 }
 const UNRESOLVED = new Set(["SIGNED_IN_FLIGHT", "OUTCOME_UNKNOWN"]);
 
-function classify(msg) {
+// 05zzd: refusals without signing, by WalLockError.code (stress-preload.mjs 6): the lock not taken in time
+// (WAL_LOCK_BUSY, which since 05zzd is also the refusal of a failed arrival read), and the WAL not readable while
+// the call checked it (WAL_UNREADABLE). Neither signs; both say "try again". Text is the fallback only, for a
+// code that did not reach the test.
+const LOCK_REFUSAL_CODES = new Set(["WAL_LOCK_BUSY", "WAL_UNREADABLE"]);
+function classify(msg, code) {
   if (msg.killed) return { kind: "killed" };
   const sc = msg.result?.structuredContent ?? {};
   if (!msg.result?.isError) return { kind: "paid" };
   const e = String(sc.error ?? "");
+  if (code && LOCK_REFUSAL_CODES.has(code)) return { kind: "lockRefused", code };
   let m;
   if ((m = /unresolved attempt (\S+) /.exec(e))) return { kind: "unresolved", id: m[1] };
   if (/in flight when this call arrived and is no longer in the WAL/.test(e)) return { kind: "gone" };
   if (/while this call was waiting/.test(e)) return { kind: "settledTogether" };
   if (/automatic retry paused during cooldown/.test(e)) return { kind: "cooldown" };
   if (/\(RECONCILED_SETTLED\), response was lost/.test(e)) return { kind: "reconciledSettled" };
-  if (/payment lock/i.test(e)) return { kind: "lockRefused" };
+  if (/payment lock/i.test(e)) return { kind: "lockRefused", code: "WAL_LOCK_BUSY?" };
+  if (/could not be read when this call started/.test(e)) return { kind: "lockRefused", code: "WAL_LOCK_BUSY?" };
+  if (/payment WAL could not be read or written while this call checked it/.test(e)) return { kind: "lockRefused", code: "WAL_UNREADABLE?" };
   if (/no payment is signed until/.test(e)) return { kind: "orphanPause" };
   return { kind: "other", error: e.slice(0, 300) };
 }
@@ -364,6 +372,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const counts = { calls: 0, late: 0, paid: 0, killed: 0, unresolved: 0, settledTogether: 0, gone: 0, cooldown: 0, reconciledSettled: 0, lockRefused: 0, orphanPause: 0, other: 0 };
   const others = [];
   const kills = [];
+  const errCodeOf = new Map(); // `${inst}:${rpcId}` -> WalLockError.code of a refused call (stress-preload.mjs 6)
+  let evScan = 0;
+  const lockRefusedByCode = {}; // code -> count ("...?" = known by its text only)
   // Every attempt seen in the WAL (scanned after each round): where it came from and how it ended. A live
   // process ends its own attempt as SETTLED_CONFIRMED; an attempt that ends RECONCILED_* or stays unresolved
   // was left by a killed process ("leftover"), and was resolved by another process's RPC check.
@@ -380,7 +391,11 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   };
 
   // 05z K8: with P02_TRACE=1, the lock holds and the judgements of every process, read after every round.
-  const traced = { dumps: 0, lostDumps: 0, holds: [], judges: [] };
+  // 05zzd (iv): the dumps are kept as read and joined per child process (inst, never by label: a child restarted
+  // after a kill has the same label) once all rounds are done (viewTraces), so a hold that spans two dumps is one
+  // hold. A killed child's events since its last dump are lost (it cannot answer); M4 (the fake chain's payment
+  // count) covers what it did, not the lock evidence.
+  const traced = { dumps: 0, lostDumps: 0, holds: [], judges: [], raw: [] };
   const collectTraces = async (list) => {
     if (!TRACE) return;
     const live = list.filter((p) => p && !p.dead);
@@ -388,15 +403,19 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     dumps.forEach((d, i) => {
       if (!d) return void (traced.lostDumps += 1);
       traced.dumps += 1;
-      const v = processView(`${live[i].label}#${live[i].inst}`, d.events, d.inst);
-      for (const h of v.holds) traced.holds.push({ ...h, inst: live[i].inst });
-      for (const j of v.judges) traced.judges.push({ ...j, by: live[i].inst });
+      traced.raw.push({ inst: live[i].inst, label: `${live[i].label}#${live[i].inst}`, self: d.inst, events: d.events });
     });
+  };
+  const viewTraces = () => {
+    for (const { inst, view: v } of viewsByInstance(traced.raw)) {
+      for (const h of v.holds) traced.holds.push({ ...h, inst });
+      for (const j of v.judges) traced.judges.push({ ...j, by: inst });
+    }
   };
   const allCalls = [];
 
   for (let i = 0; i < PROCS; i++) procs.push(await startReady(`P${i + 1}`, opts));
-  await collectTraces(procs); // drop what the start-up did
+  await collectTraces(procs); // the start-up's events (kept: joined with the rounds' per process)
 
   for (let round = 1; round <= ROUNDS; round++) {
     st.round = round;
@@ -433,9 +452,14 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     await Promise.all(procs.filter((p) => killedThisRound.includes(p.label)).map((p) => p.exited));
     await fakes.idle();
     await sleep(50);
+    for (; evScan < events.length; evScan++) {
+      const e = events[evScan];
+      if (e.t === "callError") errCodeOf.set(`${e.inst}:${e.rpcId}`, e.code);
+    }
     results.forEach((msg, i) => {
-      const c = classify(msg);
+      const c = classify(msg, errCodeOf.get(`${calls[i].inst}:${calls[i].rpcId}`));
       counts[c.kind] += 1;
+      if (c.kind === "lockRefused") lockRefusedByCode[c.code] = (lockRefusedByCode[c.code] ?? 0) + 1;
       if (c.kind === "other") others.push({ round, proc: calls[i].proc, key: calls[i].key, error: c.error });
     });
     scanWal(round, killedThisRound.length > 0);
@@ -459,6 +483,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const status = await withTimeout(finalProc.call("foundry_wallet_status", { reconcile: true }), 120_000, "final reconcile");
   const statusSc = status.result?.structuredContent ?? {};
   await collectTraces([finalProc]);
+  if (TRACE) viewTraces();
   const walEnd = scanWal(ROUNDS + 1, false);
   const unresolvedEnd = [...walEnd.values()].filter((r) => UNRESOLVED.has(r.state));
   const keyOfDigest = new Map();
@@ -659,7 +684,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   // 8 (05z K8): the lock itself, from the traces.
   // twoHoldersAtOnce: holds overlapping when a hold ends where its release marker's write was called (05zj A).
   // onReturn: the same with the end where that write returned (the measure up to CI 4), printed, not judged.
-  const lockCheck = { twoHoldersAtOnce: [], onReturn: [], passOverKill0Exists: 0, passOverLive: [], passOverKilledHolder: 0 };
+  const lockCheck = { twoHoldersAtOnce: [], onReturn: [], passOverKill0Exists: 0, passOverLive: [], passOverKilledHolder: 0, passOverNotEsrch: [] };
   if (TRACE) {
     const byInst = new Map();
     for (const h of traced.holds) {
@@ -674,7 +699,16 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       }
     }
     for (const j of traced.judges) {
-      if (!/^PASSED OVER WITHOUT A MARKER/.test(j.verdict) || j.kill !== "exists") continue;
+      if (!/^PASSED OVER WITHOUT A MARKER/.test(j.verdict)) continue;
+      // 05zzd (Gemini, printed only, not judged): every pass-over whose kill(pid, 0) did not say ESRCH (none seen
+      // too), of a holder this test had not killed. The Linux /proc and Windows pipe checks that can rightly judge
+      // a holder dead are not in the trace, so this may count right judgements.
+      if (j.kill !== "ESRCH") {
+        const h = children.filter((c) => c.pid === j.pid && c.startedAt <= j.t).pop();
+        const goneAt = h ? Math.min(h.killAt ?? Infinity, h.exitAt ?? Infinity) : Infinity;
+        if (!(goneAt <= j.t)) lockCheck.passOverNotEsrch.push({ ...j, holder: h ? `${h.label}#${h.inst}` : "not a child of this test" });
+      }
+      if (j.kill !== "exists") continue;
       lockCheck.passOverKill0Exists += 1;
       // The holder: the child with that pid started before the judgement (pids can be reused).
       const holder = children.filter((c) => c.pid === j.pid && c.startedAt <= j.t).pop();
@@ -727,8 +761,15 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   P(`by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startDoubles.length + sm.startAmbiguous.length + sm.startReadAfterSettle} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startAmbiguous=${sm.startAmbiguous.length} startReadAfterSettle=${sm.startReadAfterSettle} startsReported=${startsReported} callsNoStart=${sm.callsNoStart} groupsNoSettleSeen=${sm.groupsNoSettleSeen}`);
   P(`same call at once: sameCallAtOnce=${sm.sameCallAtOnce} (of which read before the settle: ${sm.sameCallAtOnceReadBefore}) over ${byRoundKey.size} paid round-keys`);
   P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
+  // 05zzd: how often the arrival read failed (each one refused its call, WAL_LOCK_BUSY; on Windows an AV or another
+  // reader holding the WAL would show here), and the refusals by code. Printed, not judged.
+  const arrivalFails = events.filter((e) => e.t === "arrivalReadFailed");
+  const arrivalFailCodes = {};
+  for (const e of arrivalFails) arrivalFailCodes[e.code ?? "none"] = (arrivalFailCodes[e.code ?? "none"] ?? 0) + 1;
+  const refusalLine = `refusals (05zzd, printed only): lockRefused=${counts.lockRefused} byCode=${JSON.stringify(lockRefusedByCode)} wal_arrival_read_failed=${arrivalFails.length} arrivalFailByCode=${JSON.stringify(arrivalFailCodes)}`;
+  P(refusalLine);
   if (TRACE) P(`lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} onReturnWorkAfter=${lockCheck.onReturn.filter((o) => o.workAfter).length} onReturnMs=${JSON.stringify(lockCheck.onReturn.slice(0, 20).map((o) => o.overlapMs))} basis=${JSON.stringify([...lockCheck.twoHoldersAtOnce, ...lockCheck.onReturn].slice(0, 20).map((o) => o.second.basis?.split(" ")[0] ?? null))} (basis: how the later holder judged the ticket below before placing; "released" = the marker was on disk first; hold end = release marker write called, or the holder's last WAL write or lockOut if later (workAfterRelease); onReturn = that write returned, printed only)`);
-  if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
+  if (TRACE) P(`lock trace: twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} passOverLive=${lockCheck.passOverLive.length} passOverNotEsrch=${lockCheck.passOverNotEsrch.length} (05zzd, printed only: not ESRCH, holder not killed; /proc and pipe checks are not traced) passOverKill0Exists=${lockCheck.passOverKill0Exists} passOverKilledHolder=${lockCheck.passOverKilledHolder} holds=${traced.holds.length} judgements=${traced.judges.length} dumps=${traced.dumps} lostDumps=${traced.lostDumps} traceInstancesKilled=${traceInstancesKilled}`);
   else P(`lock trace: off (set P02_TRACE=1)`);
   // 05ze decision 2: every startLiteral item is printed with its gap. 05zx: "gap wider than the read" no longer
   // fails the run (both outside reviews, 05zs/05zt: it demands entryLag 0); it is printed only.
@@ -761,6 +802,25 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   for (const o of lockCheck.twoHoldersAtOnce.slice(0, 5)) P(`TWO-HOLDERS ${JSON.stringify(o)}`);
   for (const j of lockCheck.passOverLive.slice(0, 5)) P(`PASS-OVER-LIVE ${JSON.stringify(j)}`);
   for (const d of doubles.slice(0, 5)) console.log(`  DOUBLE: ${JSON.stringify(d)}`);
+  // 05zzd: with the lock trace on, what both processes did around a double (trace events in the hrtime clock; the
+  // payee's times are moved to it by the settle write's two clocks), and the second call's own start and first read.
+  if (TRACE) {
+    for (const d of doubles.slice(0, 3)) {
+      const off = d.settledWrite.writeStartP - d.settledWrite.writeStart;
+      const lo = (d.unpaidAt ?? d.second.recvAt) + off - 400;
+      const hi = d.second.recvAt + off + 100;
+      const c2 = callOfPayment(d.second);
+      const s2 = callStart(c2);
+      console.log(`  DOUBLE-EVIDENCE second call ${JSON.stringify({ call: c2 ? { proc: c2.proc, inst: c2.inst, rpcId: c2.rpcId, late: c2.late } : null, start: s2 ?? null, settleWriteP: [d.settledWrite.writeStartP, d.settledWrite.writtenAtP], unpaidAtP: d.unpaidAt === null ? null : d.unpaidAt + off, paid1AtP: d.first.recvAt + off, paid2AtP: d.second.recvAt + off })}`);
+      const rows = [];
+      for (const r of traced.raw) for (const e of r.events) if (e.t >= lo && e.t <= hi) rows.push([e.t, r.label, e]);
+      rows.sort((a, b) => a[0] - b[0]);
+      for (const [t, label, e] of rows.slice(0, 200)) {
+        const { t: _t, k, ...rest } = e;
+        console.log(`  DOUBLE-EVIDENCE ${t.toFixed(3)} ${label} ${k} ${JSON.stringify(rest).slice(0, 300)}`);
+      }
+    }
+  }
   for (const d of crashRetryDoubles.slice(0, 5)) console.log(`  CRASH-RETRY DOUBLE: ${JSON.stringify(d)}`);
   for (const w of wrongResolution.slice(0, 5)) console.log(`  WRONG RESOLUTION: ${JSON.stringify(w)}`);
   for (const o of others.slice(0, 5)) console.log(`  OTHER ERROR: ${JSON.stringify(o)}`);
@@ -797,10 +857,18 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     `calls=${counts.calls} payments=${st.paid.length} doubles=${doubles.length} crashRetryDoubles=${crashRetryDoubles.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`,
     `by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startLiteral.length} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startsReported=${startsReported}`,
     TRACE
-      ? `lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} maxOnReturnMs=${Math.max(0, ...lockCheck.onReturn.map((o) => o.overlapMs))} passOverLive=${lockCheck.passOverLive.length} holds=${traced.holds.length} lostDumps=${traced.lostDumps}`
+      ? `lock trace (05zj A): twoHoldersAtOnce=${lockCheck.twoHoldersAtOnce.length} workAfterRelease=${traced.holds.filter((h) => h.workAfterRelease).length} workAfter=${lockCheck.twoHoldersAtOnce.filter((o) => o.workAfter).length} onReturn=${lockCheck.onReturn.length} maxOnReturnMs=${Math.max(0, ...lockCheck.onReturn.map((o) => o.overlapMs))} passOverLive=${lockCheck.passOverLive.length} passOverNotEsrch=${lockCheck.passOverNotEsrch.length} (printed only) holds=${traced.holds.length} lostDumps=${traced.lostDumps}`
       : "lock trace: off",
+    // 05zzd (v): the overlaps counted only when a hold ends where its marker's write returned (printed, not judged),
+    // and how each later holder judged the ticket below its own (clock-free evidence of the order).
+    ...(TRACE
+      ? [
+          `lock trace onReturn (05zzd v, printed only): onReturnMs=${JSON.stringify(lockCheck.onReturn.slice(0, 10).map((o) => o.overlapMs))} basis=${JSON.stringify([...lockCheck.twoHoldersAtOnce, ...lockCheck.onReturn].slice(0, 10).map((o) => o.second.basis ?? null))}`,
+        ]
+      : []),
     `startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} (printed only) maxEntryLagMs=${litLags.length ? Math.max(...litLags) : "-"} overLimit${ENTRY_LAG_LIMIT_MS}=${litOverE} entryLagUnmeasured=${litNoLag} items=${JSON.stringify(sm.startLiteral.slice(0, 5).map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))}`,
     ...lagLines,
+    refusalLine,
     `failed checks: ${failed.length}`,
   ]);
   assert.deepEqual(failed, [], `failed checks: ${failed.join("; ")}`);

@@ -191,13 +191,18 @@ test("P0-2 (n5): 5 processes x 20 different calls on one WAL -> no call signed t
   const results = await withTimeout(Promise.all(calls.map((c) => c.res)), 120_000, "all 100 calls");
   const ms = Date.now() - t0;
   const errors = results.map((r) => String(sc(r).error ?? (r.result?.isError ? "isError" : "")));
-  const lockRefusals = errors.filter((e) => /payment lock/i.test(e)).length;
-  const otherErrors = errors.filter((e) => e && !/payment lock/i.test(e));
+  // 05zzd: a failed arrival read refuses its call at once (WAL_LOCK_BUSY, no second read), as the lock wait does;
+  // it signs nothing. (WAL_UNREADABLE is NOT accepted here: in n5, with no kills, it still fails the test.)
+  const ARRIVAL = /could not be read when this call started/;
+  const refusal = (e) => /payment lock/i.test(e) || ARRIVAL.test(e);
+  const lockRefusals = errors.filter(refusal).length;
+  const arrivalRefusals = errors.filter((e) => ARRIVAL.test(e)).length;
+  const otherErrors = errors.filter((e) => e && !refusal(e));
   const perCall = new Map();
   for (const s of fakes.paid.filter((x) => x.tool === "diff_tool")) perCall.set(s.args, (perCall.get(s.args) ?? 0) + 1);
   const doubled = [...perCall.values()].filter((n) => n >= 2).length;
   const signed = [...perCall.values()].reduce((a, b) => a + b, 0);
-  console.log(`  n5: calls=${calls.length} signed=${signed} doubled=${doubled} lockRefusals(5 s)=${lockRefusals} otherErrors=${otherErrors.length} in ${ms} ms`);
+  console.log(`  n5: calls=${calls.length} signed=${signed} doubled=${doubled} lockRefusals(5 s)=${lockRefusals} wal_arrival_read_failed=${arrivalRefusals} otherErrors=${otherErrors.length} in ${ms} ms`);
   if (otherErrors.length) console.log(`  n5: first other error: ${otherErrors[0].slice(0, 200)}`);
   assert.equal(doubled, 0, "a call was signed twice");
   assert.equal(signed + lockRefusals, calls.length, "every call is either signed once or refused by the lock");

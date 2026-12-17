@@ -58,7 +58,7 @@ const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" |
  * request, and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same
  * call at once then see each other's attempt as one that ran together, however fast the 402 answers.
  * Undefined for stores that are not shared, and for a shared store without a view (whose paid calls are then
- * refused, 05ze decision 1). A read that keeps failing refuses the call (WAL_LOCK_BUSY).
+ * refused, 05ze decision 1). A read that fails refuses the call at once (WAL_LOCK_BUSY), with no second read.
  */
 export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<PaymentWalView | undefined> {
   if (!store || !store.withPaymentLock) return undefined;
@@ -72,22 +72,19 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
     return undefined;
   }
   // 05z K3 (review 2026-12-16): a failed read must not fall back to a later one, which would open again the
-  // window this read closes. A short retry for a passing error (a reader or AV holding the file), then refused.
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await store.walView();
-    } catch (err) {
-      recordSdkDiagnostic("wal_arrival_read_failed", err);
-      if (attempt >= 3) {
-        const refused = new WalLockError(
-          "WAL_LOCK_BUSY",
-          "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
-        );
-        recordSdkDiagnostic("wal_lock_refused", refused);
-        throw refused;
-      }
-      await new Promise((r) => setTimeout(r, 20 * attempt));
-    }
+  // window this read closes. 05zzd (outside bundle 2, question 2 (b)): no second read either, however short the
+  // wait (a copy read again after the same call was settled meanwhile would show that settle as already there,
+  // and the call would be signed as a new one). The first failure refuses the call; nothing is signed.
+  try {
+    return await store.walView();
+  } catch (err) {
+    recordSdkDiagnostic("wal_arrival_read_failed", err);
+    const refused = new WalLockError(
+      "WAL_LOCK_BUSY",
+      "The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. Try again.",
+    );
+    recordSdkDiagnostic("wal_lock_refused", refused);
+    throw refused;
   }
 }
 let warnedNoView = false;

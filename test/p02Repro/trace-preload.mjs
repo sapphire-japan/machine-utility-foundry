@@ -8,9 +8,10 @@
 //  - list:     FileWriteAheadPaymentStore.listAttemptsOfRequest — inside or outside the payment lock (the one
 //              outside is the call's arrival copy, 05r J1) and the records it returned (id, state, nonce).
 //  - unres:    listUnresolved — the unresolved records it returned.
-//  - lockReq / lockIn / lockOut: withPaymentLock asked, entered, left (the generation held is the last ticket
-//              this process placed before lockIn; the patch writes take the lock without withPaymentLock and
-//              show up as place / wal / rel only).
+//  - lockReq / lockErr: withPaymentLock asked, refused.
+//  - lockIn / lockOut: (05zzd) ANY hold of the lock entered and left (paid calls, patch writes and compaction alike;
+//              hooked where walLock runs the locked function, once per hold). The generation held is the last
+//              ticket this process placed before lockIn; lockOut comes before the release marker's write.
 //  - dir:      readdir of the lock folder (tickets and release markers).
 //  - ticket:   a ticket read (gen, writer instance, pid, lstart).
 //  - place:    link / open wx of g-N (a ticket placed or not, with the error code).
@@ -18,8 +19,10 @@
 //  - kill0:    process.kill(pid, 0) and its result (exists / ESRCH / EPERM).
 //  - exec:     a child process (macOS: /bin/ps, /usr/sbin/sysctl) with its output: a FRESH ps reading. A judge
 //              that reads no ps after kill0 used the cached reading (or needed none).
-//  - wal:      a WAL line written and synced (op, attemptId, state, requestDigest).
+//  - wal:      a WAL line written and synced (op, attemptId, state, requestDigest), or (05zzd) the WAL replaced by
+//              compaction's rename (op "compact").
 //  - http:     the unpaid request's 402 and the paid request sent (nonce), as this process saw them.
+import { AsyncLocalStorage } from "node:async_hooks";
 import cp from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -75,24 +78,63 @@ if (DIST) {
         throw e;
       }
     };
+    // A paid call asks for the lock (lockReq) and may be refused (lockErr). Its lockIn / lockOut come from the hook
+    // below, as for every other hold.
     const origLock = proto.withPaymentLock;
     proto.withPaymentLock = function (fn) {
       const id = Math.random().toString(16).slice(2, 8);
       rec("lockReq", { id });
-      // The generation held is the last ticket this process placed before lockIn (no extra await in the lock).
-      return origLock.call(this, async (lock) => {
-        rec("lockIn", { id });
-        try {
-          return await fn(lock);
-        } finally {
-          rec("lockOut", { id });
-        }
-      }).catch((e) => {
+      return origLock.call(this, fn).catch((e) => {
         rec("lockErr", { id, code: e?.code, msg: String(e?.message ?? e).slice(0, 160) });
         throw e;
       });
     };
   }
+}
+
+// 05zzd (i): lockIn / lockOut of EVERY hold (paid calls, patch writes, compaction), once each. walLock.withWalLock
+// runs the locked function as `mods.als.run(nextHeld, () => fn(ctx))` once the lock is on disk, and releases it
+// (releaseDisk) only after that returns. An ESM export cannot be replaced from outside, so the hook is on
+// AsyncLocalStorage.prototype.run, for a store that is the lock's map (a Map whose new entry is a lock context:
+// gen, realWalPath, assertHeld). lockIn is recorded before the function starts; lockOut when it has settled,
+// before withWalLock goes on to releaseDisk (the release marker is written after lockOut).
+{
+  const origRun = AsyncLocalStorage.prototype.run;
+  const lockCtxOf = (als, store) => {
+    if (!(store instanceof Map)) return null;
+    const before = als.getStore();
+    for (const [key, ctx] of store) {
+      if (before instanceof Map && before.get(key) === ctx) continue;
+      if (ctx && typeof ctx === "object" && typeof ctx.gen === "number" && typeof ctx.assertHeld === "function" && "realWalPath" in ctx) return ctx;
+    }
+    return null;
+  };
+  AsyncLocalStorage.prototype.run = function (store, cb, ...args) {
+    const ctx = lockCtxOf(this, store);
+    if (!ctx) return origRun.call(this, store, cb, ...args);
+    rec("lockIn", { gen: ctx.gen });
+    let out;
+    try {
+      out = origRun.call(this, store, cb, ...args);
+    } catch (e) {
+      rec("lockOut", { gen: ctx.gen, threw: true });
+      throw e;
+    }
+    if (!out || typeof out.then !== "function") {
+      rec("lockOut", { gen: ctx.gen });
+      return out;
+    }
+    return out.then(
+      (v) => {
+        rec("lockOut", { gen: ctx.gen });
+        return v;
+      },
+      (e) => {
+        rec("lockOut", { gen: ctx.gen, threw: true });
+        throw e;
+      },
+    );
+  };
 }
 
 // ---- fs/promises: the lock folder and the WAL ----
@@ -165,6 +207,13 @@ const isWal = (p) => {
   }
   return walNames.has(norm(p));
 };
+// 05zzd (ii): compaction replaces the WAL by a rename of its temp file onto it (inside the lock); it changes the WAL
+// as a write does, so it is recorded as one (op "compact"), when the rename has returned.
+wrap("rename", async (orig, src, dst) => {
+  const out = await orig(src, dst);
+  if (isWal(dst)) rec("wal", { op: "compact", from: base(src) });
+  return out;
+});
 wrap("open", async (orig, p, flags, mode) => {
   let handle;
   try {

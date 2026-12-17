@@ -148,8 +148,11 @@ function startCli(label, { origin, walPath, crashAt = "", crashOut = "" }) {
   // 05zj D: the records of this process's first WAL read (crash-preload.mjs 3).
   let gotView;
   const firstView = new Promise((r) => (gotView = r));
+  // 05zzd: the answer to a warm-up request (crash-preload.mjs 4).
+  const warmWaiters = [];
   child.on("message", (m) => {
     if (m?.t === "firstWalView") gotView(m.records);
+    if (m?.t === "warmed") warmWaiters.splice(0).forEach((w) => w(m));
   });
   let nextId = 1;
   const api = {
@@ -170,6 +173,12 @@ function startCli(label, { origin, walPath, crashAt = "", crashOut = "" }) {
       return p;
     },
     call: (args) => api.send("tools/call", { name: "crash_tool", arguments: args }),
+    /** 05zzd: takes and gives back the lock of another WAL once, so this process has read its own identity. */
+    warm(otherWal) {
+      const got = new Promise((r) => warmWaiters.push(r));
+      child.send({ t: "warmLock", walPath: otherWal });
+      return withTimeout(got, 60_000, `${label} warm-up`);
+    },
     kill: () => child.kill("SIGKILL"),
   };
   return api;
@@ -232,6 +241,15 @@ async function checkReadBack(at, x2, expected) {
   assert.equal(left[0].requestDigest, expected.digest, `${at}: the record read back does not name the killed call's request (requestDigest)`);
   assert.equal(left[0].nonce, expected.nonce, `${at}: the record read back does not carry the signed payment's nonce`);
 }
+// 05zzd (outside bundle 2, Gemini): the restarted process and the live one were just started; before they are
+// called at once, each reads its own lock identity (Windows: reg.exe) by taking another WAL's lock once, so that
+// reading does not eat into the 5 s lock wait on a slow runner. The product is not changed (05zzd: taking the
+// identity before the wait's deadline is a candidate for later, a matter of availability, not of safety).
+async function warmBoth(at, walPath, ...procs) {
+  const ws = await Promise.all(procs.map((p) => p.warm(join(dirname(walPath), `warm-${p.label}.jsonl`))));
+  P(`${at} warm-up ms=${JSON.stringify(ws.map((w) => [w.label, w.ms]))}`);
+  for (const w of ws) assert.ok(!w.error, `SETUP: ${w.label}'s warm-up failed: ${w.error}`);
+}
 const REFUSED_AFTER_SETTLE =new Set(["settledTogether", "cooldown", "reconciledSettled", "gone"]);
 const P = (s) => console.log(`P02CRASH ${s}`);
 
@@ -276,6 +294,7 @@ for (const at of ["f1a", "f1b"]) {
     // The window is open: the restarted process and a live one call the same call at once.
     const x2 = await start("X2");
     const y = await start("Y");
+    await warmBoth(at, walPath, x2, y);
     const inWindow = await withTimeout(Promise.all([x2.call({ k: 1 }), y.call({ k: 1 })]), 60_000, "calls in the window");
     const inWindowOut = inWindow.map(outcome);
     P(`${at} exit=${JSON.stringify(exit)} inWindow=${JSON.stringify(inWindowOut)} settlements=${st.paid.length}`);
@@ -328,6 +347,7 @@ test("P0-2 crash f2: the payee has the payment, the process is killed before the
   // Window open (real block clock), both at once, then both again (inside the 120 s cooldown).
   const x2 = await start("X2");
   const y = await start("Y");
+  await warmBoth("f2", walPath, x2, y);
   const once = (await withTimeout(Promise.all([x2.call({ k: 2 }), y.call({ k: 2 })]), 60_000, "first calls")).map(outcome);
   // 05zj D: the restarted process read back the request X sent and the payment the payee received.
   const sent = st.requests.find((r) => r.proc === "X" && r.signature);

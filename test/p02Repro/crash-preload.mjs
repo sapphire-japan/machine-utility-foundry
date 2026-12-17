@@ -13,6 +13,7 @@
 //     made durable (no request is built yet at f1a). And, in every process, the records of its FIRST read of the
 //     WAL (walView: the arrival copy of its first paid call) are sent to the test over IPC: what a restarted
 //     process reads back.
+//  4. (05zzd) On request, warms this process's lock identity on another WAL (see below).
 // Nothing is written to stdout (it carries the MCP protocol).
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -56,6 +57,22 @@ if (DIST) {
       die();
     };
   }
+  // 4. (05zzd, Gemini) Warm-up on request ({t:"warmLock", walPath}): takes and gives back the payment lock of ANOTHER
+  // WAL once (an empty locked function), so this process has read its own identity (Windows: reg.exe; macOS: sysctl
+  // and ps), which it keeps for its life, before the test sends it the shared WAL's first paid call. Two processes
+  // just started and called at once could otherwise spend part of the 5 s lock wait reading it on a slow runner.
+  // Nothing of the shared WAL or its lock is touched.
+  process.on("message", async (m) => {
+    if (m?.t !== "warmLock") return;
+    const t0 = Date.now();
+    try {
+      const { withWalLock } = await import(pathToFileURL(join(DIST, "walLock.js")).href);
+      await withWalLock(m.walPath, async () => {});
+      process.send?.({ t: "warmed", label: LABEL, ms: Date.now() - t0 });
+    } catch (e) {
+      process.send?.({ t: "warmed", label: LABEL, ms: Date.now() - t0, error: String(e?.message ?? e).slice(0, 200) });
+    }
+  });
   if (proto && typeof proto.walView === "function") {
     const origView = proto.walView;
     let sent = false;

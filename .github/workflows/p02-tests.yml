@@ -1,28 +1,94 @@
 name: P0-2 tests only (cross-process WAL lock; no deploy, no secrets, no network calls of ours)
 
-# Runs only on a push to a preview branch (preview/...) or by hand. Never on main, never on a schedule.
+# Runs on a pull request to main, a push to main, a push to a preview branch (preview/...), or by hand. Never on a
+# schedule. (05zzd) Pull requests to main and pushes to main run the LIGHT job only (no clock thresholds: vitest,
+# the lock-trace self-test, the GHSA reproduction, n5, crash at fixed points); the heavy jobs (stress, pair, natural,
+# clock) run only on a push to a preview branch or by hand.
 # It uses no secrets, deploys nothing, publishes nothing and calls no Foundry, RPC or registry endpoint:
 # every payee and RPC in these tests is a fake on 127.0.0.1 or a function in the test.
 # Network use is limited to checkout, setup-node and npm ci, and (natural-diagnostic only) uploading the raw
 # evidence of a double-signed round as an artifact of this run.
 on:
+  pull_request:
+    branches: ["main"]
   push:
-    branches: ["preview/**"]
+    branches: ["main", "preview/**"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# 05zzd: a run of a push to main is never cancelled (its own group, by commit); other runs of the same ref give way
+# to a newer one.
 concurrency:
-  group: p02-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: p02-tests-${{ github.ref }}-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && github.sha || 'latest' }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  # 05zzd (outside bundle 2, question 4): the light job, on every trigger above (main's pull requests and pushes
+  # too). Only steps that judge without a clock threshold. ubuntu and windows x node 22, 24, 26; macOS one leg
+  # (node 22), so that a macOS runner shortage does not hold a pull request (macOS node 24 runs in the heavy jobs).
+  light:
+    name: light (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ["22", "24", "26"]
+        include:
+          - os: macos-latest
+            node: "22"
+    env:
+      # test (l) builds 0.4.6 from its commit; it must run here, not be skipped.
+      P02_REQUIRE_046: "1"
+      # test (F1) needs a file symlink (runners can make one; a Windows PC without Developer Mode cannot).
+      P02_REQUIRE_SYMLINK: "1"
+    steps:
+      # 05n 2 / 05r J8: keep LF line endings on the Windows runner (a CRLF checkout broke test/safeFetch.test.ts:44).
+      # Only the runner's git setting changes; the repository content does not.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # test (l) reads the 0.4.6 commit (6a39f9b)
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: "npm"
+      - run: npm ci
+      # The mutation runs (relay repro/run-mutations-*.mjs) put a broken line marked "MUTATION" in src/ for one
+      # test run and restore it; a marker left behind must never be tested or shipped as the fix.
+      - name: No mutation marker left in the SDK source
+        run: "! grep -rn 'MUTATION' packages/x402-safe-fetch/src"
+      - name: Typecheck and build the SDK (packages/x402-safe-fetch/dist)
+        run: npm run typecheck
+      - name: All repository tests (vitest)
+        run: npx vitest run
+      # These run even when the step before failed (the job still fails), so one failure hides nothing.
+      - name: Lock-trace overlap judgement self-test (05zj A, 05zzd)
+        if: ${{ !cancelled() }}
+        run: node test/p02Repro/evidence-selftest.mjs
+      - name: Reproduction of GHSA-c6hv (two real CLI processes, one WAL)
+        if: ${{ !cancelled() }}
+        run: node test/p02Repro/shared-wal-double-sign.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: (n5) five real CLI processes x 20 different calls, one WAL
+        if: ${{ !cancelled() }}
+        run: node test/p02Repro/n5-five-processes.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: Crash at fixed points (05ze decision 4) f1a / f1b / f2 + digest/nonce read-back, exactly-once on the fake chain
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: node test/p02Repro/crash-exactly-once.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+
+  # The heavy jobs (tests, natural-diagnostic, clock): a push to a preview branch, or by hand. Never on main or its
+  # pull requests (05zzd).
   tests:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}
     name: tests (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 110 # 05z K8: +2 steps (hold 0, pair)
@@ -91,6 +157,7 @@ jobs:
         run: node test/p02Repro/crash-exactly-once.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
 
   natural-diagnostic:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}
     # 05v: the natural-timing repro (the same call to two real CLI processes at once) 200 times, with the
     # evidence trace on (test/p02Repro/trace-preload.mjs: records only). A round that signs twice prints its
     # evidence in the log (lines starting with P02EVIDENCE) and leaves its raw trace as an artifact.
@@ -155,6 +222,7 @@ jobs:
           retention-days: 14
 
   clock:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}
     # The lock after the wall clock moves by +2 hours (03-design 8). Only the runner's clock is moved.
     name: clock moved (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
