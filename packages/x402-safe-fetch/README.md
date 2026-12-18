@@ -67,7 +67,7 @@ const safeFetch = createSafeX402Fetch({
 
 - **Pre-send `fsync` WAL & default in-memory guard**: `createSafeX402Fetch` and `FoundryLocalMcpBridge` activate `InMemoryPaymentAttemptStore` by default; pass `new FileWriteAheadPaymentStore(path)` in Node/MCP environments to survive process crashes/restarts (enabled automatically by `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH`).
 - **Per-endpoint dynamic POST price tolerance**: Configure `maxDynamicPriceMultiplier` (default `5`) and `maxDynamicPriceMultiplierByEndpoint` (matches exact normalized URL first, then lowercase hostname; still bounded by `maxAcceptableUsd`).
-- **Fail-closed failover**: `fetchWithSafeFailover` stops immediately when an endpoint drops or returns HTTP non-2xx post-sign (`OUTCOME_UNKNOWN`, even if `PAYMENT-RESPONSE` is present), throwing `X402OutcomeUnknownError` instead of double-paying a fallback provider.
+- **Fail-closed failover**: `fetchWithSafeFailover` stops immediately when an endpoint drops or returns HTTP non-2xx post-sign (`OUTCOME_UNKNOWN`, even if `PAYMENT-RESPONSE` is present), throwing `X402OutcomeUnknownError` instead of double-paying a fallback provider. (Since `v0.4.7` an unknown outcome of the Foundry Oracle's own paid check is handled apart: see section 3a.)
 - **Stale-RPC-resilient Base L2 reconciliation**: Both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries on retry—or call `reconcileBaseUsdcAuthorization({ authorizer, nonce, validBefore, maxBlockAgeSec })` directly—pinning `eth_getBlockByNumber("latest")` and `USDC.authorizationState(authorizer, nonce)` to the exact same hex block on the same RPC node (skipping stale nodes older than `maxBlockAgeSec`, default `120s`, capping future clock drift at `120s`, and enforcing a 6s L2 sequencer buffer). Possible `status` values: `"SETTLED"` | `"PENDING_WINDOW"` | `"CONFIRMED_NOT_SETTLED"` | `"RPC_UNAVAILABLE"` | `"INVALID_PARAMS"`. Retry only when `result.safeToRetry === true` (`"CONFIRMED_NOT_SETTLED"`).
 
 ```ts
@@ -119,6 +119,42 @@ try {
 ```
 
 For Cloudflare Workers or edge runtimes without local filesystem access, `createSafeX402Fetch` already uses `InMemoryPaymentAttemptStore` out of the box (or pass `new InMemoryPaymentAttemptStore()` explicitly).
+
+## 3a. Several Processes on One WAL (`v0.4.7`, GHSA-c6hv-85jg-gw6g)
+
+Up to `v0.4.6`, two processes that shared one `FileWriteAheadPaymentStore` file (two MCP clients, a CLI next to an MCP bridge, several workers) could each sign the same paid call. `v0.4.7` takes a lock shared between processes around every payment (`<WAL>.lock.d/` next to the WAL), and every call reads what the WAL held when it started, so the same call sent by two processes at once is signed once. When it cannot be sure, it signs nothing and throws a `WalLockError` (failover never goes on after one).
+
+**Upgrading**
+
+- Stop every process that uses the WAL before you upgrade, then start them all on `v0.4.7`. Never run `v0.4.6` and `v0.4.7` on the same WAL at the same time: `v0.4.6` does not take the lock.
+- Do not go back to `v0.4.6` on a WAL that `v0.4.7` used: a WAL where a writer died while sealing a cut-short line can hold a line that `v0.4.6` calls damaged.
+- Node.js **20.16+ or 22.3+** is recommended (`process.getBuiltinModule`). On older versions a paid call refuses with `WAL_LOCK_BUSY` (it never signs twice) when it starts in the same tick as its store was created, or when it uses one WAL from inside the payment lock of another WAL. Start paid calls after the store is created, or upgrade Node.js.
+- A store that wraps `FileWriteAheadPaymentStore` and passes on `withPaymentLock` must pass on `walView` (type `PaymentWalView`) too; without it every paid call refuses with `WAL_STORE_WITHOUT_VIEW` (free calls go on).
+
+**Refusals (`WalLockError.code`; each is thrown before anything is signed, except `WAL_LOCK_LOST`, after which nothing more is written or sent)**
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `WAL_LOCK_BUSY` | Another process held the lock past the wait, or the WAL could not be read when the call started. | If this exact call may also have been sent by another process, check whether it was paid before calling it again; otherwise, try again. If the read failed with `EROFS` or `ENOSPC`, calling again will not help until the disk or the WAL's permissions are fixed. `EACCES` / `EPERM` may pass (on Windows an antivirus or another process can hold the file for a moment); if it keeps failing, check the WAL's permissions. The OS error is in `err.cause` and in the diagnostic `wal_arrival_read_failed`. |
+| `WAL_UNREADABLE` | A line of the WAL is damaged (`Corrupted WAL entry at line N`). | See "A damaged WAL line" below. |
+| `WAL_LOCK_HOLDER_UNVERIFIABLE` | The lock is held by a process this process cannot check (another machine, container, PID or time namespace, WSL), for example one that died holding it. | See "Lock recovery" below. |
+| `WAL_LOCK_LOST` | The lock or the WAL file was taken away while the call held the lock (for example someone removed `<WAL>.lock.d/`, or replaced the WAL file, while a process was running). | Check whether the call was paid (`foundry_wallet_status` with `reconcile: true`) before calling it again. |
+| `WAL_LOCK_HARD_LINKED` | The WAL file has more than one hard link (each path would get its own lock). | Use one path, with one link. |
+| `WAL_LOCK_RELEASE_STUCK` | This process could not release its lock. | Restart this process. |
+| `WAL_LOCK_DIR_UNWRITABLE` | The lock folder cannot be written. | Make the folder next to the WAL writable. |
+| `WAL_STORE_WITHOUT_VIEW` | See "Upgrading". | Pass `walView` through the wrapper. |
+
+**Lock recovery** (`WAL_LOCK_HOLDER_UNVERIFIABLE`, or a machine that lost power while holding the lock): a person, never an agent, confirms that every foundry-x402 process that uses this WAL is stopped, on every machine and container that shares it, and then removes the folder `<WAL>.lock.d`. Removing it while a holder is still running makes that holder stop with `WAL_LOCK_LOST`.
+
+**A damaged WAL line** (`WAL_UNREADABLE`, `Corrupted WAL entry at line N`): no paid call is signed until a person removes that line, because it may be the record of a payment that was signed and sent; skipping it could sign the same call again. Stop every process that uses the WAL, then look at line N. If it may be a payment record, find out whether that payment settled (`foundry_wallet_status` with `reconcile: true`, or the chain). If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid. Then remove line N, and the WAL is read again. A line cut short by a single crash is not refused: the last line with no newline after it, and a line sealed by `{"op":"tail_barrier"}` (also after a barrier that was itself cut short), are skipped. When a second writer also died while sealing it (only its newline, or part of the barrier, was written), the line is refused like a damaged one.
+
+**`fetchWithSafeFailover`**
+
+- Pass the `safeFetch` that `createSafeX402Fetch` returned, as it is. The failover takes the WAL's arrival copy once, at its start, through that function; a function that wraps it (`(url, init) => safeFetch(url, init)`) gets a copy per candidate instead, and two processes running the failover at once could then both pay the same fallback URL. Put logging or extra headers in `rawFetch` (or in the fetch you pass to `wrapFetchWithSafeX402`), not around `safeFetch`.
+- The Foundry Oracle's paid check is a paid call of its own, apart from the target. When it fails, the target URL was **not** signed: `safeFetch` throws `X402OutcomeUnknownError` with `stage: "oracle"`, `probedTargetUrl` (the target) and `targetUrl` (the Oracle); the failover result lists it as `oracleAttempt`; the MCP tool `safe_x402_request` answers `code: "ORACLE_STAGE_FAILED"`, `targetSigned: false`, `haltFailover`, and the Oracle call's record in `oracleStage`.
+- **Changed from `v0.4.6`:** when the Oracle's own call fails after its fee was signed (for example a 500), the failover goes on to the next URL (`v0.4.6` stopped). One task can therefore pay two different URLs: process A's Oracle check of URL 1 fails, A pays URL 2; later, once A's Oracle attempt is reconciled as not settled, process B may pay URL 1. Each URL is still paid once per call.
+- When the Oracle check was blocked by an attempt of the same call in another process, or by an Oracle attempt of an earlier call that is still undecided, `haltFailover` is `true` and the failover stops at that URL. It keeps stopping there until the undecided attempt is reconciled (`foundry_wallet_status` with `reconcile: true`). `safe_x402_request` then adds `retryAdvice`: check the payment state before calling again right away.
+- The Oracle's fee can be paid more than once for one target: once per failover candidate it checks, and again by a call that starts after an earlier Oracle check of the same target settled (the verdict is not shared between processes). The target itself is not paid twice for the same call.
 
 ## 4. Wrapping an Existing `paidFetch`
 
