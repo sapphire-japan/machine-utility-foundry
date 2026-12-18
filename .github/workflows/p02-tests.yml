@@ -7,7 +7,8 @@ name: P0-2 tests only (cross-process WAL lock; no deploy, no secrets, no network
 # It uses no secrets, deploys nothing, publishes nothing and calls no Foundry, RPC or registry endpoint:
 # every payee and RPC in these tests is a fake on 127.0.0.1 or a function in the test.
 # Network use is limited to checkout, setup-node and npm ci, and (natural-diagnostic only) uploading the raw
-# evidence of a double-signed round as an artifact of this run.
+# evidence of a double-signed round as an artifact of this run, and (05zzx E, heavy jobs only) uploading the
+# natural-timing pair's mid-send counts and downloading them in pair-mid-send-total.
 on:
   pull_request:
     branches: ["main"]
@@ -90,10 +91,11 @@ jobs:
         timeout-minutes: 5
         run: node test/p02Repro/unreadable-wal.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
       # 05zzk §6: the pair with the three paid paths mixed (remote tool, safe_x402_request, the Oracle's paid check).
+      # 05zzx E: the light job never judges arrivalsMidSend (printed only; --mid-send-check 0).
       - name: Pair (05zzk) the three paid paths, 3 keys x 60 rounds
         if: ${{ !cancelled() }}
         timeout-minutes: 15
-        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --keys 3 --rounds 60 --paths remote,safe,oracle --seed "$(( ${{ strategy.job-index }} + 61 ))"
+        run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --keys 3 --rounds 60 --paths remote,safe,oracle --mid-send-check 0 --seed "$(( ${{ strategy.job-index }} + 61 ))"
 
   # The heavy jobs (tests, natural-diagnostic, clock): a push to a preview branch, or by hand. Never on main or its
   # pull requests (05zzd).
@@ -154,9 +156,12 @@ jobs:
         timeout-minutes: 20
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --procs 10 --keys 8 --rounds 30 --kill 0.6 --late 0.5 --hold 0 --seed "$(( ${{ strategy.job-index }} + 21 ))"
       # 05z K8 (proposal 4): 2 processes, 1 key, 150 rounds, payee answers at once, late calls 1-80 ms, kills.
+      # 05zzx E: natural timing: arrivalsMidSend is printed and recorded, summed over all OS jobs (mid-send-total).
       - name: Pair (05z K8) 2 real CLI processes x 1 call x 150 rounds, natural timing, late calls and SIGKILLs, one WAL
         if: ${{ !cancelled() }}
         timeout-minutes: 15
+        env:
+          P02_MIDSEND_OUT: ${{ runner.temp }}/p02-midsend/tests-${{ matrix.os }}-node${{ matrix.node }}.jsonl
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 31 ))"
       # 05zzk §6: the stress with the three paid paths mixed, and the damaged WAL on one real process.
       - name: Stress (05zzk) the three paid paths mixed (remote tool, safe_x402_request, the Oracle's paid check)
@@ -174,6 +179,14 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: node test/p02Repro/crash-exactly-once.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist"
+      - name: Mid-send counts of the natural-timing pair (05zzx E)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p02-midsend-tests-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/p02-midsend
+          if-no-files-found: ignore
+          retention-days: 14
 
   natural-diagnostic:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}
@@ -230,6 +243,7 @@ jobs:
         timeout-minutes: 15
         env:
           P02_TRACE: "1"
+          P02_MIDSEND_OUT: ${{ runner.temp }}/p02-midsend/natural-${{ matrix.os }}-node${{ matrix.node }}.jsonl
         run: node test/p02Repro/stress-kill.repro.mjs "$GITHUB_WORKSPACE/packages/x402-safe-fetch/dist" --pair --seed "$(( ${{ strategy.job-index }} + 51 ))"
       - name: Evidence of rounds that signed twice (raw trace)
         if: ${{ !cancelled() }}
@@ -239,6 +253,34 @@ jobs:
           path: ${{ runner.temp }}/p02-evidence
           if-no-files-found: ignore
           retention-days: 14
+      - name: Mid-send counts of the natural-timing pair (05zzx E)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p02-midsend-natural-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/p02-midsend
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # 05zzx E: the natural-timing pair's arrivalsMidSend, summed over every OS job of the heavy jobs above. Fails only if
+  # the sum is 0 (or nothing was recorded). doubles, copyDoubles, copyMissing and twoHoldersAtOnce stay checks of
+  # each run in its own job.
+  pair-mid-send-total:
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/'))) }}
+    needs: [tests, natural-diagnostic]
+    name: pair mid-send, summed over all OS jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p02-midsend-*
+          path: ${{ runner.temp }}/p02-midsend-all
+      - name: Sum arrivalsMidSend of the natural-timing runs (fails only if 0)
+        run: node test/p02Repro/mid-send-total.mjs "$RUNNER_TEMP/p02-midsend-all"
 
   clock:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}

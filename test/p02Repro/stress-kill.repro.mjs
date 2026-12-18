@@ -47,6 +47,11 @@
 //   --pair                            the PAIR mode: 2 processes, 1 key, 150 rounds, payee answers at once, no preload
 //                                     holds, late calls 1-80 ms, kill rate 0.3 at 0-60 ms (the natural-timing repro
 //                                     run with this tool's kills and late calls). Any option above still overrides.
+//   --mid-send-check 0|1              05zzx E: whether arrivalsMidSend > 0 is a check of this run. Default: 1 with the
+//                                     preload holds (--delays 1, the stage that makes calls arrive mid-send), 0 with
+//                                     natural timing (--delays 0, the pair's default): there it is printed only, and
+//                                     P02_MIDSEND_OUT=<file> appends one JSON line per run, which the workflow sums
+//                                     over all its OS jobs (test/p02Repro/mid-send-total.mjs: fails only if the sum is 0).
 // Measured by call START (each process reports when a paid tool call started and when its first WAL read was
 // done, stress-preload.mjs 5; one clock, process.hrtime: host-wide monotonic, 05zj A). S = the time the earlier
 // payment of the same round and key was first written settled in the WAL (writeStart of that write).
@@ -72,7 +77,7 @@ import { notice, withCiAnnotations } from "./ci-annotations.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, appendFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -110,6 +115,7 @@ const HOLD = range("hold", PAIR ? [0, 0] : [200, 600]);
 const LATE_MS = range("late-ms", PAIR ? [1, 80] : [100, 1300]);
 const KILL_MS = range("kill-ms", PAIR ? [0, 60] : [0, 700]);
 const DELAYS = opt("delays", PAIR ? 0 : 1) !== 0;
+const MID_SEND_CHECK = opt("mid-send-check", DELAYS ? 1 : 0) !== 0;
 const TRACE = process.env.P02_TRACE === "1";
 // 05zzk §6: the paid paths the calls take, key k by PATHS[k % PATHS.length]: "remote" (the bridge's remote Foundry
 // tool, as before), "safe" (the MCP tool safe_x402_request to a paid external target, the Oracle skipped), "oracle"
@@ -854,6 +860,10 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   P(`calls=${counts.calls} payments=${st.paid.length} paid=${counts.paid} killed=${counts.killed} killRounds=${kills.length} processesKilled=${summary.processesKilled} outcomes=${JSON.stringify(counts)}`);
   P(`by arrival copy (05zzk M1, check 1c, no clock): copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} pairs=${copyCheck.pairs} sawOtherSettled=${copyCheck.sawOtherSettled} paths=${PATHS.join(",")} paymentsBySub=${JSON.stringify(summary.paymentsBySub)}`);
   P(`by arrival (05r, check 1, hrtime since 05zzk M1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsReported=${arrivalsReported} arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
+  // 05zzy: what a leftover of a round without a kill was (printed; check 3 judges the count).
+  for (const [id, l] of [...leftovers].filter(([, x]) => !x.killRound).slice(0, 5)) {
+    P(`LEFTOVER-WITHOUT-KILL ${JSON.stringify({ id, round: l.round, state: l.state, sent: l.sent, key: l.key, createdAt: l.createdAt, recvAt: l.recvAt, resolvedAt: l.resolvedAt, resolvedBy: l.resolvedBy, roundsEndAt })}`);
+  }
   for (const d of copyCheck.doubles.slice(0, 5)) P(`COPY-DOUBLE ${JSON.stringify(d)}`);
   for (const d of copyCheck.noCopy.slice(0, 5)) P(`COPY-MISSING ${JSON.stringify(d)}`);
   // startLiteral: every later payment whose call started before the earlier payment's settled write began, however
@@ -954,7 +964,19 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   check(wrongResolution.length === 0, `a leftover was reconciled to the wrong state (${wrongResolution.length})`);
   check(counts.paid > 0, "nothing was paid");
   if (KILL_RATE > 0 && ROUNDS >= 3) check(kills.length > 0, "no process was killed");
-  if (LATE > 0 && ROUNDS >= 3 && arrivalsReported > 0) check(midSend > 0, "no call's arrival copy held an attempt of its request in flight (no call arrived mid-send)");
+  // 05zzx E: a check of the run only at the stage that makes calls arrive mid-send (--delays 1). With natural timing
+  // a run may see none by chance (macOS pair: 4 and 17 payments in 300 calls, CI 7); there it is printed, and the
+  // workflow fails only if the sum over all its OS jobs is 0 (mid-send-total.mjs).
+  const midSendJudged = MID_SEND_CHECK && LATE > 0 && ROUNDS >= 3 && arrivalsReported > 0;
+  if (midSendJudged) check(midSend > 0, "no call's arrival copy held an attempt of its request in flight (no call arrived mid-send)");
+  else P(`arrivalsMidSend=${midSend} arrivalsReported=${arrivalsReported} (05zzx E: printed only in this run${MID_SEND_CHECK ? "" : "; summed over the workflow's OS jobs"})`);
+  if (process.env.P02_MIDSEND_OUT) {
+    mkdirSync(dirname(process.env.P02_MIDSEND_OUT), { recursive: true });
+    appendFileSync(
+      process.env.P02_MIDSEND_OUT,
+      `${JSON.stringify({ mode: MODE, seed: SEED, delays: DELAYS, judgedPerRun: midSendJudged, midSend, arrivalsReported, payments: st.paid.length, platform: process.platform, node: process.version })}\n`,
+    );
+  }
   // 05zzk M1/§3: the clock-free net.
   check(copyCheck.doubles.length === 0, `two payments of one call where neither call's arrival copy held the other as settled (copyDoubles=${copyCheck.doubles.length})`);
   check(copyCheck.noCopy.length === 0, `a payment on the chain whose call reported no arrival copy (copyMissing=${copyCheck.noCopy.length})`);
