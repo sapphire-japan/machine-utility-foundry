@@ -660,10 +660,10 @@ describe.skipIf(!RUN_046)("P0-2 stage 3 (l): WALs written by 0.4.6 and by this v
     expect((await s046.listUnresolved()).map((r) => r.attemptId)).toEqual(["u1"]); // 0.4.6 ignores the orphan
   });
 
-  // 05zzp P7: the barrier stays a line of its own, so a WAL this version sealed reads in 0.4.6 too.
+  // 05zzp P7: the barrier stays a line of its own, so a WAL this version sealed reads in 0.4.6 too. (05zzx B (iii):
+  // a fragment followed by a newline alone is no longer sealed; it is refused, in this version as in 0.4.6.)
   it.each([
     ["the barrier was not begun", ""],
-    ["only the barrier's leading newline was written (05zzp P7)", "\n"],
   ])("(l, 05zzp P7) a fragment that %s, sealed by this version's next append, is read by 0.4.6", async (_n, tail) => {
     const old = await load046();
     const wal = newWal("l3");

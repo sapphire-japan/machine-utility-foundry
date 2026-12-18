@@ -6,7 +6,8 @@
  *  P9-2  hard links are looked at again inside the lock
  *  P9-3  foundry_wallet_status sets a settled cooldown only for what the WAL says
  *  P10   a paid call refused with WAL_LOCK_BUSY does not hurry the caller to call again
- *  P7    a WAL whose tail barrier was cut is read and sealed (the 0.4.6 direction is in p02Store.test.ts (l))
+ *  P7    a line cut short is read and sealed; the barrier chain seals a fragment (the 0.4.6 direction is in
+ *        p02Store.test.ts (l)); 05zzx B (iii): an unreadable last line ending with a newline is refused
  *  P3    fetchWithSafeFailover takes one arrival copy at its entry for every candidate
  *  P6    the Oracle stage's refusal or unknown outcome is reported apart from the target's settlement
  */
@@ -190,24 +191,67 @@ describe("P0-2 05zzp P7: a writer that died while writing the tail barrier", { t
         }
       });
 
-  it.each([
-    ["only the barrier's leading newline was written", `${ins("a1")}\n${FRAGMENT}\n`, [`insert`, `cut:${FRAGMENT.slice(0, 12)}`, "tail_barrier", "insert"]],
-    ["part of the barrier was written", `${ins("a1")}\n${FRAGMENT}\n{"op":"tail_`, ["insert", `cut:${FRAGMENT.slice(0, 12)}`, 'cut:{"op":"tail_', "tail_barrier", "insert"]],
-    ["the barrier was not begun (as before)", `${ins("a1")}\n${FRAGMENT}`, ["insert", `cut:${FRAGMENT.slice(0, 12)}`, "tail_barrier", "insert"]],
-  ] as const)("(P7) %s: the WAL is read, the next append seals it with a barrier line of its own, and it is read after that", async (_n, text, opsAfter) => {
+  it("(P7) a line cut short with no newline after it (the barrier not begun): the WAL is read, the next append seals it with a barrier line of its own, and it is read after that", async () => {
     const wal = newWal("p7");
-    writeFileSync(wal, text);
+    writeFileSync(wal, `${ins("a1")}\n${FRAGMENT}`);
     const store = new FileWriteAheadPaymentStore(wal);
     expect(ids(await store.walView())).toEqual(["a1"]);
     expect((await store.listUnresolved()).map((r) => r.attemptId)).toEqual(["a1"]);
     await store.recordSignedInFlight(rec("a2"));
-    expect(lineOps(wal)).toEqual(opsAfter);
+    expect(lineOps(wal)).toEqual(["insert", `cut:${FRAGMENT.slice(0, 12)}`, "tail_barrier", "insert"]);
     // The barrier is a line of its own: never joined to the fragment before it.
     expect(readFileSync(wal, "utf8")).toContain(`\n{"op":"tail_barrier"}\n`);
     const again = new FileWriteAheadPaymentStore(wal);
     expect(ids(await again.walView())).toEqual(["a1", "a2"]);
     await again.recordSignedInFlight(rec("a3"));
     expect(ids(await new FileWriteAheadPaymentStore(wal).walView())).toEqual(["a1", "a2", "a3"]);
+  });
+
+  // 05zzp A (kept by 05zzx): the barrier chain. A barrier cut short, then a whole one, then new entries.
+  it("(P7, A) a fragment sealed by the barrier chain (a barrier cut short, then a whole barrier, then entries) is skipped", async () => {
+    const wal = newWal("p7-chain");
+    writeFileSync(wal, `${ins("a1")}\n${FRAGMENT}\n{"op":"tail_\n{"op":"tail_barrier"}\n${ins("a2")}\n`);
+    expect(ids(await new FileWriteAheadPaymentStore(wal).walView())).toEqual(["a1", "a2"]);
+  });
+
+  // 05zzx B (iii): an unreadable last line that ends with a newline is refused, with its line and how to recover.
+  const RECOVER = /^Corrupted WAL entry at line 2: .*To recover: stop every process that uses this WAL and look at line 2 .*if it did, do not send that call again, since the WAL will no longer show it as paid\. Then remove that line, and the WAL is read again\.$/s;
+  it("(B iii) the last record was written and synced whole, then damaged on disk (it still ends with a newline): refused with its line and the remedy; a writer's append does not seal it; removing the line recovers", async () => {
+    const wal = newWal("p7-synced-damaged");
+    const a2 = ins("a2");
+    writeFileSync(wal, `${ins("a1")}\n${a2.slice(0, 40)}\u0000\u0000${a2.slice(42)}\n`);
+    const store = new FileWriteAheadPaymentStore(wal);
+    await expect(store.walView()).rejects.toMatchObject({ walCorrupt: true, message: expect.stringMatching(RECOVER) });
+    await expect(store.listUnresolved()).rejects.toMatchObject({ walCorrupt: true });
+    // Another writer appends (its own record): no barrier is put after the damaged line, which stays refused.
+    await store.recordSignedInFlight(rec("a3"));
+    expect(lineOps(wal)).toEqual(["insert", expect.stringMatching(/^cut:/), "insert"]);
+    await expect(new FileWriteAheadPaymentStore(wal).walView()).rejects.toMatchObject({ walCorrupt: true, message: expect.stringMatching(/^Corrupted WAL entry at line 2/) });
+    // The person looks at line 2 and removes it: the WAL is read again.
+    const kept = readFileSync(wal, "utf8").split("\n").filter((_l, i) => i !== 1).join("\n");
+    writeFileSync(wal, kept);
+    expect(ids(await new FileWriteAheadPaymentStore(wal).walView())).toEqual(["a1", "a3"]);
+  });
+
+  // 05zzx B (iii), Gemini's double failures: a line cut short, then the next writer died after part of its barrier.
+  it.each([
+    ["only the barrier's leading newline was written", `${ins("a1")}\n${FRAGMENT}\n`],
+    ["the newline and one character of the barrier were written", `${ins("a1")}\n${FRAGMENT}\n{`],
+    ["part of the barrier was written", `${ins("a1")}\n${FRAGMENT}\n{"op":"tail_`],
+  ] as const)("(B iii) %s: refused (WAL_UNREADABLE's cause) with the line and the remedy", async (_n, text) => {
+    const wal = newWal("p7-double");
+    writeFileSync(wal, text);
+    const store = new FileWriteAheadPaymentStore(wal);
+    await expect(store.walView()).rejects.toMatchObject({ walCorrupt: true, message: expect.stringMatching(RECOVER) });
+    await expect(store.listUnresolved()).rejects.toMatchObject({ walCorrupt: true });
+  });
+
+  it("(B iii) the newline-only shape: a later append writes no barrier, so the fragment stays refused (now with an entry after it)", async () => {
+    const wal = newWal("p7-nl");
+    writeFileSync(wal, `${ins("a1")}\n${FRAGMENT}\n`);
+    await new FileWriteAheadPaymentStore(wal).recordSignedInFlight(rec("a2"));
+    expect(lineOps(wal)).toEqual(["insert", `cut:${FRAGMENT.slice(0, 12)}`, "insert"]);
+    await expect(new FileWriteAheadPaymentStore(wal).walView()).rejects.toMatchObject({ walCorrupt: true, message: expect.stringMatching(RECOVER) });
   });
 
   it("(P7) a damaged line that no barrier seals (an entry follows it) is still damage (WAL_UNREADABLE's cause)", async () => {
@@ -255,6 +299,27 @@ describe("P0-2 05zzp P10: WAL_LOCK_BUSY does not hurry the caller", { timeout: 3
     expect(String(err?.message)).toMatch(/^The WAL could not be read when this call started/); // n5 reads this half
     expect(String(err?.message)).toMatch(ADVICE);
     expect(String(err?.message)).not.toMatch(/foundry_wallet_status|Try again/);
+    expect(sends.n).toBe(0);
+  });
+
+  // 05zzx D: the code stays WAL_LOCK_BUSY; the advice follows the OS error of the read.
+  it.each([
+    ["EROFS", false, /no payment was signed\. The WAL could not be read \(EROFS\): calling again will not read it until the disk or the WAL's permissions are fixed\.$/],
+    ["ENOSPC", false, /no payment was signed\. The WAL could not be read \(ENOSPC\): calling again will not read it until the disk or the WAL's permissions are fixed\.$/],
+    ["EACCES", false, /no payment was signed\. The WAL could not be read \(EACCES\)\. This may pass \(on Windows an antivirus or another process can hold the file for a moment\); if it keeps failing, check the WAL's file permissions\. If this exact call may also/],
+    ["EPERM", true, /no payment was signed\. The WAL could not be read \(EPERM\)\. This may pass .*check the WAL's file permissions\. If this exact call may also/],
+    ["EBUSY", true, ADVICE],
+  ] as const)("(D) the arrival read failed with %s (wrapped: %s): WAL_LOCK_BUSY, with its own advice", async (code, wrapped, text) => {
+    const store = new FileWriteAheadPaymentStore(newWal(`d-${code}`));
+    const os = Object.assign(new Error(`${code}: test`), { code });
+    store.walView = async () => {
+      throw wrapped ? Object.assign(new Error("read failed"), { cause: os }) : os;
+    };
+    const sends = { n: 0 };
+    const err = await refusal(client(store, sends)(TARGET, { method: "POST", body: "{}" }));
+    expect(err).toMatchObject({ code: "WAL_LOCK_BUSY" });
+    expect(String(err?.message)).toMatch(/^The WAL could not be read when this call started/); // n5 reads this half
+    expect(String(err?.message)).toMatch(text);
     expect(sends.n).toBe(0);
   });
 
@@ -557,7 +622,49 @@ describe("P0-2 05zzp P6: the Oracle stage is reported apart from the target's se
     for (const k of ["outcomeState", "settled", "settledOnChain", "doNotRetry", "doNotRetryUntilReconciled", "attempt"]) {
       expect(sc).not.toHaveProperty(k);
     }
+    // 05zzx (Gemini ②): blocked by another process's attempt: haltFailover, and the advice not to call again at once.
+    expect(sc.haltFailover).toBe(true);
+    expect(String(sc.retryAdvice)).toBe(
+      "Another process may be handling this same call, or its outcome is undecided. Check the payment state (for example foundry_wallet_status with reconcile) before calling it again right away.",
+    );
     expect(counter.sends).toBe(0);
     expect(counter.oracleSends).toBe(1);
+  });
+
+  it("(05zzx, Gemini ②) safe_x402_request: the Oracle's own call failed after it was signed (no other process): haltFailover false, no retry advice", async () => {
+    const wal = newWal("p6-bridge-own");
+    const counter = { sends: 0, oracleSends: 0 };
+    const bridge = new FoundryLocalMcpBridge({
+      privateKeyHex: THROWAWAY_KEY,
+      foundryOrigin: FOUNDRY,
+      attemptStore: new FileWriteAheadPaymentStore(wal),
+      rpcUrls: [RPC],
+      dnsLookup: async () => ["93.184.216.34"],
+      rawFetch: async (input, init) => {
+        const u = String(input);
+        if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+        const paid = new Headers(init?.headers).has("PAYMENT-SIGNATURE");
+        if (u.includes("/v1/oracle/x402-counterparty")) {
+          if (!paid) return challenge();
+          counter.oracleSends += 1;
+          return new Response("oracle down", { status: 500 });
+        }
+        if (!paid) return challenge();
+        counter.sends += 1;
+        return Response.json({ ok: true });
+      },
+    });
+    const res = (await bridge.handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: { q: 10 }, skipOracleForMicroUsdBelow: 0 } },
+    })) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } };
+    const sc = res.result.structuredContent;
+    expect(res.result.isError).toBe(true);
+    expect(sc).toMatchObject({ url: TARGET, code: "ORACLE_STAGE_FAILED", targetSigned: false, haltFailover: false });
+    expect(sc).not.toHaveProperty("retryAdvice");
+    expect(counter.oracleSends).toBe(1);
+    expect(counter.sends).toBe(0);
   });
 });

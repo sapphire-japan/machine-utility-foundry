@@ -857,13 +857,24 @@ export class FoundryLocalMcpBridge {
       }
       // 05zzp P6: the Oracle's own paid call failed or was refused before this URL was signed. Reported apart: this
       // URL was not paid (no settled state, no doNotRetry for it); the Oracle call's record is given as its own.
+      // 05zzx (Gemini ②): `haltFailover` true means the Oracle call was blocked by an attempt of the same call that
+      // may still be running in another process (or is undecided), so the target may be paid by that one: an agent
+      // that calls again at once could pay it twice. The answer says so.
       if (err instanceof X402OutcomeUnknownError && err.stage === "oracle") {
+        const haltFailover = err.haltFailover === true;
         return toolResultPayload(
           {
             url: safeUrl.toString(),
             blockedOrFailed: true,
             code: "ORACLE_STAGE_FAILED",
             targetSigned: false,
+            haltFailover,
+            ...(haltFailover
+              ? {
+                  retryAdvice:
+                    "Another process may be handling this same call, or its outcome is undecided. Check the payment state (for example foundry_wallet_status with reconcile) before calling it again right away.",
+                }
+              : {}),
             oracleStage: { url: err.targetUrl, state: err.attempt.state, attempt: err.attempt },
             error: err.message,
             signedUsdThisCall: Number(settledThisCallMicro) / 1e6,

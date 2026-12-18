@@ -78,6 +78,35 @@ function isWalCorruption(err: unknown): boolean {
   return Boolean(err && typeof err === "object" && (err as { walCorrupt?: unknown }).walCorrupt === true);
 }
 
+/** The OS error code of a failed read (`err.code`, or the code of an error it wraps). */
+function errnoCodeOf(err: unknown): string | undefined {
+  for (let e: unknown = err, depth = 0; e && typeof e === "object" && depth < 4; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === "string" && /^E[A-Z]+$/.test(code)) return code;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * 05zzx D: what a caller should do after the arrival read failed, by the OS error. The code stays WAL_LOCK_BUSY
+ * (failover stops on it either way); only the advice differs.
+ *  - EROFS, ENOSPC: lasting; calling again will not read the WAL until the disk or its permissions are fixed.
+ *  - EACCES, EPERM: may pass (on Windows an antivirus or another process can hold the file for a moment); if it
+ *    keeps failing, check the WAL's permissions.
+ *  - anything else (EBUSY and other sharing violations): the advice of every other WAL_LOCK_BUSY.
+ */
+function arrivalReadAdvice(err: unknown): string {
+  const code = errnoCodeOf(err);
+  if (code === "EROFS" || code === "ENOSPC") {
+    return `The WAL could not be read (${code}): calling again will not read it until the disk or the WAL's permissions are fixed.`;
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return `The WAL could not be read (${code}). This may pass (on Windows an antivirus or another process can hold the file for a moment); if it keeps failing, check the WAL's file permissions. ${BUSY_RETRY_ADVICE}`;
+  }
+  return BUSY_RETRY_ADVICE;
+}
+
 /**
  * What a store shared between processes holds now, read by a call at its very start: before its unpaid request,
  * and in `safeFetch` before the Oracle and JWKS steps too (P0-2, 05z K3). Two processes sent the same call at once
@@ -118,7 +147,7 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
     return {
       kind: "failed",
       code: "WAL_LOCK_BUSY",
-      message: `The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. ${BUSY_RETRY_ADVICE}`,
+      message: `The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. ${arrivalReadAdvice(err)}`,
       cause: err,
     };
   }
