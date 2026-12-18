@@ -373,6 +373,20 @@ async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): P
   await handle.sync();
 }
 
+/**
+ * 05zzx B, 06c 1: how a person recovers from a damaged WAL line (the same words as the README, section 3a, and the
+ * advisory). The line may be the record of a payment that was signed and sent: it is removed only once that payment
+ * is known settled (and its call is then not sent again) or known never settled (its validBefore has passed and the
+ * chain shows the authorization unused). While the line is there, foundry_wallet_status cannot read this WAL either.
+ */
+const DAMAGED_LINE_REMEDY = (line: number): string =>
+  `To recover: stop every process that uses this WAL, then look at line ${line}; it may be the record of a payment that was signed and sent. ` +
+  `Check that payment with reconcileBaseUsdcAuthorization and the authorizer, nonce and validBefore the line shows; foundry_wallet_status cannot read this WAL while the line is there, and a plain authorizationState read can show the authorization unused while it can still settle. ` +
+  `If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid. ` +
+  `It is known not to have settled only after its validBefore has passed and the chain shows the authorization unused (CONFIRMED_NOT_SETTLED); before that it can still settle. ` +
+  `If you cannot tell, do not remove the line and do not send that call. ` +
+  `Once you know, remove line ${line}, and the WAL is read again.`;
+
 /** The barrier `ensureTailBarrier` writes: a line of its own that seals off a fragment before it. */
 const TAIL_BARRIER_LINE = '{"op":"tail_barrier"}';
 
@@ -442,7 +456,7 @@ function replayWal(raw: string): {
       // 05zzk P5: marked as damage (`walCorrupt`), so a paid call is refused as WAL_UNREADABLE with this text,
       // never as a passing failure to try again; the parse error is its cause.
       const corrupt = new Error(
-        `Corrupted WAL entry at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}. To recover: stop every process that uses this WAL and look at line ${i + 1} (it may be the record of a payment that was signed and sent). Find out whether that payment settled; if it did, do not send that call again, since the WAL will no longer show it as paid. Then remove that line, and the WAL is read again.`,
+        `Corrupted WAL entry at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}. ${DAMAGED_LINE_REMEDY(i + 1)}`,
       ) as Error & { walCorrupt: true; cause?: unknown };
       corrupt.walCorrupt = true;
       corrupt.cause = err;

@@ -262,8 +262,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # 05zzx E: the natural-timing pair's arrivalsMidSend, summed over every OS job of the heavy jobs above. Fails only if
-  # the sum is 0 (or nothing was recorded). doubles, copyDoubles, copyMissing and twoHoldersAtOnce stay checks of
+  # 05zzx E: the natural-timing pair's arrivalsMidSend, summed over every OS job of the heavy jobs above. Fails if the
+  # sum is 0, and (06c 4) if a run or an OS is missing. doubles, copyDoubles, copyMissing and twoHoldersAtOnce stay checks of
   # each run in its own job.
   pair-mid-send-total:
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/'))) }}
@@ -279,8 +279,10 @@ jobs:
         with:
           pattern: p02-midsend-*
           path: ${{ runner.temp }}/p02-midsend-all
-      - name: Sum arrivalsMidSend of the natural-timing runs (fails only if 0)
-        run: node test/p02Repro/mid-send-total.mjs "$RUNNER_TEMP/p02-midsend-all"
+      # 06c 4: also fails when fewer than the 12 natural-timing runs (tests 3 OS x 2 node, natural-diagnostic the same)
+      # were recorded, or when linux, win32 or darwin sent none. Keep 12 in step with the two matrices above.
+      - name: Sum arrivalsMidSend of the natural-timing runs (fails if 0, or if runs or an OS are missing)
+        run: node test/p02Repro/mid-send-total.mjs "$RUNNER_TEMP/p02-midsend-all" --expect-runs 12 --expect-platforms linux,win32,darwin
 
   clock:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/preview/')) }}

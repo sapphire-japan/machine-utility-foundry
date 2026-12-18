@@ -146,7 +146,16 @@ Up to `v0.4.6`, two processes that shared one `FileWriteAheadPaymentStore` file 
 
 **Lock recovery** (`WAL_LOCK_HOLDER_UNVERIFIABLE`, or a machine that lost power while holding the lock): a person, never an agent, confirms that every foundry-x402 process that uses this WAL is stopped, on every machine and container that shares it, and then removes the folder `<WAL>.lock.d`. Removing it while a holder is still running makes that holder stop with `WAL_LOCK_LOST`.
 
-**A damaged WAL line** (`WAL_UNREADABLE`, `Corrupted WAL entry at line N`): no paid call is signed until a person removes that line, because it may be the record of a payment that was signed and sent; skipping it could sign the same call again. Stop every process that uses the WAL, then look at line N. If it may be a payment record, find out whether that payment settled (`foundry_wallet_status` with `reconcile: true`, or the chain). If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid. Then remove line N, and the WAL is read again. A line cut short by a single crash is not refused: the last line with no newline after it, and a line sealed by `{"op":"tail_barrier"}` (also after a barrier that was itself cut short), are skipped. When a second writer also died while sealing it (only its newline, or part of the barrier, was written), the line is refused like a damaged one.
+**A damaged WAL line** (`WAL_UNREADABLE`, `Corrupted WAL entry at line N`): no paid call is signed until a person removes that line, because it may be the record of a payment that was signed and sent; skipping it could sign the same call again. To recover:
+
+1. Stop every process that uses the WAL, then look at line N.
+2. Check that payment with `reconcileBaseUsdcAuthorization` and the `authorizer`, `nonce` and `validBefore` the line shows. `foundry_wallet_status` cannot read the WAL while the line is there (it reports `walError`). Do not rely on a plain USDC `authorizationState` read: a node that is behind can show the authorization unused while it can still settle; `reconcileBaseUsdcAuthorization` reads only a block past `validBefore`.
+3. If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid.
+4. It is known not to have settled only after its `validBefore` has passed and the chain shows the authorization unused (`CONFIRMED_NOT_SETTLED`); before that (`PENDING_WINDOW`) it can still settle.
+5. If you cannot tell, do not remove the line and do not send that call.
+6. Once you know, remove line N, and the WAL is read again.
+
+A line cut short by a single crash is not refused: the last line with no newline after it, and a line sealed by `{"op":"tail_barrier"}` (also after a barrier that was itself cut short), are skipped. When a second writer also died while sealing it (only its newline, or part of the barrier, was written), the line is refused like a damaged one.
 
 **`fetchWithSafeFailover`**
 

@@ -39,6 +39,7 @@ const TARGET = "https://api.example.test/paid";
 const RPC = "https://rpc.example.test";
 const AUTH_STATE_SELECTOR = "0xe94a0102"; // authorizationState(address,bytes32)
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const nowSec = () => Math.floor(Date.now() / 1000);
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
 const children: ChildProcess[] = [];
@@ -215,7 +216,21 @@ describe("P0-2 05zzp P7: a writer that died while writing the tail barrier", { t
   });
 
   // 05zzx B (iii): an unreadable last line that ends with a newline is refused, with its line and how to recover.
-  const RECOVER = /^Corrupted WAL entry at line 2: .*To recover: stop every process that uses this WAL and look at line 2 .*if it did, do not send that call again, since the WAL will no longer show it as paid\. Then remove that line, and the WAL is read again\.$/s;
+  // 06c 1: the same remedy as README 3a and the advisory: stop all, check on the chain (not foundry_wallet_status),
+  // settled -> do not send again, not settled only past validBefore, cannot tell -> keep the line and do not send.
+  const RECOVER = new RegExp(
+    "^Corrupted WAL entry at line 2: .*\\. " +
+      escapeRe(
+        "To recover: stop every process that uses this WAL, then look at line 2; it may be the record of a payment that was signed and sent. " +
+          "Check that payment with reconcileBaseUsdcAuthorization and the authorizer, nonce and validBefore the line shows; foundry_wallet_status cannot read this WAL while the line is there, and a plain authorizationState read can show the authorization unused while it can still settle. " +
+          "If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid. " +
+          "It is known not to have settled only after its validBefore has passed and the chain shows the authorization unused (CONFIRMED_NOT_SETTLED); before that it can still settle. " +
+          "If you cannot tell, do not remove the line and do not send that call. " +
+          "Once you know, remove line 2, and the WAL is read again.",
+      ) +
+      "$",
+    "s",
+  );
   it("(B iii) the last record was written and synced whole, then damaged on disk (it still ends with a newline): refused with its line and the remedy; a writer's append does not seal it; removing the line recovers", async () => {
     const wal = newWal("p7-synced-damaged");
     const a2 = ins("a2");
