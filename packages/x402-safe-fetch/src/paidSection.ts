@@ -1,3 +1,4 @@
+import { noteSettled, settledSince, startCall, type CallStart } from "./callLedger.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import type { KeyedMutex } from "./walStore.js";
 import { BUSY_RETRY_ADVICE, WalLockError } from "./walLock.js";
@@ -60,8 +61,10 @@ const isSettled = (r: PaymentAttemptRecord) => r.state === "SETTLED_CONFIRMED" |
  *  - `view`: what the shared WAL held when the call started.
  *  - `failed`: the copy could not be taken. A free call goes on as before; a paid call is refused before anything
  *    is signed (`refuseIfArrivalFailed`), with `code` and `message` (and `cause`) as built here.
+ * Every copy also says when the call started (23 §1, §4): `atMs`, taken before anything is read, and `call`, its
+ * number in the process (callLedger.ts), which whoever took the copy ends with `endCall` when the call is over.
  */
-export type ArrivalCopy =
+export type ArrivalCopy = { readonly atMs: number; readonly call?: CallStart } & (
   | { readonly kind: "notShared" }
   | { readonly kind: "view"; readonly view: PaymentWalView }
   | {
@@ -69,9 +72,8 @@ export type ArrivalCopy =
       readonly code: "WAL_LOCK_BUSY" | "WAL_UNREADABLE" | "WAL_STORE_WITHOUT_VIEW";
       readonly message: string;
       readonly cause?: unknown;
-    };
-
-const NOT_SHARED: ArrivalCopy = Object.freeze({ kind: "notShared" as const });
+    }
+);
 
 /** Whether `err` says the WAL's content is damaged (a line that is not JSON; walStore `replayWal`), not a passing failure. */
 function isWalCorruption(err: unknown): boolean {
@@ -117,8 +119,12 @@ function arrivalReadAdvice(err: unknown): string {
  * call's start) as WAL_LOCK_BUSY; a damaged WAL as WAL_UNREADABLE with the original text (05zzk P5), since trying
  * again does not help. `wal_lock_refused` is recorded only when a paid call is refused for it.
  */
-export async function readArrival(store: PaymentAttemptStore | undefined | false | null): Promise<ArrivalCopy> {
-  if (!store || !store.withPaymentLock) return NOT_SHARED;
+export async function readArrival(
+  store: PaymentAttemptStore | undefined | false | null,
+  digestMutex?: KeyedMutex,
+): Promise<ArrivalCopy> {
+  const started = { atMs: Date.now(), ...(digestMutex ? { call: startCall(digestMutex) } : {}) };
+  if (!store || !store.withPaymentLock) return { ...started, kind: "notShared" };
   if (!store.walView) {
     // A store with a payment lock but no view (for example a wrapper around FileWriteAheadPaymentStore): free
     // calls go on; a paid call is refused (05ze decision 1).
@@ -126,18 +132,19 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
       warnedNoView = true;
       recordSdkDiagnostic("wal_store_without_view", new Error("store has withPaymentLock but no walView"));
     }
-    return { kind: "failed", code: "WAL_STORE_WITHOUT_VIEW", message: STORE_WITHOUT_VIEW_MESSAGE };
+    return { ...started, kind: "failed", code: "WAL_STORE_WITHOUT_VIEW", message: STORE_WITHOUT_VIEW_MESSAGE };
   }
   // 05z K3 (review 2026-12-16): a failed read must not fall back to a later one, which would open again the
   // window this read closes. 05zzd (outside bundle 2, question 2 (b)): no second read either, however short the
   // wait (a copy read again after the same call was settled meanwhile would show that settle as already there,
   // and the call would be signed as a new one).
   try {
-    return { kind: "view", view: await store.walView() };
+    return { ...started, kind: "view", view: await store.walView() };
   } catch (err) {
     recordSdkDiagnostic("wal_arrival_read_failed", err);
     if (isWalCorruption(err)) {
       return {
+        ...started,
         kind: "failed",
         code: "WAL_UNREADABLE",
         message: `The payment WAL is damaged (${err instanceof Error ? err.message : String(err)}), so a payment of the same call by another process could not be told apart; no payment was signed. Trying again does not help until the WAL is repaired.`,
@@ -145,6 +152,7 @@ export async function readArrival(store: PaymentAttemptStore | undefined | false
       };
     }
     return {
+      ...started,
       kind: "failed",
       code: "WAL_LOCK_BUSY",
       message: `The WAL could not be read when this call started, so a payment of the same call by another process could not be told apart; no payment was signed. ${arrivalReadAdvice(err)}`,
@@ -181,7 +189,8 @@ export function refuseIfArrivalFailed(arrival: ArrivalCopy): void {
  *  - Sign only if every record seen in pass 1 was proven CONFIRMED_NOT_SETTLED + safeToRetry, every result
  *    was written, and no other unresolved record of the request exists now (D9). Else block, as 0.4.6 does,
  *    with the record as it is in the WAL now.
- * Stores without a payment lock (in memory) run the same steps under the in-process digest mutex only.
+ * Stores without a payment lock (in memory) run the same steps under the in-process digest mutex only; what ran
+ * together with this call is told by the process's own numbers (callLedger.ts), not by what the store still holds.
  */
 export async function runGuardedPaidSection<T>(p0: GuardedPaidSectionParams<T>): Promise<T> {
   // 05zzk §2: the one check at the section's entry, before the digest mutex: a call whose arrival copy could not be
@@ -255,9 +264,9 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
 
   // 05r J1 / 05z K3: what the WAL held for this request when this call arrived (no clock is compared). Inside
   // the lock, an attempt that was in flight then, or that is new since, and is settled now ran together with
-  // this call: in one process the digest mutex would have shown it in flight. A call that arrives after an
-  // attempt settled sees it settled already and is a new call, as in 0.4.6. Only stores shared between
-  // processes have it; the in-memory store keeps 0.4.6's behaviour.
+  // this call. A call that arrives after an attempt's own call confirmed it settled is a new call, as in 0.4.6;
+  // one that arrives while it is RECONCILED_SETTLED (paid, its own call perhaps still running) waits out the
+  // cooldown (23 §1). Only stores shared between processes have it; in memory, callLedger.ts tells the same.
   // `compaction` (05z K2): the WAL's last compaction then; undefined for stores that do not report it.
   // 05zzk §2: the copy the path took at the call's start, never one read here (the branch that read it here when
   // none was given is gone). A shared store with no copy is refused: nothing tells this call apart otherwise.
@@ -286,6 +295,15 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     // What the WAL still shows first: a settled or gone attempt of the same call is the clearer answer, and it
     // stops failover (05z K1).
     for (const [id, then] of arrival.byId) {
+      if (then.state === "RECONCILED_SETTLED") {
+        // 23 §1: judged as of this call's start, whatever the record says now: the wait may have run out while this
+        // call was under way, or the record may be gone.
+        const settledMs = Date.parse(then.updatedAtUtc);
+        if (p.settledRetryCooldownMs > 0 && Number.isFinite(settledMs) && p.arrival.atMs - settledMs < p.settledRetryCooldownMs) {
+          return { kind: "cooldown", record: then };
+        }
+        continue;
+      }
       if (!isUnresolved(then)) continue;
       const cur = now.byId.get(id);
       if (!cur) return { kind: "settledTogether", record: then, gone: true };
@@ -317,8 +335,13 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   const cooldownBlock = async (): Promise<PaidSectionBlock | null> => {
     const together = await ranTogether();
     if (together) return together;
+    if (store && !store.withPaymentLock) {
+      const settled = settledSince(p.arrival.call, p.requestDigest); // 23 §4
+      if (settled) return { kind: "settledTogether", record: settled };
+    }
     if (p.settledRetryCooldownMs <= 0) return null;
-    const nowMs = Date.now();
+    // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
+    const nowMs = store && !store.withPaymentLock ? p.arrival.atMs : Date.now();
     let recent = store?.findRecentReconciledSettled
       ? await store.findRecentReconciledSettled(p.requestDigest, p.settledRetryCooldownMs, nowMs)
       : null;
@@ -393,6 +416,7 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       if (settled) {
         const record: PaymentAttemptRecord = { ...settled.dup, state: "RECONCILED_SETTLED", updatedAtUtc: reconIso };
         p.localCooldownSet(record);
+        noteSettled(p.digestMutex, p.requestDigest, record);
         return { block: { kind: "reconciledSettled", record, dup: settled.dup } };
       }
       // Every block below returns the record as it is in the WAL now, never the pass-1 copy (05z K1).

@@ -392,7 +392,7 @@ describe("P0-2 J3: a paid call started from inside its own paid step is refused 
         digestMutex,
         requestDigest: "same",
         settledRetryCooldownMs: 0,
-        arrival: { kind: "view", view: { records: [], compaction: null } }, // 05zzk §2: required
+        arrival: { kind: "view", atMs: Date.now(), view: { records: [], compaction: null } }, // 05zzk §2: required
         localCooldownGet: () => null,
         localCooldownSet: () => {},
         reconcile: () => null,

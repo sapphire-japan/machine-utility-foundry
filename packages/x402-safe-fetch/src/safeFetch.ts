@@ -1,3 +1,4 @@
+import { endCall, noteSettled } from "./callLedger.js";
 import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import { reconcileBaseUsdcAuthorization } from "./evmSigner.js";
@@ -116,6 +117,12 @@ function challengeMatchesVerdictTerms(
 }
 
 const responseAttemptMap = new WeakMap<Response, PaymentAttemptRecord>();
+
+/**
+ * The redirect mode of a request that carries a payment signature (23 §6): never followed, whatever the caller or a
+ * `Request` object says, so a signature never reaches a host that was not checked. "error" stays "error".
+ */
+const signedRedirect = (asked: RequestInit["redirect"]): "error" | "manual" => (asked === "error" ? "error" : "manual");
 
 /**
  * Retrieves the post-signing `PaymentAttemptRecord` associated with a `Response` returned by
@@ -517,6 +524,8 @@ export function wrapFetchWithSafeX402(
   // safe_x402_request; `createSafeX402FetchWithArrival`), never by an option or a field of init.
   let presetArrival: ArrivalCopy | undefined = options ? presetArrivals.get(options) : undefined;
   if (options) presetArrivals.delete(options);
+  // 23 §3: the MCP bridge reads the whole answer itself, and records the payment as settled only then.
+  const callerRecordsSettled = presetArrival !== undefined;
   if (attemptStore && !options?.paymentAdapter) {
     throw new Error(
       "attemptStore requires paymentAdapter so EIP-3009 nonce/authorizer/validBefore can be durably persisted before socket egress",
@@ -580,6 +589,8 @@ export function wrapFetchWithSafeX402(
     body: BodyInit | null | undefined;
     /** What the WAL held when this call started, before its unpaid request (05z K3; `readArrival`; 05zzk §2). */
     arrival: ArrivalCopy;
+    /** The caller writes SETTLED_CONFIRMED itself, after it has read the answer's body (23 §3). */
+    callerRecordsSettled?: boolean;
   }): Promise<Response> => {
     const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
 
@@ -711,11 +722,11 @@ export function wrapFetchWithSafeX402(
     try {
       if (paymentHeaders) {
         const signedInit = params.buildInit(paymentHeaders);
-        // Default to redirect: "manual" once signed payment headers are attached so 307/308 redirects
-        // can never leak live PAYMENT-SIGNATURE / X-PAYMENT authorizations to an unvalidated host.
+        // Never "follow" once signed payment headers are attached, so 307/308 redirects can never leak live
+        // PAYMENT-SIGNATURE / X-PAYMENT authorizations to an unvalidated host.
         res = await rawFetch(params.url, {
           ...signedInit,
-          redirect: signedInit.redirect ?? "manual",
+          redirect: signedRedirect(signedInit.redirect),
         });
       } else {
         const paidInit = params.buildInit();
@@ -763,7 +774,9 @@ export function wrapFetchWithSafeX402(
       httpStatus: res.status,
       ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
     };
-    if (attemptStore) {
+    const settledNow = res.ok && !params.callerRecordsSettled;
+    if (settledNow) noteSettled(digestMutex, requestDigest, updatedRecord);
+    if (attemptStore && (settledNow || !res.ok)) {
       try {
         await attemptStore.updateAttemptState(attemptId, {
           state: nextState,
@@ -786,9 +799,21 @@ export function wrapFetchWithSafeX402(
     targetUrl: string,
     method: "GET" | "POST",
   ): Promise<CounterpartyProbeResult> => {
-    const oracleUrl = `${foundryOrigin}/v1/oracle/x402-counterparty`;
     // 05z K3: the Oracle's paid call is a call of its own; its arrival is before its unpaid request.
-    const oracleArrival = await readArrival(attemptStore);
+    const oracleArrival = await readArrival(attemptStore, digestMutex);
+    try {
+      return await callPaidOracle(targetUrl, method, oracleArrival);
+    } finally {
+      endCall(oracleArrival.call);
+    }
+  };
+
+  const callPaidOracle = async (
+    targetUrl: string,
+    method: "GET" | "POST",
+    oracleArrival: ArrivalCopy,
+  ): Promise<CounterpartyProbeResult> => {
+    const oracleUrl = `${foundryOrigin}/v1/oracle/x402-counterparty`;
     const bodyText = JSON.stringify({
       targetUrl,
       method,
@@ -865,14 +890,17 @@ export function wrapFetchWithSafeX402(
     // 05z K3: what the WAL holds when this call starts, before its unpaid request and before the Oracle and
     // JWKS steps. An attempt of the same call that another process adds after this is one that ran together.
     // 05zzk §5: a copy the MCP bridge took at its tool's entry (before its DNS check) is used instead, once.
-    let arrival: ArrivalCopy;
     if (presetArrival !== undefined) {
-      arrival = presetArrival;
+      const given = presetArrival;
       presetArrival = undefined;
-    } else {
-      arrival = await readArrival(attemptStore);
+      return safeX402FetchFrom(given, input, init); // its call is ended by the bridge, which took the copy
     }
-    return safeX402FetchFrom(arrival, input, init);
+    const arrival = await readArrival(attemptStore, digestMutex);
+    try {
+      return await safeX402FetchFrom(arrival, input, init);
+    } finally {
+      endCall(arrival.call);
+    }
   };
 
   // 05zzp P3: one call with a copy its caller took (fetchWithSafeFailover at its entry); never reads the WAL itself.
@@ -1001,6 +1029,7 @@ export function wrapFetchWithSafeX402(
         method: methodUpper,
         body: baseInit.body,
         arrival,
+        callerRecordsSettled,
       });
     }
 
@@ -1154,6 +1183,7 @@ export function wrapFetchWithSafeX402(
       method: methodUpper,
       body: baseInit.body,
       arrival,
+      callerRecordsSettled,
     });
 
     // [6] Asynchronous Post-Payment Delivery Validation & Slashing Telemetry
@@ -1230,10 +1260,19 @@ export function wrapFetchWithSafeX402(
           retryDelayMs: telemetryCfg.receiptLagRetryDelayMs,
           onFeedbackResult: telemetryCfg.onFeedbackResult,
         });
-      })();
+      })().catch((err: unknown) => {
+        // 23 §7: the payment is made and its answer is the caller's. A report that fails (a body already read, a
+        // function of the caller's that throws) never changes that, nor ends the process as an unhandled rejection.
+        recordSdkDiagnostic("telemetry_failed", err);
+      });
 
       if (telemetryCfg.waitUntil) {
-        telemetryCfg.waitUntil(telemetryTask);
+        try {
+          const kept: unknown = telemetryCfg.waitUntil(telemetryTask);
+          Promise.resolve(kept).catch((err: unknown) => recordSdkDiagnostic("telemetry_wait_until_failed", err));
+        } catch (err) {
+          recordSdkDiagnostic("telemetry_wait_until_failed", err);
+        }
       }
     }
 
@@ -1241,7 +1280,7 @@ export function wrapFetchWithSafeX402(
   };
 
   failoverRoutes.set(safeX402Fetch, {
-    takeArrival: () => readArrival(attemptStore),
+    takeArrival: () => readArrival(attemptStore, digestMutex),
     fetchFrom: safeX402FetchFrom,
   });
   return Object.assign(safeX402Fetch, {
@@ -1310,7 +1349,9 @@ const failoverRoutes = new WeakMap<
  * Package-internal (not exported from index.ts): `createSafeX402Fetch` whose FIRST call uses `arrival`, a copy the
  * caller took itself at its own entry (the MCP bridge's safe_x402_request, before its DNS check; 05zzk §5),
  * instead of reading the WAL again. Later calls read their own copy. `arrival` must come from `readArrival` of the
- * same `attemptStore`.
+ * same `attemptStore` and `digestMutex`. For a paid answer that is ok, the attempt of the URL itself stays
+ * SIGNED_IN_FLIGHT: the caller reads the body, then writes SETTLED_CONFIRMED, or OUTCOME_UNKNOWN if it was cut
+ * (23 §3). The Oracle's own call is recorded here as before.
  */
 export function createSafeX402FetchWithArrival(options: CreateSafeX402FetchOptions, arrival: ArrivalCopy): SafeX402Fetch {
   return createSafeX402FetchInner(options, arrival);
@@ -1326,7 +1367,8 @@ function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: 
     if (!parsed) return first;
     const headers = await options.paymentAdapter.createPaymentHeaders(first, parsed);
     await first.body?.cancel().catch(() => {});
-    return rawFetch(prepared.url, prepared.buildInit(headers));
+    const signedInit = prepared.buildInit(headers);
+    return rawFetch(prepared.url, { ...signedInit, redirect: signedRedirect(signedInit.redirect) });
   };
   const wrapOptions = {
     ...options,
@@ -1374,7 +1416,22 @@ export interface SafeFailoverResult {
  *    settling twice for one logical call. Pre-sign failures (`X402BlockedError`, unpaid 402/5xx)
  *    still fail over safely to the next candidate.
  */
-export async function fetchWithSafeFailover(params: {
+export async function fetchWithSafeFailover(params: SafeFailoverParams): Promise<SafeFailoverResult> {
+  // 05zzp P3: what the WAL holds when this failover starts, taken once, before route-plan and recommend. Those two
+  // (23 §5) and every candidate are called with this copy (none reads again), so an attempt of one of these calls
+  // that another process adds while this failover runs is one that ran together with it. A copy that could not be
+  // taken is refused at the first paid point (a free candidate still passes). Never given to the Oracle's own calls.
+  const route = failoverRoutes.get(params.safeFetch);
+  if (!route) return runFailover(params, params.safeFetch);
+  const arrival = await route.takeArrival();
+  try {
+    return await runFailover(params, (url, init) => route.fetchFrom(arrival, url, init));
+  } finally {
+    endCall(arrival.call);
+  }
+}
+
+interface SafeFailoverParams {
   safeFetch: FetchLike | SafeX402Fetch;
   candidates?: string[];
   need?: string;
@@ -1390,16 +1447,10 @@ export async function fetchWithSafeFailover(params: {
   foundryOrigin?: string;
   rawFetch?: FetchLike;
   verifier?: JwksVerdictVerifier;
-}): Promise<SafeFailoverResult> {
-  // 05zzp P3: what the WAL holds when this failover starts, taken once, before route-plan and recommend. Every
-  // candidate is called with this copy (none reads again), so an attempt of a candidate's call that another process
-  // adds while this failover runs is one that ran together with it. A copy that could not be taken is refused at
-  // the first paid point (a free candidate still passes). Never given to the Oracle's own calls.
-  const route = failoverRoutes.get(params.safeFetch);
-  const failoverArrival = route ? await route.takeArrival() : undefined;
-  const callCandidate = (url: string, init: RequestInit | undefined): Promise<Response> =>
-    route && failoverArrival !== undefined ? route.fetchFrom(failoverArrival, url, init) : params.safeFetch(url, init);
+}
 
+/** The failover itself; `call` is one call of `params.safeFetch` with the failover's own arrival copy. */
+async function runFailover(params: SafeFailoverParams, call: FetchLike): Promise<SafeFailoverResult> {
   const foundryOrigin = (params.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
   const verifier =
     params.verifier ??
@@ -1417,7 +1468,7 @@ export async function fetchWithSafeFailover(params: {
     const strategy = params.strategy ?? "route-plan";
     if (strategy === "route-plan") {
       const planUrl = `${foundryOrigin}/v1/x402/route-plan`;
-      const planRes = await params.safeFetch(planUrl, {
+      const planRes = await call(planUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1456,7 +1507,7 @@ export async function fetchWithSafeFailover(params: {
       }
     } else {
       const recUrl = `${foundryOrigin}/v1/x402/recommend`;
-      const recRes = await params.safeFetch(recUrl, {
+      const recRes = await call(recUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1507,7 +1558,7 @@ export async function fetchWithSafeFailover(params: {
         : undefined;
 
     try {
-      const res = await callCandidate(target.url, effectiveInit);
+      const res = await call(target.url, effectiveInit);
       const tracked = getPaymentAttemptForResponse(res);
       if (res.ok) {
         attempts.push({

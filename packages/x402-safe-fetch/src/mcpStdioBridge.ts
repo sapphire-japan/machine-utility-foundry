@@ -1,3 +1,4 @@
+import { endCall, noteSettled } from "./callLedger.js";
 import { canonicalizeJson, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
 import {
@@ -7,7 +8,7 @@ import {
   readBaseUsdcBalanceMicro,
   reconcileBaseUsdcAuthorization,
 } from "./evmSigner.js";
-import { readArrival, runGuardedPaidSection } from "./paidSection.js";
+import { readArrival, runGuardedPaidSection, type ArrivalCopy } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
 import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
@@ -270,18 +271,24 @@ function parseJsonOrKeepText(text: string): unknown {
   }
 }
 
-async function readBoundedUtf8Truncated(res: Response, maxBytes = 131_072): Promise<string> {
-  if (!res.body) return "";
+const SAFE_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_BODY_BYTES = 131_072;
+
+/** The body up to `maxBytes`, and whether there was more of it. Throws if it breaks off before either. */
+async function readBoundedUtf8Truncated(res: Response, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
+  if (!res.body) return { text: "", truncated: false };
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let truncated = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       const remaining = maxBytes - total;
-      if (value.byteLength >= remaining) {
+      if (value.byteLength > remaining) {
+        truncated = true;
         if (remaining > 0) {
           chunks.push(value.subarray(0, remaining));
           total += remaining;
@@ -303,7 +310,7 @@ async function readBoundedUtf8Truncated(res: Response, maxBytes = 131_072): Prom
     merged.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder("utf-8").decode(merged);
+  return { text: new TextDecoder("utf-8").decode(merged), truncated };
 }
 
 function deriveMcpAttemptOutcomeFields(attempt: PaymentAttemptRecord) {
@@ -605,6 +612,7 @@ export class FoundryLocalMcpBridge {
                 // 05zzp P9-3: the cooldown stands only for what the WAL says: this result was written, or the record
                 // is RECONCILED_SETTLED now anyway. A result not written (the record changed meanwhile) sets none.
                 let cooldownRec: PaymentAttemptRecord | undefined;
+                noteSettled(this.digestMutex, u.requestDigest, settledRec); // 23 §4
                 if (await writeIfUnchanged(u, { state: "RECONCILED_SETTLED", updatedAtUtc: reconIso })) {
                   cooldownRec = settledRec;
                 } else if (store.listAttemptsOfRequest) {
@@ -657,7 +665,15 @@ export class FoundryLocalMcpBridge {
     // attempt of the same call that another process adds after this is one that ran together with this call). The
     // safe fetch below uses this copy and does not read again. Its read is issued in this tick and settled to a
     // value (never a rejection) before anything else is awaited (05zzk §2: no promise left behind).
-    const arrival = await readArrival(this.attemptStore);
+    const arrival = await readArrival(this.attemptStore, this.digestMutex);
+    try {
+      return await this.runSafeX402Request(args, arrival);
+    } finally {
+      endCall(arrival.call);
+    }
+  }
+
+  private async runSafeX402Request(args: Record<string, unknown>, arrival: ArrivalCopy) {
     if (!this.privateKeyHex || !this.walletAddress) {
       return this.buildMissingWalletError();
     }
@@ -784,6 +800,7 @@ export class FoundryLocalMcpBridge {
       }
     }
 
+    const timeout = AbortSignal.timeout(SAFE_REQUEST_TIMEOUT_MS);
     try {
       const res = await safeFetch(safeUrl.toString(), {
         method,
@@ -792,16 +809,19 @@ export class FoundryLocalMcpBridge {
         // Never follow redirects: the SSRF/DNS guard only validated the original URL, and a redirect
         // would forward the signed payment header to an unvalidated host.
         redirect: "manual",
-        signal: AbortSignal.timeout(30_000),
+        signal: timeout,
       });
 
       const tracked = getPaymentAttemptForResponse(res);
       let text: string;
+      let truncated: boolean;
       try {
-        text = await readBoundedUtf8Truncated(res, 131_072);
+        ({ text, truncated } = await readBoundedUtf8Truncated(res, MAX_BODY_BYTES));
       } catch (streamErr) {
         const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
-        if (tracked && !tracked.txHash) {
+        // 23 §3: paid, but the answer was cut: unknown, with or without a settlement receipt. If this cannot be
+        // written the record stays SIGNED_IN_FLIGHT; either way the same call is reconciled before it is signed.
+        if (tracked) {
           const unknownAttempt: PaymentAttemptRecord = {
             ...tracked,
             state: "OUTCOME_UNKNOWN",
@@ -829,6 +849,23 @@ export class FoundryLocalMcpBridge {
         throw streamErr;
       }
 
+      // 23 §3: settled only now that the answer is read (to its end, or to the limit). The answer is the caller's
+      // even if this cannot be written: the record then stays SIGNED_IN_FLIGHT, the safe side.
+      if (tracked?.state === "SETTLED_CONFIRMED") {
+        const settledRecord: PaymentAttemptRecord = { ...tracked, updatedAtUtc: new Date().toISOString() };
+        noteSettled(this.digestMutex, tracked.requestDigest, settledRecord);
+        try {
+          await this.attemptStore?.updateAttemptState(tracked.attemptId, {
+            state: "SETTLED_CONFIRMED",
+            updatedAtUtc: settledRecord.updatedAtUtc,
+            httpStatus: res.status,
+            ...(tracked.txHash ? { txHash: tracked.txHash } : {}),
+          });
+        } catch (walErr) {
+          recordSdkDiagnostic("wal_update_settled_failed", walErr);
+        }
+      }
+
       const parsedBody = parseJsonOrKeepText(text);
 
       const isPostSignAmbiguous = Boolean(tracked && tracked.state !== "SETTLED_CONFIRMED");
@@ -842,6 +879,14 @@ export class FoundryLocalMcpBridge {
           settledUsdEstimate: Number(settledThisCallMicro) / 1e6,
           sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
           ...(isPostSignAmbiguous && tracked ? deriveMcpAttemptOutcomeFields(tracked) : {}),
+          ...(truncated
+            ? {
+                truncated: true,
+                truncatedNote: `Only the first ${MAX_BODY_BYTES} bytes of the answer are given.${
+                  tracked ? " It was paid for. Calling again pays again and is cut at the same place." : ""
+                }`,
+              }
+            : {}),
           data: parsedBody,
         },
         !res.ok,
@@ -889,6 +934,15 @@ export class FoundryLocalMcpBridge {
             url: safeUrl.toString(),
             blockedOrFailed: true,
             ...deriveMcpAttemptOutcomeFields(err.attempt),
+            // 23 §8: this call's own payment was sent (an error with a cause, not a block by another attempt) and
+            // the answer took longer than this bridge waits.
+            ...(timeout.aborted && err.cause !== undefined
+              ? {
+                  timedOut: true,
+                  doNotRetry: true,
+                  retryAdvice: `Cut off by this bridge's own ${SAFE_REQUEST_TIMEOUT_MS / 1000}-second limit. The payment may already have settled. Calling again pays again and is cut off again.`,
+                }
+              : {}),
             error: err.message,
             signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
             sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,
@@ -961,7 +1015,20 @@ export class FoundryLocalMcpBridge {
   ) {
     // 05z K3: what the WAL holds when this call starts, before its unpaid request. An attempt of the same call
     // that another process adds after this is one that ran together with this call.
-    const arrival = await readArrival(this.attemptStore);
+    const arrival = await readArrival(this.attemptStore, this.digestMutex);
+    try {
+      return await this.callRemoteFoundryTool(id, name, args, arrival);
+    } finally {
+      endCall(arrival.call);
+    }
+  }
+
+  private async callRemoteFoundryTool(
+    id: string | number | null,
+    name: string,
+    args: Record<string, unknown>,
+    arrival: ArrivalCopy,
+  ) {
     // 1. Try unpaid call first (free tools & 0-match zero-charge tools succeed at $0!)
     const unpaidRes = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
       method: "POST",
@@ -1296,6 +1363,7 @@ export class FoundryLocalMcpBridge {
       ...(settleReceipt?.txHash ? { txHash: settleReceipt.txHash } : {}),
       ...(errDetail && nextState === "OUTCOME_UNKNOWN" ? { error: errDetail } : {}),
     };
+    if (isConfirmedSuccess) noteSettled(this.digestMutex, requestDigest, finalRecord);
     if (this.attemptStore) {
       try {
         await this.attemptStore.updateAttemptState(attemptId, {

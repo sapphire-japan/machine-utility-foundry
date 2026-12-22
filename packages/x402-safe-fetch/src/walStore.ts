@@ -82,6 +82,18 @@ export function createKeyedMutex(): KeyedMutex {
   };
 }
 
+type AttemptPatch = Partial<Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">>;
+
+/**
+ * 23 §2: a payment found settled on chain (RECONCILED_SETTLED) starts a wait in which the same call is not signed.
+ * Its own call's late SETTLED_CONFIRMED does not end that wait: the state and its time stay, the rest is added.
+ */
+function keepReconciledSettled(cur: PaymentAttemptRecord | undefined, patch: AttemptPatch): AttemptPatch {
+  if (cur?.state !== "RECONCILED_SETTLED" || patch.state !== "SETTLED_CONFIRMED") return patch;
+  const { state: _state, updatedAtUtc: _updatedAtUtc, ...rest } = patch;
+  return rest;
+}
+
 export interface InMemoryAttemptStoreOptions {
   /** Maximum retained entries before pruning terminal resolved records (default: 500). */
   maxEntries?: number;
@@ -167,7 +179,7 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
   ): void {
     const existing = this.records.get(attemptId);
     if (!existing) return;
-    this.records.set(attemptId, { ...existing, ...patch });
+    this.records.set(attemptId, { ...existing, ...keepReconciledSettled(existing, patch) });
     this.enforceBound();
   }
 
@@ -201,7 +213,7 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
   }
 
   // No listAttemptsOfRequest here (05c F3, 05r J1): this store is not shared between processes, and inside one
-  // process the digest mutex already hands a duplicate the in-flight record. It adds no new limit (00i 3-7).
+  // process callLedger.ts tells which calls ran together, whatever this store has dropped (23 §4).
 
   public getAll(): PaymentAttemptRecord[] {
     return Array.from(this.records.values(), (r) => ({ ...r }));
@@ -925,7 +937,10 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
     if (this.ownRefs.size > 2048) this.ownRefs.delete(this.ownRefs.keys().next().value!);
   }
 
-  /** Writes the patch under the lock, with the ref of its record (03-design 4.2). */
+  /**
+   * Writes the patch under the lock, with the ref of its record (03-design 4.2). A SETTLED_CONFIRMED is written after
+   * a look at the record as it is now, so that it never ends the wait of a RECONCILED_SETTLED (23 §2).
+   */
   public async updateAttemptState(
     attemptId: string,
     patch: Partial<
@@ -934,12 +949,14 @@ export class FileWriteAheadPaymentStore implements PaymentAttemptStore {
   ): Promise<void> {
     await this.underLock(async (ctx) => {
       let ref = this.ownRefs.get(attemptId);
-      if (!ref) {
+      let written: AttemptPatch = { ...patch };
+      if (!ref || patch.state === "SETTLED_CONFIRMED") {
         const { fs } = await this.loadNodeModules();
         const cur = replayRecordsFromRaw(await this.readInLock(fs, ctx)).get(attemptId);
-        if (cur) ref = refOf(cur);
+        if (cur) ref ??= refOf(cur);
+        written = keepReconciledSettled(cur, written);
       }
-      await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: { ...patch }, ...(ref ? { ref } : {}) });
+      await this.appendUnlocked(ctx, { op: "patch", attemptId, patch: written, ...(ref ? { ref } : {}) });
     });
   }
 

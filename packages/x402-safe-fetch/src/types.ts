@@ -417,6 +417,11 @@ export interface PaymentAttemptStore {
    */
   withPaymentLock?<T>(fn: (lock: PaymentLock) => Promise<T>): Promise<T>;
   recordSignedInFlight(record: PaymentAttemptRecord): Promise<void> | void;
+  /**
+   * Applies `patch` to a record. A store of your own should do as the two built in do: a SETTLED_CONFIRMED on a
+   * record that is RECONCILED_SETTLED changes neither its state nor its `updatedAtUtc`, or the pause after a payment
+   * was found settled on chain ends early.
+   */
   updateAttemptState(
     attemptId: string,
     patch: Partial<

@@ -106,7 +106,7 @@ async function section(
   opts: { arrival?: PaymentWalView; reconcile?: (dup: PaymentAttemptRecord) => Promise<BaseUsdcReconciliationResult> | null } = {},
 ) {
   // 05zzk §2: the section's arrival copy is required; without one given, it is taken here, as a path does.
-  const arrival: ArrivalCopy = opts.arrival ? { kind: "view", view: opts.arrival } : await readArrival(store);
+  const arrival: ArrivalCopy = opts.arrival ? { kind: "view", atMs: Date.now(), view: opts.arrival } : await readArrival(store);
   return runGuardedPaidSection<{ signed?: string; blocked?: PaidSectionBlock }>({
     store,
     digestMutex: createKeyedMutex(),
