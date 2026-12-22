@@ -1997,10 +1997,12 @@ describe("Killer Engines v1.0.1 — Hardened Edge Cases", () => {
       ]) {
         expect(doc).toContain(required);
       }
-      expect(doc).not.toContain("0.4.4");
-      expect(doc).not.toContain("0.4.3");
-      expect(doc).not.toContain("0.4.1");
-      expect(doc).not.toContain("v0.4.0+");
+      // The security notice names the affected versions; no other line may name an old one.
+      const rest = doc.split("\n").filter((l) => !l.startsWith("> **Security notice (")).join("\n");
+      expect(rest).not.toContain("0.4.4");
+      expect(rest).not.toContain("0.4.3");
+      expect(rest).not.toContain("0.4.1");
+      expect(rest).not.toContain("v0.4.0+");
     }
     expect(rootReadme).toContain(`v${rootPkg.version}`);
     expect(rootLlmsTxt).not.toContain("mcprush.com");

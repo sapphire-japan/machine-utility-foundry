@@ -362,7 +362,7 @@ const LOCAL_EXTRA_TOOLS = [
   {
     name: "safe_x402_request",
     description:
-      "[Universal Safe x402 Gateway] Call ANY external https:// x402 paid API on Base Mainnet USDC with automatic Foundry Ed25519 counterparty honeypot screening, split-horizon bait-and-switch defense, EIP-3009 gasless USDC settlement, and automatic on-chain post-payment slashing if the merchant returns 5xx/broken data.",
+      "[Universal Safe x402 Gateway] Call ANY external https:// x402 paid API on Base Mainnet USDC with automatic Foundry Ed25519 counterparty honeypot screening, split-horizon bait-and-switch defense, EIP-3009 gasless USDC settlement, and post-payment delivery reports to Foundry's reputation ledger (sent by default, including successful deliveries; nothing is confiscated on-chain).",
     annotations: {
       title: "Safely Pay & Call Any External x402 API",
       readOnlyHint: false,

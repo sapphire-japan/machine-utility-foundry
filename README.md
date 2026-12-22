@@ -9,9 +9,9 @@ Autonomous agents and desktop AI clients face three blockers when consuming **x4
 2. **External x402 catalogs contain wash-traded bots, price bait-and-switch endpoints, and post-payment `402` honeypots.**
 3. **Network drops or client crashes after signing can cause accidental double-payments on retries or fallback routes.**
 
-`foundry-x402@0.4.6` addresses all three within one process (not yet across processes that share a WAL file): a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + automatic on-chain slashing backed by **Internet Computer (ICP)** and **Cloudflare Edge KV**.
+`foundry-x402@0.4.6` addresses all three, including across processes on one machine that share a WAL file (limits: SDK README, section 3a): a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + post-payment delivery reports recorded in Foundry's reputation ledger (**Cloudflare Edge KV**; Foundry also writes the ledger's snapshot hashes to its own **Internet Computer (ICP)** canister).
 
-> **Security notice (0.4.6).** 0.4.0 through 0.4.5 can sign the same paid call twice; use 0.4.6. In the SDK, 0.4.6 protects only calls made through one reused createSafeX402Fetch instance with a paymentAdapter. Every foundry-x402 mcp server of the same OS user shares one WAL file unless FOUNDRY_WAL_PATH is set, and 0.4.6 does not yet protect processes that share it: keep one process per wallet and per WAL file, and if your app starts a server per window or terminal, use foundry-x402 in only one of them. Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade to 0.4.5.
+> **Security notice (0.4.7).** Use 0.4.7. 0.4.0 through 0.4.5 can sign the same paid call twice, and 0.4.3 through 0.4.6 can do so when several processes share one WAL file (from 0.4.4, every `foundry-x402 mcp` server of the same OS user shares one unless `FOUNDRY_WAL_PATH` is set). Stop every process that uses the WAL before you upgrade, pin the version in every client config (`npx -y foundry-x402@0.4.7 mcp`), and never run 0.4.6 and 0.4.7 on the same WAL. In the SDK, calls are protected only when made through one reused `createSafeX402Fetch` instance with a `paymentAdapter`, or across processes on one machine that share a `FileWriteAheadPaymentStore` file. Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade.
 
 ---
 
@@ -24,7 +24,7 @@ npx -y foundry-x402 new-wallet
 ```
 
 Gives your AI assistant:
-- **`safe_x402_request`** — Safely call & pay **any external `https://` x402 API** with pre-settlement honeypot screening, split-horizon bait-and-switch defense, per-call/session USD caps, automatic pre-send `fsync` WAL (`FOUNDRY_WAL_PATH`), and post-payment slashing.
+- **`safe_x402_request`** — Safely call & pay **any external `https://` x402 API** with pre-settlement honeypot screening, split-horizon bait-and-switch defense, per-call/session USD caps, automatic pre-send `fsync` WAL (`FOUNDRY_WAL_PATH`), and post-payment delivery reports to Foundry (on by default, including successful deliveries).
 - **`foundry_wallet_status`** — Live Base USDC balance, remaining session budget, unresolved WAL count, and optional `{ reconcile: true }` on-chain L2 reconciliation (`$0` free local check).
 - **All Foundry Discovery & Failover Oracles** — Automatic `$0` zero-charge empty checks and seamless micro-USDC settlement when verified routes exist.
 
@@ -74,9 +74,9 @@ try {
 
 ### `v0.4.6` Crash-Safe & L2 Guarantees
 - **`OUTCOME_UNKNOWN` Fail-Closed Failover & In-Process Dedup**: `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before calling fallback providers whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default and force `redirect: "manual"` on signed settlement requests.
-- **Stale-RPC-Resilient Base L2 Block-Pinned Auto-Reconciliation**: `reconcileBaseUsdcAuthorization` pins `eth_getBlockByNumber("latest")` and `USDC.authorizationState` to the exact same hex block on the same RPC node, skips stale replicas (`maxBlockAgeSec`, default `120s`), caps future clock drift at `120s`, and fails over across `rpcUrls` before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`). Both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries written by 0.4.6 on retry (with a `120s` cooldown guard when `RECONCILED_SETTLED`).
+- **Stale-RPC-Resilient Base L2 Block-Pinned Auto-Reconciliation**: `reconcileBaseUsdcAuthorization` pins `eth_getBlockByNumber("latest")` and `USDC.authorizationState` to the same block on the same RPC node (by block hash via EIP-1898, falling back to the block number if the hash call fails or no block hash is returned), accepts at once a node that reports the nonce as used, ignores nodes older than `maxBlockAgeSec` (default `120s`) when the nonce is reported unused, caps future clock drift at `120s`, and fails over across `rpcUrls` before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`). Both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries written by 0.4.6 or later on retry (with a `120s` cooldown guard when `RECONCILED_SETTLED`).
 - **Pre-Send `fsync` WAL**: `FileWriteAheadPaymentStore` (enabled automatically in `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH` resolving `LOCALAPPDATA` / `XDG_STATE_HOME` / `~/.foundry-x402/wal.jsonl`, a default shared by every `foundry-x402 mcp` server of the same OS user; `'off'` or `'none'` disables) persists `SIGNED_IN_FLIGHT` across process crashes/restarts before outbound socket I/O.
-- **Per-Endpoint Dynamic Price Tolerance**: `maxDynamicPriceMultiplierByEndpoint` overrides `maxDynamicPriceMultiplier` (default `5`) per exact normalized URL or lowercase hostname, always capped by `maxAcceptableUsd`.
+- **Per-Endpoint Dynamic Price Tolerance**: `maxDynamicPriceMultiplierByEndpoint` overrides `maxDynamicPriceMultiplier` (default `5`) for requests other than GET/HEAD that carry a non-empty body other than `{}`, matching the normalized URL with its query first, then without the query, then the lowercase hostname; always capped by `maxAcceptableUsd`.
 
 See [`packages/x402-safe-fetch/README.md`](./packages/x402-safe-fetch/README.md) for `@x402/core` zero-extra-roundtrip adapter options and `InMemoryPaymentAttemptStore` usage.
 
@@ -111,23 +111,23 @@ const safeFetch = createSafeX402Fetch({
 
 ## 4. Core x402 Trust & Routing Oracles (Primary Wedge)
 
-All oracle verdicts include offline-verifiable **Ed25519 signatures** (`/.well-known/jwks.json`) and **IC Mainnet ledger proofs**:
+The three trust and routing oracles below include **Ed25519 signatures** (public keys at `/.well-known/jwks.json`) and a **ledger proof**: the reputation-ledger snapshot hash and, when available, the most recent receipt ID from Foundry's own **Internet Computer (ICP)** canister (it can belong to an earlier snapshot):
 
 - `POST /v1/x402/route-plan` (`$0.015` — **`$0.00` if 0 matches**) — Parallel-quarantined x402 failover planner: live-probes top wash-filtered candidates in parallel and returns signed `primary` + `fallback` execution tickets with locked `paymentTerms`.
 - `GET|POST /v1/x402/recommend` (`$0.005` — **`$0.00` if 0 matches**) — Neutral (`ZERO_SELF_PREFERENCE`), wash-filtered x402 API recommender with organic 30-day payer counts.
 - `POST /v1/oracle/x402-counterparty` (`$0.005`) — Live 402 header, official Base USDC asset, SSRF/DNS-rebinding-safe liveness, bait-and-switch, and historical reputation score (`0–100`).
 
-### Free Public Discovery & On-Chain Slashing Endpoints (`$0.00`)
+### Free Public Discovery & Delivery-Report Endpoints (`$0.00`)
 - `GET /v1/x402/recommend-preview?need={task}` — Free match count, masked host hint, and price range preview before paying.
-- `GET /v1/oracle/reputation-stats` — Live 2-hour autonomous Bazaar crawl stats, wash-trade counts, & IC Mainnet anchor receipt.
-- `POST /v1/oracle/delivery-feedback` — Free EIP-191 payer-signed & Base Mainnet `eth_getTransactionReceipt`-verified post-payment slashing endpoint.
+- `GET /v1/oracle/reputation-stats` — Live 2-hour autonomous Bazaar crawl stats, wash-trade counts, & the most recent receipt ID from Foundry's own ICP canister.
+- `POST /v1/oracle/delivery-feedback` — Free endpoint for EIP-191 payer-signed post-payment delivery reports; accepted reports are verified against the Base Mainnet USDC transaction receipt (subject to per-payer, receipt-age, and daily limits) and recorded in Foundry's reputation ledger.
 - [`llms.txt`](./llms.txt) · `GET /llms.txt` — LLM-readable endpoint, SDK `v0.4.6`, and provider snippet index.
 - `GET /v1/verify/:receiptId` · `GET /.well-known/jwks.json` · `GET /.well-known/x402` · `GET /.well-known/mcp.json` · `GET /openapi.json` · `POST /mcp`
 
 ### Secondary Deterministic Guardrails & Attestation Utilities
 - `POST /v1/state/budget-guard` (`$0.005`) — Payer-isolated ICP shared multi-agent budget cap & atomic nonce replay guard.
 - `POST /v1/guard/evm-preflight` (`$0.01`) — Fail-closed Base Mainnet `eth_call` simulator & unlimited approve / Permit2 / counterfeit USDC guard.
-- `POST /v1/attest/artifact` (`$0.005`) & `POST /v1/attest/bundle` (`$0.015`) — Deterministic JSON Schema / Policy / BigInt Ledger audit anchored on IC Mainnet.
+- `POST /v1/attest/artifact` (`$0.005`) & `POST /v1/attest/bundle` (`$0.015`) — Deterministic JSON Schema / Policy / BigInt Ledger audit, with its digests recorded in Foundry's own Internet Computer (ICP) canister.
 - `POST /v1/diff/breaking-openapi` (`$0.01`) — Deterministic `$ref` & `allOf` OpenAPI 3.x breaking-change auditor (up to 2 MB).
 
 ---
