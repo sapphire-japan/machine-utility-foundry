@@ -264,7 +264,8 @@ if (DIST && WAL) {
   syncBuiltinESMExports();
 }
 
-// 9. (05zzp P11) {t:"diag", event:"wal_compact_rename_failed"} for each such SDK diagnostic of this process. The SDK
+// 9. (05zzp P11; 15 build-21) {t:"diag", event} for each SDK diagnostic wal_compact_rename_failed and each
+//    wal_update_*_failed (what a paid call could not write into the WAL after its send) of this process. The SDK
 //    keeps only its last 64 diagnostics and offers no listener, so they are polled (every 100 ms): a count from these
 //    is a lower bound (a killed process sends nothing of its last 100 ms). Watched only.
 if (DIST) {
@@ -274,7 +275,7 @@ if (DIST) {
   setInterval(() => {
     const list = diag.getRecentSdkDiagnostics();
     const from = lastKey === null ? 0 : list.map(keyOf).lastIndexOf(lastKey) + 1;
-    for (const d of list.slice(from)) if (d.event === "wal_compact_rename_failed") process.send?.({ t: "diag", event: d.event });
+    for (const d of list.slice(from)) if (d.event === "wal_compact_rename_failed" || /^wal_update_\w+_failed$/.test(d.event)) process.send?.({ t: "diag", event: d.event });
     if (list.length > 0) lastKey = keyOf(list[list.length - 1]);
   }, 100).unref();
 }

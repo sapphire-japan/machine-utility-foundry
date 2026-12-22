@@ -402,6 +402,72 @@ describe("P0-2 stage 3 (n2)(n3): writes after a send, and waits inside one proce
     expect(c.counters.sends).toBe(1);
   });
 
+  // 15 (build-21) 3: what the stress run of build-20 (hold0, seed 21) is thought to have met, made on purpose: another
+  // process holds the lock longer than the default wait (5 s) right after the bridge sent the payment. The record
+  // stays unresolved in a run without a kill, and the call is still never signed twice.
+  it("(n2b) MCP remote tool: another process holds the lock past the default wait right after the send -> the record stays unresolved, the same call is refused, reconciliation settles it", async () => {
+    const wal = newWal("n2b");
+    const holder = await startLockChild();
+    let holdId = "";
+    let used = false;
+    let sends = 0;
+    const rpc = fakeRpc({ used: () => used });
+    const challengeB64 = challenge("500").headers.get("PAYMENT-REQUIRED");
+    // A new bridge per call, as another process would be: no cooldown kept in memory.
+    const callTool = async () => {
+      const bridge = new FoundryLocalMcpBridge({
+        privateKeyHex: THROWAWAY_KEY,
+        foundryOrigin: "https://foundry.example.test",
+        walFilePath: wal,
+        rpcUrls: [RPC],
+        rawFetch: async (url, init) => {
+          if (String(url).startsWith(RPC)) return rpc.handle(init);
+          const id = JSON.parse(String(init?.body ?? "{}")).id ?? 1;
+          if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) {
+            return Response.json({ jsonrpc: "2.0", id, result: { isError: true, structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: challengeB64 } } });
+          }
+          sends += 1;
+          holdId = await holder.hold(wal); // the payment is at the payee; the lock is taken before the answer
+          return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { ok: true } } });
+        },
+      });
+      const resp = (await bridge.handleRpcMessage({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "same_tool", arguments: { q: 1 } },
+      })) as { result: { isError?: boolean; structuredContent: { ok?: boolean; error?: string } } };
+      return resp.result;
+    };
+    const states = () => walLines(wal).map((l) => (l.op === "insert" ? l.record.state : l.patch.state));
+
+    clearSdkDiagnostics();
+    const t0 = Date.now();
+    const first = await callTool();
+    expect(first.structuredContent.ok).toBe(true); // paid and answered
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(4_900); // the write after the send waited the default 5 s
+    // (4) the diagnostic, (1) the record left unresolved with no kill.
+    expect(getRecentSdkDiagnostics().map((d) => `${d.event}:${d.exceptionType}`)).toContain("wal_update_mcp_settled_failed:WalLockError:WAL_LOCK_BUSY");
+    expect(states()).toEqual(["SIGNED_IN_FLIGHT"]);
+    // (2) refused while the lock is held, and after it is released while the payment is not on the chain yet.
+    const held = await callTool();
+    expect(held.isError).toBe(true);
+    expect(held.structuredContent.error).toMatch(/no payment was signed/);
+    holder.release(holdId);
+    await holder.done(holdId);
+    const pending = await callTool();
+    expect(pending.isError).toBe(true);
+    expect(pending.structuredContent.error).toMatch(/unresolved attempt .* exists in WAL/);
+    expect(states()).toEqual(["SIGNED_IN_FLIGHT"]);
+    // (3) the chain shows it paid: reconciled as settled, still refused, never signed again.
+    used = true;
+    const settled = await callTool();
+    expect(settled.isError).toBe(true);
+    expect(settled.structuredContent.error).toMatch(/settled on-chain \(RECONCILED_SETTLED\), response was lost/);
+    expect(states()).toEqual(["SIGNED_IN_FLIGHT", "RECONCILED_SETTLED"]);
+    expect(sends).toBe(1);
+  }, 60_000);
+
   it("(n4) safe_x402_request takes the payment lock once (never nested) and records the attempt in the WAL", async () => {
     const wal = newWal("n4");
     const extUrl = "https://external-api.example/v1/weather";
