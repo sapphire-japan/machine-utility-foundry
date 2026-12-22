@@ -18,7 +18,7 @@
 //     - {t:"start", rpcId, name, key} then {t:"startAt", rpcId, at}: FoundryLocalMcpBridge.handleRemoteFoundryToolCall
 //       was entered; `at` is taken after the first send, right before the call (05zx) (the
 //       call starts; 05z K3 takes the arrival copy right after this, before the unpaid request);
-//     - {t:"arrivalRead", rpcId, at, readStart, readDone, first, ok, settledNoncesSeen, inFlightNoncesSeen}: the
+//     - {t:"arrivalRead", rpcId, at, readStart, readDone, first, ok, settledNoncesSeen, reconciledNoncesSeen, inFlightNoncesSeen}: the
 //       first WAL readFile issued inside that call (05zx: where readFile is issued; first = the process's first
 //       one), and (05zzk M1) what the copy it returned held: the nonces of the attempts settled in it and of those
 //       in flight (ok: false = the read failed, no copy). With sub: "oracle", the same for the Oracle's own paid
@@ -197,11 +197,12 @@ if (DIST) {
 // load then).
 let arrivalReadsSeen = 0;
 /**
- * 05zzk M1: the nonces (lower case) of the attempts settled (SETTLED_CONFIRMED, RECONCILED_SETTLED) and in flight
- * (SIGNED_IN_FLIGHT, OUTCOME_UNKNOWN) in a WAL text, replayed as the store does (inserts, then patches by
- * attemptId); a line that is not JSON (cut by an append in progress) is skipped.
+ * 05zzk M1: the nonces (lower case) of the attempts settled (SETTLED_CONFIRMED) and in flight (SIGNED_IN_FLIGHT,
+ * OUTCOME_UNKNOWN) in a WAL text, replayed as the store does (inserts, then patches by attemptId); a line that is
+ * not JSON (cut by an append in progress) is skipped. 19 §4 (build-22): RECONCILED_SETTLED apart, as
+ * [nonce, how long ago in ms at `nowMs`]: paid, but its own call may still be running.
  */
-function noncesIn(text) {
+function noncesIn(text, nowMs) {
   const byId = new Map();
   for (const line of text.split(/\r?\n/)) {
     const s = line.trim();
@@ -216,14 +217,16 @@ function noncesIn(text) {
     else if (e?.op === "patch" && e.attemptId && byId.has(e.attemptId)) Object.assign(byId.get(e.attemptId), e.patch ?? {});
   }
   const settled = [];
+  const reconciled = [];
   const inFlight = [];
   for (const r of byId.values()) {
     if (typeof r.nonce !== "string") continue;
     const n = r.nonce.toLowerCase();
-    if (r.state === "SETTLED_CONFIRMED" || r.state === "RECONCILED_SETTLED") settled.push(n);
+    if (r.state === "SETTLED_CONFIRMED") settled.push(n);
+    else if (r.state === "RECONCILED_SETTLED") reconciled.push([n, nowMs - Date.parse(r.updatedAtUtc)]);
     else if (r.state === "SIGNED_IN_FLIGHT" || r.state === "OUTCOME_UNKNOWN") inFlight.push(n);
   }
-  return { settled, inFlight };
+  return { settled, reconciled, inFlight };
 }
 // Whether `p` is the WAL, with as little synchronous work as can be (the read is in flight meanwhile): the path as
 // given first (the SDK reads it by its absolute path after B1), then the WAL's real path, found once it exists.
@@ -239,6 +242,7 @@ if (DIST && WAL) {
     const ctx = callCtx.getStore();
     if (!ctx || typeof p !== "string") return origReadFile.call(this, p, ...rest);
     const readStart = perfNow();
+    const readStartMs = Date.now(); // the clock updatedAtUtc is written in
     const out = origReadFile.call(this, p, ...rest);
     if (!isWal(p)) return out;
     // 05zzk M1/§3: what this copy held, from the very text the read returned (no clock): the nonces of the
@@ -251,8 +255,8 @@ if (DIST && WAL) {
       (err) => ({ text: err?.code === "ENOENT" ? "" : null, readDone: perfNow() }),
     );
     const info = { then: (f) => raw.then(({ text, readDone }) => {
-      const seen = text === null ? null : noncesIn(text);
-      return f({ readStart, readDone, ok: seen !== null, settledNoncesSeen: seen?.settled ?? [], inFlightNoncesSeen: seen?.inFlight ?? [] });
+      const seen = text === null ? null : noncesIn(text, readStartMs);
+      return f({ readStart, readDone, ok: seen !== null, settledNoncesSeen: seen?.settled ?? [], reconciledNoncesSeen: seen?.reconciled ?? [], inFlightNoncesSeen: seen?.inFlight ?? [] });
     }) };
     ctx.lastRead = info; // every WAL read of the call; the Oracle's arrival is the last one before its request (8)
     if (ctx.read) return out;

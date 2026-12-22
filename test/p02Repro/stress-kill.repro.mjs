@@ -24,7 +24,8 @@
 //     the payee takes its receipt too (it compared two processes' Date.now before, up to 8.6 ms apart on Windows).
 //  1c. (05zzk M1/§3, no clock) copyDoubles = 0: two payments (distinct nonces) of the same round and key on the
 //     fake chain where neither call's arrival copy (the text its arrival read returned) held the other's payment
-//     as settled. copyMissing = 0: every payment's call reported its arrival copy (fail-closed). A call that
+//     as settled (19 §4: RECONCILED_SETTLED counts only once 115 s old). copyMissing = 0: every payment's call
+//     reported its arrival copy (fail-closed). A call that
 //     arrived mid-send is one whose arrival copy held an attempt of its request in flight.
 //  2. crash-retry doubles = 0: a payment of a key while an earlier payment of that key, whose process was
 //     killed and which settled on chain, was still unresolved in the WAL, or within 115 s of its
@@ -433,7 +434,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const lockRefusedByCode = {}; // code -> count ("...?" = known by its text only)
   // Every attempt seen in the WAL (scanned after each round): where it came from and how it ended. A live
   // process ends its own attempt as SETTLED_CONFIRMED; an attempt that ends RECONCILED_* or stays unresolved
-  // was left by a killed process ("leftover"), and was resolved by another process's RPC check.
+  // was left by a killed process ("leftover"), and was resolved by another process's RPC check. Since build-22 (23 §2)
+  // an attempt that another call found settled first stays RECONCILED_SETTLED when its own success comes (which adds
+  // httpStatus): `ownAnswered`, not counted as left without a kill, but its cooldown is checked like the others'.
   const seen = new Map(); // attemptId -> { round, killRound, digest, nonce, validBefore }
   const t0 = Date.now();
   let roundsEndAt = Infinity;
@@ -566,6 +569,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     leftovers.set(id, {
       ...s,
       state,
+      ownAnswered: state === "RECONCILED_SETTLED" && r.httpStatus === 200,
       sent: Boolean(pay),
       recvAt: pay?.recvAt ?? null,
       key: pay?.key ?? keyOfDigest.get(s.digest) ?? null,
@@ -573,7 +577,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       resolvedBy: resolvedAt === undefined ? null : resolvedAt <= roundsEndAt ? "a paid call" : "final status",
     });
   }
-  const leftoversWithoutKill = [...leftovers.values()].filter((l) => !l.killRound).length;
+  const leftoversWithoutKill = [...leftovers.values()].filter((l) => !l.killRound && !l.ownAnswered).length;
   const blockedByLeftover = counts.unresolved + counts.reconciledSettled + counts.cooldown;
 
   // 1. doubles within a round, judged by what the later call could see when it arrived (05r J1)
@@ -595,7 +599,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     if (!startOf.has(k)) startOf.set(k, {});
     return startOf.get(k);
   };
-  const copyOf = (e) => ({ readStart: e.readStart, readDone: e.readDone, ok: e.ok !== false && Array.isArray(e.settledNoncesSeen), settled: new Set(e.settledNoncesSeen ?? []), inFlight: new Set(e.inFlightNoncesSeen ?? []) });
+  const copyOf = (e) => ({ readStart: e.readStart, readDone: e.readDone, ok: e.ok !== false && Array.isArray(e.settledNoncesSeen), settled: new Set(e.settledNoncesSeen ?? []), reconciledAgeMs: new Map(e.reconciledNoncesSeen ?? []), inFlight: new Set(e.inFlightNoncesSeen ?? []) });
   for (const e of events) {
     if (e.t === "start" && e.at !== undefined) stamp(e).at = e.at; // before 05zx
     if (e.t === "startAt") stamp(e).at = e.at; // 05zx: taken after the "start" send, right before the call
@@ -670,6 +674,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   // 1c (05zzk M1/§3, no clock): two payments (distinct nonces) of the same round and key on the fake chain, where
   // neither call's arrival copy held the other's payment as settled: neither saw the other paid, so the two ran as
   // one call and it was paid twice. A payment whose call reported no arrival copy fails too (fail-closed).
+  // 19 §4 (build-22): RECONCILED_SETTLED in the copy says "paid", not "its own call is over": the call must wait. It
+  // counts as settled only once the cooldown had run out when the copy was read.
+  const sawOver = (copy, nonce) => copy.settled.has(nonce) || copy.reconciledAgeMs.get(nonce) >= COOLDOWN_CHECK_MS;
   const copyCheck = { pairs: 0, sawOtherSettled: 0, doubles: [], noCopy: [] };
   for (const pays of byRoundKey.values()) {
     for (const p of pays) {
@@ -683,8 +690,8 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
         const [a1, a2] = [arrivalOfPayment(p1), arrivalOfPayment(p2)];
         if (!a1?.ok || !a2?.ok) continue; // counted in noCopy
         copyCheck.pairs += 1;
-        if (a2.settled.has(p1.nonce) || a1.settled.has(p2.nonce)) copyCheck.sawOtherSettled += 1;
-        else copyCheck.doubles.push({ round: p1.round, key: p1.key, first: { proc: p1.proc, sub: p1.sub, nonce: p1.nonce.slice(0, 12) }, second: { proc: p2.proc, sub: p2.sub, nonce: p2.nonce.slice(0, 12) }, firstCopy: { settled: a1.settled.size, inFlight: a1.inFlight.size }, secondCopy: { settled: a2.settled.size, inFlight: a2.inFlight.size } });
+        if (sawOver(a2, p1.nonce) || sawOver(a1, p2.nonce)) copyCheck.sawOtherSettled += 1;
+        else copyCheck.doubles.push({ round: p1.round, key: p1.key, first: { proc: p1.proc, sub: p1.sub, nonce: p1.nonce.slice(0, 12) }, second: { proc: p2.proc, sub: p2.sub, nonce: p2.nonce.slice(0, 12) }, firstCopy: { settled: a1.settled.size, inFlight: a1.inFlight.size, otherReconciledAgeMs: a1.reconciledAgeMs.get(p2.nonce) ?? null }, secondCopy: { settled: a2.settled.size, inFlight: a2.inFlight.size, otherReconciledAgeMs: a2.reconciledAgeMs.get(p1.nonce) ?? null } });
       }
     }
   }
@@ -861,7 +868,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   P(`by arrival copy (05zzk M1, check 1c, no clock): copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} pairs=${copyCheck.pairs} sawOtherSettled=${copyCheck.sawOtherSettled} paths=${PATHS.join(",")} paymentsBySub=${JSON.stringify(summary.paymentsBySub)}`);
   P(`by arrival (05r, check 1, hrtime since 05zzk M1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsReported=${arrivalsReported} arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
   // 05zzy: what a leftover of a round without a kill was (printed; check 3 judges the count).
-  for (const [id, l] of [...leftovers].filter(([, x]) => !x.killRound).slice(0, 5)) {
+  for (const [id, l] of [...leftovers].filter(([, x]) => !x.killRound && !x.ownAnswered).slice(0, 5)) {
     P(`LEFTOVER-WITHOUT-KILL ${JSON.stringify({ id, round: l.round, state: l.state, sent: l.sent, key: l.key, createdAt: l.createdAt, recvAt: l.recvAt, resolvedAt: l.resolvedAt, resolvedBy: l.resolvedBy, roundsEndAt })}`);
   }
   for (const d of copyCheck.doubles.slice(0, 5)) P(`COPY-DOUBLE ${JSON.stringify(d)}`);
@@ -870,7 +877,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   // its first read stood to that write (= startDoubles + startAmbiguous + startReadAfterSettle). Printed, not judged.
   P(`by start (05z K8): startDoubles=${sm.startDoubles.length} startLiteral=${sm.startDoubles.length + sm.startAmbiguous.length + sm.startReadAfterSettle} startGroupsOver1=${sm.startGroupsOver1.length} maxPaidBeforeFirstSettle=${sm.maxPaidBeforeFirstSettle} startAmbiguous=${sm.startAmbiguous.length} startReadAfterSettle=${sm.startReadAfterSettle} startsReported=${startsReported} callsNoStart=${sm.callsNoStart} groupsNoSettleSeen=${sm.groupsNoSettleSeen}`);
   P(`same call at once: sameCallAtOnce=${sm.sameCallAtOnce} (of which read before the settle: ${sm.sameCallAtOnceReadBefore}) over ${byRoundKey.size} paid round-keys`);
-  P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
+  P(`crash/leftovers: crashRetryDoubles=${crashRetryDoubles.length} leftovers=${leftovers.size} leftoversWithoutKill=${leftoversWithoutKill} reconciledThenOwnAnswer=${[...leftovers.values()].filter((l) => l.ownAnswered).length} wrongResolution=${wrongResolution.length} unresolvedAtEnd=${unresolvedEnd.length} otherErrors=${counts.other}`);
   // 05zzd: how often the arrival read failed (each one refused its call, WAL_LOCK_BUSY; on Windows an AV or another
   // reader holding the WAL would show here), and the refusals by code. Printed, not judged.
   const arrivalFails = events.filter((e) => e.t === "arrivalReadFailed");
@@ -1005,6 +1012,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     `startLiteral (05ze decision 2): count=${sm.startLiteral.length} wide=${literalWide.length} (printed only) maxEntryLagMs=${litLags.length ? Math.max(...litLags) : "-"} overLimit${ENTRY_LAG_LIMIT_MS}=${litOverE} entryLagUnmeasured=${litNoLag} items=${JSON.stringify(sm.startLiteral.slice(0, 5).map((x) => [x.kind, x.gapMs, x.readMs, x.entryLagMs]))}`,
     ...lagLines,
     refusalLine,
+    `WAL writes after a send that failed (19 §4, printed only, lower bound): ${JSON.stringify(updateFails)}`,
     `failed checks: ${failed.length}`,
   ]);
   assert.deepEqual(failed, [], `failed checks: ${failed.join("; ")}`);
