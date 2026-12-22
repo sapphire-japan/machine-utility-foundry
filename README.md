@@ -2,14 +2,14 @@
 
 [![Machine Utility Foundry (x402 + ICP Trust & Safety Oracles) MCP on mcprush](https://mcprush.com/badge/machine-utility-foundry-x402-icp-trust-safety-mcp/score.svg)](https://mcprush.com/to/machine-utility-foundry-x402-icp-trust-safety-mcp?ref=badge)
 
-**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.4` / `foundry-x402@0.4.6`).**
+**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.5` / `foundry-x402@0.4.7`).**
 
 Autonomous agents and desktop AI clients face three blockers when consuming **x402** paid APIs on Base Mainnet (`eip155:8453` USDC):
 1. **Desktop MCP clients cannot sign EIP-3009 payments natively.**
 2. **External x402 catalogs contain wash-traded bots, price bait-and-switch endpoints, and post-payment `402` honeypots.**
 3. **Network drops or client crashes after signing can cause accidental double-payments on retries or fallback routes.**
 
-`foundry-x402@0.4.6` addresses all three, including across processes on one machine that share a WAL file (limits: SDK README, section 3a): a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + post-payment delivery reports recorded in Foundry's reputation ledger (**Cloudflare Edge KV**; Foundry also writes the ledger's snapshot hashes to its own **Internet Computer (ICP)** canister).
+`foundry-x402@0.4.7` addresses all three, including across processes on one machine that share a WAL file (limits: SDK README, section 3a): a local spend-capped Base USDC wallet bridge with pre-send `fsync` WAL & stale-RPC-resilient Base L2 auto-reconciliation + pre-settlement Ed25519 trust screening + post-payment delivery reports recorded in Foundry's reputation ledger (**Cloudflare Edge KV**; Foundry also writes the ledger's snapshot hashes to its own **Internet Computer (ICP)** canister).
 
 > **Security notice (0.4.7).** Use 0.4.7. 0.4.0 through 0.4.5 can sign the same paid call twice, and 0.4.3 through 0.4.6 can do so when several processes share one WAL file (from 0.4.4, every `foundry-x402 mcp` server of the same OS user shares one unless `FOUNDRY_WAL_PATH` is set). Stop every process that uses the WAL before you upgrade, pin the version in every client config (`npx -y foundry-x402@0.4.7 mcp`), and never run 0.4.6 and 0.4.7 on the same WAL. In the SDK, calls are protected only when made through one reused `createSafeX402Fetch` instance with a `paymentAdapter`, or across processes on one machine that share a `FileWriteAheadPaymentStore` file. Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade.
 
@@ -28,7 +28,7 @@ Gives your AI assistant:
 - **`foundry_wallet_status`** — Live Base USDC balance, remaining session budget, unresolved WAL count, and optional `{ reconcile: true }` on-chain L2 reconciliation (`$0` free local check).
 - **All Foundry Discovery & Failover Oracles** — Automatic `$0` zero-charge empty checks and seamless micro-USDC settlement when verified routes exist.
 
-## 2. Quick Start: TypeScript / Node / Cloudflare Workers SDK (`v0.4.6`)
+## 2. Quick Start: TypeScript / Node / Cloudflare Workers SDK (`v0.4.7`)
 
 ```bash
 npm install foundry-x402
@@ -72,7 +72,7 @@ try {
 }
 ```
 
-### `v0.4.6` Crash-Safe & L2 Guarantees
+### `v0.4.7` Crash-Safe & L2 Guarantees
 - **`OUTCOME_UNKNOWN` Fail-Closed Failover & In-Process Dedup**: `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before calling fallback providers whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default and force `redirect: "manual"` on signed settlement requests.
 - **Stale-RPC-Resilient Base L2 Block-Pinned Auto-Reconciliation**: `reconcileBaseUsdcAuthorization` pins `eth_getBlockByNumber("latest")` and `USDC.authorizationState` to the same block on the same RPC node (by block hash via EIP-1898, falling back to the block number if the hash call fails or no block hash is returned), accepts at once a node that reports the nonce as used, ignores nodes older than `maxBlockAgeSec` (default `120s`) when the nonce is reported unused, caps future clock drift at `120s`, and fails over across `rpcUrls` before returning `CONFIRMED_NOT_SETTLED` (`safeToRetry: true`). Both `safeFetch` and `foundry-x402 mcp` automatically reconcile unresolved WAL entries written by 0.4.6 or later on retry (with a `120s` cooldown guard when `RECONCILED_SETTLED`).
 - **Pre-Send `fsync` WAL**: `FileWriteAheadPaymentStore` (enabled automatically in `npx -y foundry-x402 mcp` via `FOUNDRY_WAL_PATH` resolving `LOCALAPPDATA` / `XDG_STATE_HOME` / `~/.foundry-x402/wal.jsonl`, a default shared by every `foundry-x402 mcp` server of the same OS user; `'off'` or `'none'` disables) persists `SIGNED_IN_FLIGHT` across process crashes/restarts before outbound socket I/O.
@@ -121,7 +121,7 @@ The three trust and routing oracles below include **Ed25519 signatures** (public
 - `GET /v1/x402/recommend-preview?need={task}` — Free match count, masked host hint, and price range preview before paying.
 - `GET /v1/oracle/reputation-stats` — Live 2-hour autonomous Bazaar crawl stats, wash-trade counts, & the most recent receipt ID from Foundry's own ICP canister.
 - `POST /v1/oracle/delivery-feedback` — Free endpoint for EIP-191 payer-signed post-payment delivery reports; accepted reports are verified against the Base Mainnet USDC transaction receipt (subject to per-payer, receipt-age, and daily limits) and recorded in Foundry's reputation ledger.
-- [`llms.txt`](./llms.txt) · `GET /llms.txt` — LLM-readable endpoint, SDK `v0.4.6`, and provider snippet index.
+- [`llms.txt`](./llms.txt) · `GET /llms.txt` — LLM-readable endpoint, SDK `v0.4.7`, and provider snippet index.
 - `GET /v1/verify/:receiptId` · `GET /.well-known/jwks.json` · `GET /.well-known/x402` · `GET /.well-known/mcp.json` · `GET /openapi.json` · `POST /mcp`
 
 ### Secondary Deterministic Guardrails & Attestation Utilities
