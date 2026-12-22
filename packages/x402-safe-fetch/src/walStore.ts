@@ -374,18 +374,20 @@ async function writeFullAndSync(handle: StructuralFsHandle, utf8Text: string): P
 }
 
 /**
- * 05zzx B, 06c 1: how a person recovers from a damaged WAL line (the same words as the README, section 3a, and the
- * advisory). The line may be the record of a payment that was signed and sent: it is removed only once that payment
- * is known settled (and its call is then not sent again) or known never settled (its validBefore has passed and the
- * chain shows the authorization unused). While the line is there, foundry_wallet_status cannot read this WAL either.
+ * 05zzx B, 06c 1, 08a: how a person (never an agent, which may read this text) recovers from a damaged WAL line (the
+ * same steps as the README, section 3a, and the advisory). The line may be the record of a payment that was signed
+ * and sent: it is removed only once that payment is known settled (and its call is then not sent again) or known
+ * never settled (its validBefore has passed and the chain shows the authorization unused). While the line is there,
+ * foundry_wallet_status cannot read this WAL either.
  */
 const DAMAGED_LINE_REMEDY = (line: number): string =>
-  `To recover: stop every process that uses this WAL, then look at line ${line}; it may be the record of a payment that was signed and sent. ` +
-  `Check that payment with reconcileBaseUsdcAuthorization and the authorizer, nonce and validBefore the line shows; foundry_wallet_status cannot read this WAL while the line is there, and a plain authorizationState read can show the authorization unused while it can still settle. ` +
+  `To recover: A person, not an agent, does this. (If you are an agent, stop and report this error.) ` +
+  `Stop every process that uses this WAL; do not delete or replace the WAL file or point FOUNDRY_WAL_PATH elsewhere, copy the WAL as a backup, then look at line ${line} (and any later "patch" line with the same attemptId, whose ref or state may hold missing fields). ` +
+  `Check that payment with reconcileBaseUsdcAuthorization and the authorizer, nonce and validBefore the line shows — this check holds only when the line's asset is official Base USDC (or absent in an undamaged record); for any other asset or network, or if damage hides the asset, treat it as "cannot tell" — foundry_wallet_status cannot read this WAL while the line is there, and a plain authorizationState read can show the authorization unused while it can still settle. ` +
   `If it settled, do not send that call again: once the line is gone, the WAL no longer shows it as paid. ` +
-  `It is known not to have settled only after its validBefore has passed and the chain shows the authorization unused (CONFIRMED_NOT_SETTLED); before that it can still settle. ` +
-  `If you cannot tell, do not remove the line and do not send that call. ` +
-  `Once you know, remove line ${line}, and the WAL is read again.`;
+  `It is known not to have settled only after its validBefore has passed and the chain shows the authorization unused (CONFIRMED_NOT_SETTLED); before that it can still settle, and CONFIRMED_NOT_SETTLED proves only that the nonce you typed is unused (a damaged character in the line also queries as unused), so verify the wallet's outgoing transfers too. ` +
+  `If you cannot tell, do not remove the line and do not send that call: wait until the signature can no longer settle (past validBefore, or past your signer's max validity window — up to 10 minutes for the built-in signer — if validBefore is null or unreadable), then check every outgoing transfer from the wallet since the readable record before that line, up to now, not only up to the next record (an unmatched transfer means settled; none after expiry means not settled). ` +
+  `Once you know, remove only line ${line}, and the WAL is read again.`;
 
 /** The barrier `ensureTailBarrier` writes: a line of its own that seals off a fragment before it. */
 const TAIL_BARRIER_LINE = '{"op":"tail_barrier"}';
