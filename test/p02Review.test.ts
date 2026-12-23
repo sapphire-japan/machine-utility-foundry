@@ -263,6 +263,7 @@ async function bridgeLosingLockFor(loseFor: string, sends: Record<string, number
     privateKeyHex: THROWAWAY_KEY,
     foundryOrigin: ORIGIN,
     attemptStore: store,
+    allowCustomAttemptStore: true, // build-25: this test's own store
     rpcUrls: [RPC],
     dnsLookup: async () => ["93.184.216.34"],
     rawFetch: async (url, init) => {
@@ -394,6 +395,7 @@ describe("P0-2 F6: lock checks before signing and before the tail barrier", { ti
         loseLock(wal); // ... then another holder appears before signing
         return all;
       },
+      findRecentReconciledSettled: (...a) => inner.findRecentReconciledSettled(...a), // build-25: asked of a store of one's own
     };
     const base = createBaseUsdcPaymentAdapter(THROWAWAY_KEY);
     let signs = 0;
@@ -404,6 +406,7 @@ describe("P0-2 F6: lock checks before signing and before the tail barrier", { ti
       paidProbeThresholdUsd: 999,
       paymentAdapter: { ...base, createPaymentHeaders: (...a: Parameters<typeof base.createPaymentHeaders>) => ((signs += 1), base.createPaymentHeaders(...a)) },
       attemptStore: store,
+      allowCustomAttemptStore: true, // build-25: this test's own store
       telemetry: { enabled: false },
       rawFetch: async (_url, init) => {
         if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) return challenge();
@@ -514,6 +517,7 @@ async function duplicateAfterLinkChange(kind: LinkKind, change: "cut" | "repoint
     rpcUrls: [RPC],
     paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
     attemptStore: store,
+    allowCustomAttemptStore: true, // build-25: this test's own store
     telemetry: { enabled: false },
     rawFetch: async (url, init) => {
       if (String(url).startsWith(RPC)) throw new Error("no RPC in this test");

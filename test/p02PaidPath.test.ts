@@ -78,6 +78,7 @@ describe("P0-2 stage 2: no WAL write and no send after the payment lock is lost"
       rpcUrls: ["https://rpc.example.test"],
       paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
       attemptStore: store,
+      allowCustomAttemptStore: true, // build-25: this test's own store
       telemetry: { enabled: false },
       rawFetch: async (url, init) => {
         if (String(url).startsWith("https://rpc.example.test")) {
@@ -134,6 +135,7 @@ describe("P0-2 stage 2: no WAL write and no send after the payment lock is lost"
       privateKeyHex: THROWAWAY_KEY,
       foundryOrigin: origin,
       attemptStore: store,
+      allowCustomAttemptStore: true, // build-25: this test's own store
       rpcUrls: ["https://rpc.example.test"],
       dnsLookup: async () => ["93.184.216.34"],
       rawFetch: async (input, init) => {
@@ -262,6 +264,7 @@ function paidClient(wal: string, counters: { sends: number }, lockGate?: Promise
     rpcUrls: ["https://rpc.example.test"],
     paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
     attemptStore: store,
+    allowCustomAttemptStore: true, // build-25: this test's own store
     telemetry: { enabled: false },
     rawFetch: async (url, init) => {
       if (String(url).startsWith("https://rpc.example.test")) throw new Error("no RPC in this test");

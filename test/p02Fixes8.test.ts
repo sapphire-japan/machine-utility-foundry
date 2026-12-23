@@ -117,6 +117,7 @@ function client(wal: string, sends: Record<string, number>, hooks: ClientHooks =
     rpcUrls: [RPC],
     paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
     attemptStore: store,
+    allowCustomAttemptStore: true, // build-25: this test's own store
     telemetry: { enabled: false },
     rawFetch: async (url, init) => {
       const u = String(url);
@@ -307,6 +308,7 @@ describe("P0-2 J2: a settled attempt is never paid again", { timeout: 30_000 }, 
         privateKeyHex: THROWAWAY_KEY,
         foundryOrigin: origin,
         attemptStore: store,
+        allowCustomAttemptStore: true, // build-25: this test's own store
         rpcUrls: [RPC],
         dnsLookup: async () => ["93.184.216.34"],
         rawFetch: async (input, init) => {

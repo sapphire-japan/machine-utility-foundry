@@ -221,6 +221,7 @@ function client(wal: string, sends: Record<string, number>, hooks: Hooks = {}) {
     rpcUrls: [RPC],
     paymentAdapter: adapterFor(hooks),
     attemptStore: wrapStore(wal, hooks),
+    allowCustomAttemptStore: true, // build-25: this test's own store
     telemetry: { enabled: false },
     rawFetch: async (url, init) => {
       const u = String(url);
@@ -363,6 +364,7 @@ describe("P0-2 K3: the arrival copy is taken before the unpaid request", { timeo
         privateKeyHex: THROWAWAY_KEY,
         foundryOrigin: "https://foundry.example.test",
         attemptStore: wrapStore(wal, hooks),
+        allowCustomAttemptStore: true, // build-25: this test's own store
         rpcUrls: [RPC],
         dnsLookup: async () => ["93.184.216.34"],
         rawFetch: async (input, init) => {
@@ -497,6 +499,7 @@ describe("P0-2 review of 05z (2026-12-16): failover and a failed arrival read", 
       rpcUrls: [RPC],
       paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
       attemptStore: wrapStore(wal, { failViews: 1 }),
+      allowCustomAttemptStore: true, // build-25: this test's own store
       telemetry: { enabled: false },
       rawFetch: async (url, init) => {
         const u = String(url);
@@ -864,6 +867,7 @@ function mcpBridgeOn(wal: string, hooks: Hooks, counter: { sends: number }) {
     privateKeyHex: THROWAWAY_KEY,
     foundryOrigin: "https://foundry.example.test",
     attemptStore: wrapStore(wal, hooks),
+    allowCustomAttemptStore: true, // build-25: this test's own store
     rpcUrls: [RPC],
     dnsLookup: async () => ["93.184.216.34"],
     rawFetch: async (input, init) => {
@@ -892,6 +896,7 @@ function safeBridgeOn(wal: string, hooks: Hooks, counter: { sends: number; oracl
     privateKeyHex: THROWAWAY_KEY,
     foundryOrigin: "https://foundry.example.test",
     attemptStore: wrapStore(wal, hooks),
+    allowCustomAttemptStore: true, // build-25: this test's own store
     rpcUrls: [RPC],
     dnsLookup: async () => ["93.184.216.34"],
     rawFetch: async (input, init) => {

@@ -420,9 +420,10 @@ function lateStore(hooks: { beforeList?: (n: number) => unknown; beforeUpdate?: 
 
 describe("build-24 D: a store without a payment lock that answers late", { timeout: 30_000 }, () => {
   it.each<[string, (w: World, store: PaymentAttemptStore) => Caller]>([
-    ["SDK", (w, store) => sdkCaller(sdk(w, store, { paidProbeThresholdUsd: 999 }))],
+    // build-25: a store of one's own is let through only with allowCustomAttemptStore.
+    ["SDK", (w, store) => sdkCaller(sdk(w, store, { paidProbeThresholdUsd: 999, allowCustomAttemptStore: true }))],
     ["safe_x402_request", (w, attemptStore) => {
-      const b = bridge(w, { attemptStore });
+      const b = bridge(w, { attemptStore, allowCustomAttemptStore: true });
       return async (body) => !(await safeRequest(b, body, { skipOracleForMicroUsdBelow: 0.05 })).isError;
     }],
   ])("(D) %s: the first call settles while the store answers the second: paid once", async (_n, make) => {
@@ -501,7 +502,8 @@ describe("build-24 E: a call whose own signal is aborted signs nothing any more"
     const w = world({ onOraclePaid: (n) => n === 1 && limit.abort(timedOut()) });
     const attemptStore = make();
     const recorded = vi.spyOn(attemptStore, "recordSignedInFlight");
-    const b = bridge(w, { attemptStore });
+    // build-25: a built-in store with a method replaced (the spy) is a store of this test's own.
+    const b = bridge(w, { attemptStore, allowCustomAttemptStore: true });
     const cutOff = await safeRequest(b, "{}");
     expect(limits).toBe(1);
     expect(cutOff).toMatchObject({ isError: true, code: "ABORTED_BEFORE_SIGNING", targetSigned: false, signedUsdThisCall: 0.002, sessionSpentUsd: 0.002 });

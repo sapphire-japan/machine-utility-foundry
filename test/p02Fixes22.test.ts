@@ -316,9 +316,10 @@ describe("build-22 3: safe_x402_request records the payment as settled once it h
         throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
       },
       listUnresolved: () => inner.listUnresolved(),
+      findRecentReconciledSettled: (...a) => inner.findRecentReconciledSettled(...a), // build-25: asked of a store of one's own
     };
     const w = world({ onPaid: (_k, p) => stream(p.receipt, (c) => c.close()) });
-    expect(await safeRequest(bridge(w, { attemptStore }))).toMatchObject({ isError: false, data: { part: 1 } });
+    expect(await safeRequest(bridge(w, { attemptStore, allowCustomAttemptStore: true }))).toMatchObject({ isError: false, data: { part: 1 } });
     expect(inner.getAll().map((r) => r.state)).toEqual(["SIGNED_IN_FLIGHT"]);
     expect(events()).toContain("wal_update_settled_failed");
   });
@@ -419,8 +420,8 @@ describe("build-22 5: route-plan and recommend use the failover's own arrival co
   it.each(["route-plan", "recommend"] as const)("(5, %s) paid by another process just after this failover started: not signed again", async (strategy) => {
     const wal = newWal();
     const w = world({ onPaid: () => Response.json({}) }); // not a signed plan: each failover ends there
-    const failover = (attemptStore: PaymentAttemptStore) =>
-      fetchWithSafeFailover({ safeFetch: sdk(w, attemptStore), need: "search", strategy, foundryOrigin: FOUNDRY, rawFetch: w.rawFetch });
+    const failover = (attemptStore: PaymentAttemptStore, own = false) =>
+      fetchWithSafeFailover({ safeFetch: sdk(w, attemptStore, { allowCustomAttemptStore: own }), need: "search", strategy, foundryOrigin: FOUNDRY, rawFetch: w.rawFetch });
     const mine = new FileWriteAheadPaymentStore(wal);
     let views = 0;
     const walView = mine.walView.bind(mine);
@@ -429,7 +430,8 @@ describe("build-22 5: route-plan and recommend use the failover's own arrival co
       if ((views += 1) === 1) await failover(new FileWriteAheadPaymentStore(wal)).catch(() => {}); // the other process
       return v;
     };
-    await expect(failover(mine)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
+    // build-25: a built-in store with a method replaced (walView above) is a store of this test's own.
+    await expect(failover(mine, true)).rejects.toBeInstanceOf(X402OutcomeUnknownError);
     expect(w.paid.map((p) => p.url)).toEqual([`${FOUNDRY}/v1/x402/${strategy}`]);
   });
 });

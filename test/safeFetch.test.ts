@@ -1493,6 +1493,9 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
         events.push(`wal:update:${patch.state}`);
         walMem.updateAttemptState(id, patch);
       },
+      // build-25: a store of one's own must have these two; as before, this one shows nothing through them.
+      listUnresolved: () => [],
+      findRecentReconciledSettled: () => null,
     };
     let signCountDrop = 0;
     let fallbackHitOnDrop = false;
@@ -1513,6 +1516,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
       verifier,
       maxAcceptableUsd: 0.05,
       attemptStore: spyingStore,
+      allowCustomAttemptStore: true, // build-25: this test's own store
       paymentAdapter: trackingAdapter,
       telemetry: { enabled: false },
       rawFetch: async (url, init) => {
@@ -3001,12 +3005,14 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
         throw diskFullErr;
       },
       listUnresolved: async () => [],
+      findRecentReconciledSettled: async () => null, // build-25: a store of one's own must have it; as before, nothing found
     };
     const diagSafeFetch = createSafeX402Fetch({
       foundryOrigin: TEST_FOUNDRY_ORIGIN,
       verifier,
       maxAcceptableUsd: 0.05,
       attemptStore: failingPatchStore,
+      allowCustomAttemptStore: true, // build-25: this test's own store
       paymentAdapter: createBaseUsdcPaymentAdapter(pk),
       telemetry: { enabled: false },
       rawFetch: async (_u, init) => {
@@ -3039,6 +3045,7 @@ describe("x402-safe-fetch SDK & Active Canary Inspector", () => {
           throw diskFullErr;
         },
       },
+      allowCustomAttemptStore: true, // build-25: this test's own store
       rpcUrls: ["https://l2-rpc.test"],
       rawFetch: async () => Response.json({ jsonrpc: "2.0", id: 1, result: "0x0" }),
     });

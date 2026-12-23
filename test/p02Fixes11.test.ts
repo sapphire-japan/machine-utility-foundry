@@ -296,6 +296,7 @@ describe("P0-2 05zzp P10: WAL_LOCK_BUSY does not hurry the caller", { timeout: 3
       rpcUrls: [RPC],
       paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
       attemptStore: store,
+      allowCustomAttemptStore: true, // build-25: the tests below replace walView on a built-in store, which makes it their own
       telemetry: { enabled: false },
       rawFetch: async (_url, init) => {
         if (!new Headers(init?.headers).has("PAYMENT-SIGNATURE")) return challenge();
@@ -414,6 +415,7 @@ function sdkOn(
     rpcUrls: [RPC],
     paymentAdapter: createBaseUsdcPaymentAdapter(THROWAWAY_KEY),
     attemptStore: o.store ?? storeOn(wal),
+    allowCustomAttemptStore: true, // build-25: this test's own store
     telemetry: { enabled: false },
     rawFetch: async (url, init) => {
       const u = String(url);
