@@ -1,4 +1,4 @@
-import { assertAttemptStoreAllowed } from "./attemptStoreGate.js";
+import { assertAttemptStoreAllowed, markStoreSeenByBridge, storeSeenByBridge } from "./attemptStoreGate.js";
 import { endCall, noteSettled } from "./callLedger.js";
 import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
@@ -523,8 +523,9 @@ export function wrapFetchWithSafeX402(
   const policy = options?.policy ?? "block-do-not-pay";
   const attemptStore = options?.attemptStore === false ? undefined : options?.attemptStore;
   // build-25: a store that is not built in is refused here, when the fetch is made (`createSafeX402Fetch` comes
-  // through here too), unless `allowCustomAttemptStore: true` and it has the two functions.
-  assertAttemptStoreAllowed(attemptStore, options?.allowCustomAttemptStore);
+  // through here too), unless `allowCustomAttemptStore: true` and it has the two functions. build-26: not again
+  // for a fetch the MCP bridge makes for one request: the bridge looked at its store once, when it was made.
+  if (!storeSeenByBridge(options)) assertAttemptStoreAllowed(attemptStore, options?.allowCustomAttemptStore);
   // 05zzk §5: an arrival copy for this fetch's first call, given only inside the package (the MCP bridge's
   // safe_x402_request; `createSafeX402FetchWithArrival`), never by an option or a field of init.
   let presetArrival: ArrivalCopy | undefined = options ? presetArrivals.get(options) : undefined;
@@ -1437,6 +1438,8 @@ function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: 
         : options.attemptStore,
   };
   if (arrival !== undefined) presetArrivals.set(wrapOptions, arrival);
+  // build-26: the bridge's mark is on the options it passed; the copy made above carries it to the entry.
+  if (storeSeenByBridge(options)) markStoreSeenByBridge(wrapOptions);
   return wrapFetchWithSafeX402(directAdapterFetch, wrapOptions);
 }
 

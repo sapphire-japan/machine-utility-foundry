@@ -386,7 +386,8 @@ export class X402BlockedError extends Error {
  * Thrown when a fetch or the MCP bridge is made (`createSafeX402Fetch`, `wrapFetchWithSafeX402`,
  * `new FoundryLocalMcpBridge`), before any request, signature or record (build-25): `attemptStore` is not one of
  * the two built-in stores themselves, and either `allowCustomAttemptStore: true` was not passed, or the store has
- * no `listUnresolved` or no `findRecentReconciledSettled` (the message names which).
+ * no `listUnresolved` or no `findRecentReconciledSettled`. The `code` is the same in both cases, also when the flag
+ * was passed and a function is missing; which function is missing is in the `message` only.
  */
 export class X402AttemptStoreError extends Error {
   public readonly code = "ATTEMPT_STORE_NOT_BUILT_IN" as const;
@@ -440,7 +441,8 @@ export interface PaymentLock {
 /**
  * What the two built-in stores are. An object of your own with this shape is refused as `attemptStore` unless
  * `allowCustomAttemptStore: true` is passed, and then it must also have `listUnresolved` and
- * `findRecentReconciledSettled` (optional below, as before, for the type's sake).
+ * `findRecentReconciledSettled` (required below from build-26; a store that is not written in TypeScript and lacks
+ * one is refused when the fetch or the bridge is made).
  */
 export interface PaymentAttemptStore {
   /**
@@ -460,8 +462,17 @@ export interface PaymentAttemptStore {
       Pick<PaymentAttemptRecord, "state" | "updatedAtUtc" | "httpStatus" | "txHash" | "error">
     >,
   ): Promise<void> | void;
-  listUnresolved?(): Promise<PaymentAttemptRecord[]> | PaymentAttemptRecord[];
-  findRecentReconciledSettled?(
+  /**
+   * Every record that is still undecided. Required (build-26; optional in the type up to build-25): a store without
+   * it is refused when the fetch or the bridge is made, also with `allowCustomAttemptStore: true`.
+   */
+  listUnresolved(): Promise<PaymentAttemptRecord[]> | PaymentAttemptRecord[];
+  /**
+   * The newest record of `requestDigest` that was found settled on chain within `withinMs`. Required (build-26;
+   * optional in the type up to build-25): a store without it is refused when the fetch or the bridge is made, also
+   * with `allowCustomAttemptStore: true`.
+   */
+  findRecentReconciledSettled(
     requestDigest: string,
     withinMs: number,
     nowMs?: number,

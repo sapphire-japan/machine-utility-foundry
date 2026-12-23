@@ -1,4 +1,4 @@
-import { assertAttemptStoreAllowed } from "./attemptStoreGate.js";
+import { assertAttemptStoreAllowed, markStoreSeenByBridge } from "./attemptStoreGate.js";
 import { endCall, noteSettled } from "./callLedger.js";
 import { canonicalizeJson, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
@@ -770,15 +770,12 @@ export class FoundryLocalMcpBridge {
         ? Math.min(args.skipOracleForMicroUsdBelow, maxPerCallUsdNum)
         : 0;
 
-    const safeFetch = createSafeX402FetchWithArrival({
+    const fetchOptions: Parameters<typeof createSafeX402FetchWithArrival>[0] = {
       rawFetch: meteredRawFetch,
       foundryOrigin: this.foundryOrigin,
       trustedFoundryOrigins: this.trustedFoundryOrigins,
       paymentAdapter: meteredAdapter,
       attemptStore: this.attemptStore ?? false,
-      // build-25: the store was checked once, when the bridge was made (the constructor). The fetch made here for
-      // one request does not check its class again; this passes no store that the constructor refused.
-      allowCustomAttemptStore: true,
       digestMutex: this.digestMutex,
       rpcUrls: this.rpcUrls,
       maxBlockAgeSec: this.maxBlockAgeSec,
@@ -786,7 +783,13 @@ export class FoundryLocalMcpBridge {
       maxAcceptableUsd: Number(finalCapMicro) / 1e6,
       maxOracleFeeUsd: maxPerCallUsdNum,
       paidProbeThresholdUsd: skipBelowUsd,
-    }, arrival);
+    };
+    // build-25, build-26: the store was looked at once, when the bridge was made (the constructor). The fetch made
+    // here for one request is not looked at again: these options carry the bridge's mark, and no flag of the
+    // caller's is passed on. This is the only fetch the bridge makes; Foundry's paid MCP tools go through
+    // `runGuardedPaidSection` themselves, with no fetch and so with no second look either.
+    markStoreSeenByBridge(fetchOptions);
+    const safeFetch = createSafeX402FetchWithArrival(fetchOptions, arrival);
 
     const hasBody = args.body !== undefined && args.body !== null;
     const method =
