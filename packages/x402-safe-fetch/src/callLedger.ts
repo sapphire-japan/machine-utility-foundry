@@ -43,7 +43,10 @@ export function endCall(call: CallStart | undefined): void {
   }
 }
 
-/** A payment of `digest` is known settled now. Called before the store is told, so no check can fall in between. */
+/**
+ * A payment of `digest` is known settled now. Called before the store is told, so a check made AFTER the store was read
+ * sees every payment the store no longer shows as unresolved (paidSection.ts looks right before it signs).
+ */
 export function noteSettled(mutex: KeyedMutex, digest: string, record: PaymentAttemptRecord): void {
   const ledger = ledgers.get(mutex);
   if (!ledger || ledger.running.size === 0) return;

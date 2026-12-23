@@ -347,13 +347,15 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   const withLock = <R>(fn: (lock: PaymentLock | null) => Promise<R>): Promise<R> =>
     store?.withPaymentLock ? store.withPaymentLock(fn) : fn(null);
 
+  /** 23 §4, stores without a payment lock: the same call became known settled in this process after this one started. */
+  const settledMeanwhile = (): PaidSectionBlock | null => {
+    if (!store || store.withPaymentLock) return null;
+    const settled = settledSince(p.arrival.call, p.requestDigest);
+    return settled && refusedAsSettled(settled) ? { kind: "settledTogether", record: settled } : null;
+  };
   const cooldownBlock = async (): Promise<PaidSectionBlock | null> => {
-    const together = await ranTogether();
+    const together = (await ranTogether()) ?? settledMeanwhile();
     if (together) return together;
-    if (store && !store.withPaymentLock) {
-      const settled = settledSince(p.arrival.call, p.requestDigest); // 23 §4
-      if (settled && refusedAsSettled(settled)) return { kind: "settledTogether", record: settled };
-    }
     if (p.settledRetryCooldownMs <= 0) return null;
     // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
     const nowMs = store && !store.withPaymentLock ? p.arrival.atMs : Date.now();
@@ -369,6 +371,10 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   };
   const signNow = async (lock: PaymentLock | null): Promise<PassResult<T>> => {
     await lock?.assertHeld();
+    // 27 D: looked at again after the store's last answer, with no await before the signing. A payment is numbered
+    // settled before the store is told, so one the store no longer showed as unresolved is seen here.
+    const block = settledMeanwhile();
+    if (block) return { block };
     return { done: await p.signAndRecord(lock) };
   };
 

@@ -383,7 +383,13 @@ function replayWal(walPath) {
       continue; // a line cut by a kill; the SDK skips it the same way
     }
     if (e.op === "insert" && e.record) byId.set(e.record.attemptId, { ...e.record });
-    else if (e.op === "patch" && byId.has(e.attemptId)) Object.assign(byId.get(e.attemptId), e.patch);
+    else if (e.op === "patch" && byId.has(e.attemptId)) {
+      const r = byId.get(e.attemptId);
+      // The success of a payment another call found settled first: the only patch without a state (walStore.ts
+      // keepReconciledSettled). An ambiguous 200 carries OUTCOME_UNKNOWN.
+      if (r.state === "RECONCILED_SETTLED" && e.patch.state === undefined && e.patch.httpStatus !== undefined) r.ownAnswered = true;
+      Object.assign(r, e.patch);
+    }
   }
   return byId;
 }
@@ -438,8 +444,9 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   // Every attempt seen in the WAL (scanned after each round): where it came from and how it ended. A live
   // process ends its own attempt as SETTLED_CONFIRMED; an attempt that ends RECONCILED_* or stays unresolved
   // was left by a killed process ("leftover"), and was resolved by another process's RPC check. Since build-22 (23 §2)
-  // an attempt that another call found settled first stays RECONCILED_SETTLED when its own success comes (which adds
-  // httpStatus): `ownAnswered`, not counted as left without a kill, but its cooldown is checked like the others'.
+  // an attempt that another call found settled first stays RECONCILED_SETTLED when its own success comes (a patch with
+  // no state): `ownAnswered`, not counted as left without a kill, but its cooldown is checked like the others'. Kept here
+  // once seen: a compaction folds the patches away.
   const seen = new Map(); // attemptId -> { round, killRound, digest, nonce, validBefore }
   const t0 = Date.now();
   let roundsEndAt = Infinity;
@@ -447,7 +454,8 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const scanWal = (round, killedThisRound) => {
     const wal = replayWal(walPath);
     for (const [id, r] of wal) {
-      if (!seen.has(id)) seen.set(id, { round, killRound: killedThisRound, digest: r.requestDigest, nonce: String(r.nonce).toLowerCase(), validBefore: Number(r.validBefore), createdAt: Date.parse(r.createdAtUtc) });
+      if (!seen.has(id)) seen.set(id, { round, killRound: killedThisRound, digest: r.requestDigest, nonce: String(r.nonce).toLowerCase(), validBefore: Number(r.validBefore), createdAt: Date.parse(r.createdAtUtc), ownAnswered: false });
+      if (r.ownAnswered) seen.get(id).ownAnswered = true;
     }
     return wal;
   };
@@ -572,7 +580,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     leftovers.set(id, {
       ...s,
       state,
-      ownAnswered: state === "RECONCILED_SETTLED" && r.httpStatus === 200,
+      ownAnswered: state === "RECONCILED_SETTLED" && s.ownAnswered,
       sent: Boolean(pay),
       recvAt: pay?.recvAt ?? null,
       key: pay?.key ?? keyOfDigest.get(s.digest) ?? null,

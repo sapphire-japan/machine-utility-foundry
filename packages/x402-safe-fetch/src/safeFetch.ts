@@ -590,6 +590,8 @@ export function wrapFetchWithSafeX402(
     arrival: ArrivalCopy;
     /** This is the Oracle's own fee (26 A; `paysAgainOnceSettled`). */
     paysAgainOnceSettled?: boolean;
+    /** The `signal` the caller gave this call (27 E). For the Oracle's fee too: its requests are not cut by it. */
+    signal: AbortSignal | null | undefined;
   }
 
   /** The guards of one paid call, and `signAndRecord` inside them. Throws the call's refusal; the 402 body is closed. */
@@ -696,6 +698,15 @@ export function wrapFetchWithSafeX402(
     const { paymentHeaders, attemptId, inFlightRecord } = await runGuards(
       { ...params, requestDigest },
       async (lock) => {
+        // 27 E: a signed request would not leave any more, but its record would block the same call for minutes.
+        if (params.signal?.aborted) {
+          throw new X402BlockedError({
+            reasonCode: "ABORTED_BEFORE_SIGNING",
+            message: `Not paid: the call's signal was aborted (for example its time limit ran out) before the payment to ${params.url} was signed; nothing was signed or recorded for it`,
+            targetUrl: params.url,
+            challenge: params.parsedChallenge,
+          });
+        }
         let signedHeaders: Record<string, string> | null = null;
         if (options?.paymentAdapter) {
           signedHeaders = await options.paymentAdapter.createPaymentHeaders(
@@ -821,11 +832,12 @@ export function wrapFetchWithSafeX402(
   const executePaidOracleCall = async (
     targetUrl: string,
     method: "GET" | "POST",
+    signal: AbortSignal | null | undefined,
   ): Promise<CounterpartyProbeResult> => {
     // 05z K3: the Oracle's paid call is a call of its own; its arrival is before its unpaid request.
     const oracleArrival = await readArrival(attemptStore, digestMutex);
     try {
-      return await callPaidOracle(targetUrl, method, oracleArrival);
+      return await callPaidOracle(targetUrl, method, oracleArrival, signal);
     } finally {
       endCall(oracleArrival.call);
     }
@@ -835,6 +847,7 @@ export function wrapFetchWithSafeX402(
     targetUrl: string,
     method: "GET" | "POST",
     oracleArrival: ArrivalCopy,
+    signal: AbortSignal | null | undefined,
   ): Promise<CounterpartyProbeResult> => {
     const oracleUrl = `${foundryOrigin}/v1/oracle/x402-counterparty`;
     const bodyText = JSON.stringify({
@@ -878,6 +891,7 @@ export function wrapFetchWithSafeX402(
         body: bodyText,
         arrival: oracleArrival,
         paysAgainOnceSettled: true,
+        signal,
         buildInit: (payHeaders) => ({
           method: "POST",
           headers: {
@@ -1053,6 +1067,7 @@ export function wrapFetchWithSafeX402(
         method: methodUpper,
         body: baseInit.body,
         arrival,
+        signal: baseInit.signal,
         callerRecordsSettled,
       });
     }
@@ -1106,6 +1121,7 @@ export function wrapFetchWithSafeX402(
           method: methodUpper,
           body: baseInit.body,
           arrival,
+          signal: baseInit.signal,
           requestDigest: await computeRequestDigest(methodUpper, prepared.url, baseInit.body),
           lookOnly: true,
         },
@@ -1114,7 +1130,7 @@ export function wrapFetchWithSafeX402(
       const reqMethod: "GET" | "POST" =
         (unpaidInit.method ?? "GET").toUpperCase() === "GET" ? "GET" : "POST";
       // The target's 402 body is closed if the Oracle's call throws (review of 05z: its arrival read may refuse).
-      const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod).catch(async (oracleErr: unknown) => {
+      const freshVerdict = await executePaidOracleCall(prepared.url, reqMethod, baseInit.signal).catch(async (oracleErr: unknown) => {
         await challengeRes.body?.cancel().catch(() => {});
         // 05zzp P6: a refusal or unknown outcome of the Oracle's own paid call is returned apart from the target's
         // settlement: the target was not signed. Its record stays the Oracle call's (never the target's).
@@ -1221,6 +1237,7 @@ export function wrapFetchWithSafeX402(
       method: methodUpper,
       body: baseInit.body,
       arrival,
+      signal: baseInit.signal,
       callerRecordsSettled,
     });
 

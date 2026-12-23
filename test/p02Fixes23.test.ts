@@ -2,6 +2,9 @@
  * build-23 (relay 26): the Oracle's stage only. The target's own guards are as they were.
  *  A  an Oracle payment that ran together with this call and is settled does not refuse it (as in 0.4.6)
  *  B  a call that would be refused is refused before the Oracle's fee is paid for it
+ * build-24 (relay 27):
+ *  D  a store without a payment lock that answers late: a payment settled meanwhile is still seen
+ *  E  a call whose own signal is aborted signs nothing any more
  * No network: the payee, the Oracle (its verdicts signed with a key made here), the chain and its RPC are the
  * `world` below.
  */
@@ -17,9 +20,11 @@ import {
   OFFICIAL_BASE_USDC,
   createBaseUsdcPaymentAdapter,
   createSafeX402Fetch,
+  fetchWithSafeFailover,
   type PaymentAttemptStore,
 } from "../packages/x402-safe-fetch/src/index.js";
-import { runGuardedPaidSection, type PaidSectionBlock } from "../packages/x402-safe-fetch/src/paidSection.js";
+import { endCall, noteSettled } from "../packages/x402-safe-fetch/src/callLedger.js";
+import { readArrival, runGuardedPaidSection, type PaidSectionBlock } from "../packages/x402-safe-fetch/src/paidSection.js";
 import { createKeyedMutex } from "../packages/x402-safe-fetch/src/walStore.js";
 import type { PaymentAttemptRecord } from "../packages/x402-safe-fetch/src/types.js";
 
@@ -63,7 +68,7 @@ function verdictFor(targetUrl: string) {
 
 interface WorldOptions {
   /** The target's answer to its n-th signed request (1 = the first). The chain shows it paid by then. */
-  onTargetPaid?: (n: number, receipt: Record<string, string>) => Response;
+  onTargetPaid?: (n: number, receipt: Record<string, string>) => Response | Promise<Response>;
   /** Runs before the Oracle's n-th unpaid request is answered. */
   onOracleUnpaid?: (n: number) => unknown;
   /** Runs once the Oracle's n-th fee is on chain, before its answer. */
@@ -75,6 +80,7 @@ function world(opts: WorldOptions = {}) {
   let oracleUnpaid = 0;
   const rawFetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     const url = String(input);
+    if (init.signal?.aborted) throw init.signal.reason; // as a real fetch does: nothing is sent
     if (url.endsWith("/.well-known/jwks.json")) {
       return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k1" }] });
     }
@@ -129,8 +135,8 @@ const bridge = (w: World, over: ConstructorParameters<typeof FoundryLocalMcpBrid
     dnsLookup: async () => ["93.184.216.34"],
     ...over,
   });
-const safeRequest = async (b: FoundryLocalMcpBridge, body: string): Promise<Record<string, any>> => {
-  const params = { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body } };
+const safeRequest = async (b: FoundryLocalMcpBridge, body: string, more: object = {}): Promise<Record<string, any>> => {
+  const params = { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body, ...more } };
   const r = (await b.handleRpcMessage({ jsonrpc: "2.0", id: 7, method: "tools/call", params })) as any;
   return { isError: r.result.isError === true, ...r.result.structuredContent };
 };
@@ -384,5 +390,171 @@ describe("build-23 B: no Oracle fee for a call that is refused", { timeout: 30_0
     const skips = sdk(w, new FileWriteAheadPaymentStore(newWal()), { paidProbeThresholdUsd: 999 });
     expect(await taken(() => skips(TARGET, { method: "POST", body: "{}" }))).toBe(1);
     expect(w.paid).toMatchObject({ target: 3, oracle: 1 });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+const gate = () => {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  return { open, opened };
+};
+/** A store of the user's own: no payment lock, and every answer comes later. */
+function lateStore(hooks: { beforeList?: (n: number) => unknown; beforeUpdate?: () => unknown } = {}) {
+  const inner = new InMemoryPaymentAttemptStore();
+  let lists = 0;
+  const store: PaymentAttemptStore = {
+    recordSignedInFlight: async (r) => inner.recordSignedInFlight(r),
+    updateAttemptState: async (id, patch) => {
+      await hooks.beforeUpdate?.();
+      inner.updateAttemptState(id, patch);
+    },
+    listUnresolved: async () => {
+      await hooks.beforeList?.((lists += 1));
+      return inner.listUnresolved();
+    },
+    findRecentReconciledSettled: async (...a) => inner.findRecentReconciledSettled(...a),
+  };
+  return { inner, store };
+}
+
+describe("build-24 D: a store without a payment lock that answers late", { timeout: 30_000 }, () => {
+  it.each<[string, (w: World, store: PaymentAttemptStore) => Caller]>([
+    ["SDK", (w, store) => sdkCaller(sdk(w, store, { paidProbeThresholdUsd: 999 }))],
+    ["safe_x402_request", (w, attemptStore) => {
+      const b = bridge(w, { attemptStore });
+      return async (body) => !(await safeRequest(b, body, { skipOracleForMicroUsdBelow: 0.05 })).isError;
+    }],
+  ])("(D) %s: the first call settles while the store answers the second: paid once", async (_n, make) => {
+    const [firstSent, firstMayEnd, secondAsks] = [gate(), gate(), gate()];
+    let firstCall: Promise<boolean> | undefined;
+    const { store } = lateStore({
+      beforeList: async (n) => {
+        if (n !== 2) return;
+        secondAsks.open();
+        await firstCall;
+      },
+    });
+    const w = world({
+      onTargetPaid: async (n, receipt) => {
+        if (n === 1) {
+          firstSent.open();
+          await firstMayEnd.opened;
+        }
+        return Response.json({ ok: true }, { headers: receipt });
+      },
+    });
+    const call = make(w, store);
+    firstCall = call("{}");
+    await firstSent.opened;
+    const secondCall = call("{}");
+    await secondAsks.opened;
+    firstMayEnd.open();
+    expect([await firstCall, await secondCall, w.paid.target]).toEqual([true, false, 1]);
+  });
+
+  /** The guard alone, for a call that finds one unresolved record in a store without a payment lock. */
+  const secondPass = async (when: "chain" | "write") => {
+    const digestMutex = createKeyedMutex();
+    const settle = () => noteSettled(digestMutex, D, rec("a", { state: "SETTLED_CONFIRMED" }));
+    const { inner, store } = lateStore(when === "write" ? { beforeUpdate: settle } : {});
+    inner.recordSignedInFlight(rec("a"));
+    const arrival = await readArrival(store, digestMutex);
+    try {
+      return await guard(store, [], {
+        digestMutex,
+        arrival,
+        reconcile: async () => {
+          if (when === "write") return notSettled();
+          settle();
+          return { status: "PENDING_WINDOW", safeToRetry: false } as any;
+        },
+      });
+    } finally {
+      endCall(arrival.call);
+    }
+  };
+
+  it("(D) the second look: settled while the store is told what the chain said: refused", async () => {
+    expect(await secondPass("write")).toMatchObject({ kind: "settledTogether" });
+  });
+
+  it("(D) settled while the chain is asked: refused as settled, which stops failover, not as unresolved", async () => {
+    expect(await secondPass("chain")).toMatchObject({ kind: "settledTogether" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+describe("build-24 E: a call whose own signal is aborted signs nothing any more", { timeout: 30_000 }, () => {
+  const timedOut = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const notPaid = { name: "X402BlockedError", reasonCode: "ABORTED_BEFORE_SIGNING" };
+  const post = { method: "POST", body: "{}" };
+
+  it.each<[string, () => PaymentAttemptStore]>([
+    ["on a WAL", () => new FileWriteAheadPaymentStore(newWal())],
+    ["in memory", () => new InMemoryPaymentAttemptStore()],
+  ])("(E) safe_x402_request %s: the Oracle takes longer than the time limit: only its fee is spent, and the next call is paid", async (_n, make) => {
+    const limit = new AbortController();
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    let limits = 0;
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => (ms === 30_000 && ++limits === 1 ? limit.signal : realTimeout(ms)));
+    const w = world({ onOraclePaid: (n) => n === 1 && limit.abort(timedOut()) });
+    const attemptStore = make();
+    const recorded = vi.spyOn(attemptStore, "recordSignedInFlight");
+    const b = bridge(w, { attemptStore });
+    const cutOff = await safeRequest(b, "{}");
+    expect(limits).toBe(1);
+    expect(cutOff).toMatchObject({ isError: true, code: "ABORTED_BEFORE_SIGNING", targetSigned: false, signedUsdThisCall: 0.002, sessionSpentUsd: 0.002 });
+    expect(cutOff).not.toHaveProperty("doNotRetry");
+    expect(recorded.mock.calls.map(([r]) => r.targetUrl)).toEqual([`${FOUNDRY}/v1/oracle/x402-counterparty`]);
+    expect(await safeRequest(b, "{}")).toMatchObject({ isError: false, httpStatus: 200 });
+    expect(w.paid).toMatchObject({ target: 1, oracle: 2 });
+  });
+
+  it.each<[string, (signal: AbortSignal) => [string | Request, RequestInit?]]>([
+    ["init", (signal) => [TARGET, { ...post, signal }]],
+    ["a Request", (signal) => [new Request(TARGET, { ...post, signal })]],
+  ])("(E) SDK, the signal of %s: aborted during the Oracle's step: the payment adapter is not asked for the target", async (_n, args) => {
+    const c = new AbortController();
+    const w = world({ onOraclePaid: () => c.abort(timedOut()) });
+    const paymentAdapter = createBaseUsdcPaymentAdapter(KEY);
+    const signed = vi.spyOn(paymentAdapter, "createPaymentHeaders");
+    const store = new InMemoryPaymentAttemptStore();
+    await expect(sdk(w, store, { paymentAdapter })(...args(c.signal))).rejects.toMatchObject({ ...notPaid, targetUrl: TARGET });
+    expect(signed).toHaveBeenCalledTimes(1); // the Oracle's
+    expect(store.listUnresolved()).toEqual([]);
+  });
+
+  it("(E) aborted while an earlier payment is looked up on Base: not signed, and that result is kept", async () => {
+    const c = new AbortController();
+    const w = world();
+    const rawFetch: typeof w.rawFetch = async (input, init) => {
+      if (String(input).startsWith(RPC)) c.abort(timedOut());
+      return w.rawFetch(input, init);
+    };
+    const store = new FileWriteAheadPaymentStore(newWal());
+    const f = sdk(w, store, { rawFetch, paidProbeThresholdUsd: 999 });
+    const requestDigest = createHash("sha256").update(`POST\n${TARGET}\n{}`).digest("hex");
+    await store.recordSignedInFlight(rec("a", { requestDigest, validBefore: String(Math.floor(Date.now() / 1000) - 60) }));
+    await expect(f(TARGET, { ...post, signal: c.signal })).rejects.toMatchObject(notPaid);
+    expect((await store.walView()).records.map((r) => r.state)).toEqual(["RECONCILED_NOT_SETTLED"]);
+    expect((await f(TARGET, post)).ok).toBe(true);
+    expect(w.paid.target).toBe(1);
+  });
+
+  it("(E) aborted before the Oracle's fee is signed: that is not paid either", async () => {
+    const c = new AbortController();
+    const w = world({ onOracleUnpaid: () => c.abort(timedOut()) });
+    await expect(sdk(w, new InMemoryPaymentAttemptStore())(TARGET, { ...post, signal: c.signal })).rejects.toMatchObject(notPaid);
+    expect(w.paid).toMatchObject({ target: 0, oracle: 0 });
+  });
+
+  it("(E) failover: the next URL is not paid either", async () => {
+    const c = new AbortController();
+    const w = world({ onOraclePaid: () => c.abort(timedOut()) });
+    const safeFetch = sdk(w, new InMemoryPaymentAttemptStore());
+    const run = fetchWithSafeFailover({ safeFetch, candidates: [TARGET, `${TARGET}/2`], requestInit: { ...post, signal: c.signal }, foundryOrigin: FOUNDRY, rawFetch: w.rawFetch });
+    await expect(run).rejects.toThrow("All 2 candidate x402 endpoints failed");
+    expect(w.paid).toMatchObject({ target: 0, oracle: 1 });
   });
 });

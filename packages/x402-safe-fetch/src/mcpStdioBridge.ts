@@ -12,7 +12,7 @@ import { readArrival, runGuardedPaidSection, type ArrivalCopy } from "./paidSect
 import { WalLockError } from "./walLock.js";
 import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402OutcomeUnknownError } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
   FileWriteAheadPaymentStore,
   InMemoryPaymentAttemptStore,
@@ -954,6 +954,10 @@ export class FoundryLocalMcpBridge {
         {
           url: safeUrl.toString(),
           blockedOrFailed: true,
+          // 27 E: the time ran out before this URL was signed: it was not paid, and nothing is left undecided for it.
+          ...(err instanceof X402BlockedError && err.reasonCode === "ABORTED_BEFORE_SIGNING"
+            ? { code: err.reasonCode, targetSigned: false }
+            : {}),
           error: err instanceof Error ? err.message : String(err),
           signedUsdThisCall: Number(settledThisCallMicro) / 1e6,
           sessionSpentUsd: Number(this.sessionSpentMicro) / 1e6,

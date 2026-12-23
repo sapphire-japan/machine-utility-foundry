@@ -346,7 +346,9 @@ export type X402BlockReasonCode =
   | "ORACLE_VERDICT_DO_NOT_PAY"
   | "ORACLE_VERDICT_CAUTION"
   | "ORACLE_SIGNATURE_INVALID"
-  | "SPLIT_HORIZON_BAIT_AND_SWITCH";
+  | "SPLIT_HORIZON_BAIT_AND_SWITCH"
+  /** The call's own `signal` was aborted before this payment was signed: nothing was signed or recorded for it. */
+  | "ABORTED_BEFORE_SIGNING";
 
 export class X402BlockedError extends Error {
   public readonly reasonCode: X402BlockReasonCode;
