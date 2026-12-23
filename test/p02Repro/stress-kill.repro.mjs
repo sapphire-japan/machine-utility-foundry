@@ -27,6 +27,9 @@
 //     as settled (19 §4: RECONCILED_SETTLED counts only once 115 s old). copyMissing = 0: every payment's call
 //     reported its arrival copy (fail-closed). A call that
 //     arrived mid-send is one whose arrival copy held an attempt of its request in flight.
+//     26 A (build-23), checks 1, 1c, 5 and 6: the Oracle's fee (keys "o<k>") may be paid again once an earlier one is
+//     settled by its own answer, also by a call that ran together with it: such a pair is counted (oraclePaidAgain),
+//     not judged. One signed before that settlement was written is a double as before. Check 2 is unchanged.
 //  2. crash-retry doubles = 0: a payment of a key while an earlier payment of that key, whose process was
 //     killed and which settled on chain, was still unresolved in the WAL, or within 115 s of its
 //     reconciliation as RECONCILED_SETTLED (the CLI's cooldown is 120 s).
@@ -628,6 +631,21 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     const a = attemptOfNonce.get(p.nonce);
     return a ? settledP.get(a.id) : undefined;
   };
+  // 26 A: p2, an Oracle fee, was signed after p1, an earlier fee for the same URL, was written SETTLED_CONFIRMED. By the
+  // two processes' Date.now (20 ms of slack: they were up to 8.6 ms apart), and by hrtime: p2 reached the payee after
+  // that write began. A write whose report was lost with a kill: the time the record itself holds.
+  const oraclePairs = new Set();
+  const oracleMayPayAgain = (p1, p2) => {
+    if (p1.sub !== "oracle" || p2.sub !== "oracle") return false;
+    const [a1, a2] = [attemptOfNonce.get(p1.nonce), attemptOfNonce.get(p2.nonce)];
+    if (!a1 || !a2) return false;
+    const w = settledP.get(a1.id);
+    const r1 = walEnd.get(a1.id);
+    if ((w ?? r1)?.state !== "SETTLED_CONFIRMED") return false;
+    const ok = a2.createdAt >= (w ? w.writeStart : Date.parse(r1.updatedAtUtc)) - 20 && (!w || p2.recvAtP >= w.writeStartP);
+    if (ok) oraclePairs.add(`${p1.nonce} ${p2.nonce}`);
+    return ok;
+  };
   const arrivalMode = arrivalsReported > 0 ? "reported arrival (hrtime)" : "402 answer (no arrival reported by this build)";
   // The key of every attempt seen in the WAL (by its payment, else by its request's).
   const keyOfNonce = new Map([...seen.values()].map((s) => [s.nonce, st.settled.get(s.nonce)?.key ?? keyOfDigest.get(s.digest)]));
@@ -656,6 +674,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       const to = arr ? arr.readDone : u2?.atP; // when it is complete
       for (let i = 0; i < j; i++) {
         const p1 = pays[i];
+        if (oracleMayPayAgain(p1, p2)) continue;
         const a1 = attemptOfNonce.get(p1.nonce);
         const s1 = a1 ? settledP.get(a1.id) : undefined;
         if (!s1) {
@@ -686,7 +705,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
     for (let j = 1; j < pays.length; j++) {
       for (let i = 0; i < j; i++) {
         const [p1, p2] = [pays[i], pays[j]];
-        if (p1.nonce === p2.nonce) continue;
+        if (p1.nonce === p2.nonce || oracleMayPayAgain(p1, p2)) continue;
         const [a1, a2] = [arrivalOfPayment(p1), arrivalOfPayment(p2)];
         if (!a1?.ok || !a2?.ok) continue; // counted in noCopy
         copyCheck.pairs += 1;
@@ -749,7 +768,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       // 6: payments of calls that started (and read) before the first settle.
       const before = sorted.filter((p) => {
         const s = startOfPayment(p);
-        return p === sorted[0] || (s?.at !== undefined && standing(s, w1) === "before");
+        return p === sorted[0] || (s?.at !== undefined && standing(s, w1) === "before" && !oracleMayPayAgain(sorted[0], p));
       });
       sm.maxPaidBeforeFirstSettle = Math.max(sm.maxPaidBeforeFirstSettle, before.length);
       if (before.length > 1) sm.startGroupsOver1.push({ roundKey: rk, payments: before.map((p) => ({ proc: p.proc, nonce: p.nonce.slice(0, 12) })) });
@@ -760,7 +779,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
       const s2 = startOfPayment(p2);
       for (let i = 0; i < j; i++) {
         const p1 = sorted[i];
-        if (p1.nonce === p2.nonce) continue;
+        if (p1.nonce === p2.nonce || oracleMayPayAgain(p1, p2)) continue;
         const w = settleOfPayment(p1);
         if (!w || !s2 || s2.at === undefined) continue; // counted by check 1 / groupsNoSettleSeen / callsNoStart
         const where = standing(s2, w);
@@ -865,7 +884,7 @@ test(`P0-2 ${MODE}: ${PROCS} processes x ${KEYS} shared calls x ${ROUNDS} rounds
   const P = (s) => console.log(`P02STRESS ${s}`);
   P(`mode=${MODE} procs=${PROCS} keys=${KEYS} rounds=${ROUNDS} seed=${SEED} hold=${HOLD.join("-")}ms late=${LATE}@${LATE_MS.join("-")}ms kill=${KILL_RATE}@${KILL_MS.join("-")}ms preloadDelays=${DELAYS ? 1 : 0} trace=${TRACE ? 1 : 0} paths=${PATHS.join(",")} seconds=${summary.seconds}`);
   P(`calls=${counts.calls} payments=${st.paid.length} paid=${counts.paid} killed=${counts.killed} killRounds=${kills.length} processesKilled=${summary.processesKilled} outcomes=${JSON.stringify(counts)}`);
-  P(`by arrival copy (05zzk M1, check 1c, no clock): copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} pairs=${copyCheck.pairs} sawOtherSettled=${copyCheck.sawOtherSettled} paths=${PATHS.join(",")} paymentsBySub=${JSON.stringify(summary.paymentsBySub)}`);
+  P(`by arrival copy (05zzk M1, check 1c, no clock): copyDoubles=${copyCheck.doubles.length} copyMissing=${copyCheck.noCopy.length} pairs=${copyCheck.pairs} sawOtherSettled=${copyCheck.sawOtherSettled} oraclePaidAgain=${oraclePairs.size} paths=${PATHS.join(",")} paymentsBySub=${JSON.stringify(summary.paymentsBySub)}`);
   P(`by arrival (05r, check 1, hrtime since 05zzk M1): doubles=${doubles.length} ambiguous=${ambiguous.length} doubleCheckBy="${arrivalMode}" arrivalsReported=${arrivalsReported} arrivalsMidSend=${midSend} laterPaymentsOverLeftover=${byLeftover} laterPaymentsOverUnreportedSettle=${settledUnseen}`);
   // 05zzy: what a leftover of a round without a kill was (printed; check 3 judges the count).
   for (const [id, l] of [...leftovers].filter(([, x]) => !x.killRound && !x.ownAnswered).slice(0, 5)) {
