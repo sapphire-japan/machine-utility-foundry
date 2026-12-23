@@ -4,7 +4,7 @@
 
 Pre-settlement **x402** safety gate, parallel failover client, write-ahead payment log (crash-safe when written to a file, as `foundry-x402 mcp` does by default; `createSafeX402Fetch` keeps it in memory unless you pass a `FileWriteAheadPaymentStore` as `attemptStore`), and **local auto-paying MCP wallet bridge** (for Claude Desktop, Cursor, Windsurf, Cline) with locally verified Ed25519 verdicts and post-payment delivery reports to Foundry's reputation ledger.
 
-> **Security notice (0.4.7).** Use 0.4.7. 0.4.0 through 0.4.5 can sign the same paid call twice, and 0.4.3 through 0.4.6 can do so when several processes share one WAL file (from 0.4.4, every `foundry-x402 mcp` server of the same OS user shares one unless `FOUNDRY_WAL_PATH` is set). Stop every process that uses the WAL before you upgrade, pin the version in every client config (`npx -y foundry-x402@0.4.7 mcp`), and never run 0.4.6 and 0.4.7 on the same WAL. In the SDK, calls are protected only when made through one reused `createSafeX402Fetch` instance with a `paymentAdapter`, or across processes on one machine that share a `FileWriteAheadPaymentStore` file (what is signed once, and what is not: section 3b). Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade.
+> **Security notice (0.4.7).** Use 0.4.7. 0.4.0 through 0.4.6 can sign the same paid call twice when it is made several times at once, also within one process, and 0.4.3 through 0.4.6 can do so when several processes share one WAL file (from 0.4.4, every `foundry-x402 mcp` server of the same OS user shares one unless `FOUNDRY_WAL_PATH` is set). Stop every process that uses the WAL before you upgrade, pin the version in every client config (`npx -y foundry-x402@0.4.7 mcp`), and never run 0.4.6 and 0.4.7 on the same WAL. In the SDK, calls are protected only when made through one reused `createSafeX402Fetch` instance with a `paymentAdapter`, or across processes on one machine that share a `FileWriteAheadPaymentStore` file (what is signed once, and what is not: section 3b). Follow the upgrade steps in the security advisories (GHSA-xjg9-p6cc-v775, GHSA-c6hv-85jg-gw6g) before your next paid call. Do not downgrade.
 
 ## 1. Claude Desktop / Cursor Auto-Paying MCP Bridge (`v0.4.7`)
 
@@ -168,18 +168,25 @@ A line cut short by a single crash is not refused: the last line with no newline
 - Pass the `safeFetch` that `createSafeX402Fetch` returned, as it is. The failover takes the WAL's arrival copy once, at its start, through that function; a function that wraps it (`(url, init) => safeFetch(url, init)`) gets a copy per candidate instead, and two processes running the failover at once could then both pay the same fallback URL. Put logging or extra headers in `rawFetch` (or in the fetch you pass to `wrapFetchWithSafeX402`), not around `safeFetch`.
 - The Foundry Oracle's paid check is a paid call of its own, apart from the target. When it fails, the target URL was **not** signed: `safeFetch` throws `X402OutcomeUnknownError` with `stage: "oracle"`, `probedTargetUrl` (the target) and `targetUrl` (the Oracle); the failover result lists it as `oracleAttempt`; the MCP tool `safe_x402_request` answers `code: "ORACLE_STAGE_FAILED"`, `targetSigned: false`, `haltFailover`, and the Oracle call's record in `oracleStage`.
 - **Changed from `v0.4.6`:** when the Oracle's own call fails after its fee was signed (for example a 500), the failover goes on to the next URL (`v0.4.6` stopped). One task can therefore pay two different URLs: process A's Oracle check of URL 1 fails, A pays URL 2; later, once A's Oracle attempt is reconciled as not settled, process B may pay URL 1. Each URL is still paid once per call.
-- When the Oracle check was blocked by an attempt of the same call in another process, or by an Oracle attempt of an earlier call that is still undecided, `haltFailover` is `true` and the failover stops at that URL. It keeps stopping there until the undecided attempt is reconciled (`foundry_wallet_status` with `reconcile: true`). `safe_x402_request` then adds `retryAdvice`: check the payment state before calling again right away.
-- The Oracle's fee can be paid more than once for one target: once per failover candidate it checks, and again by a call that starts after an earlier Oracle check of the same target settled (the verdict is not shared between processes). The target itself is not paid twice for the same call.
+- When the Oracle check was blocked by another Oracle payment for the same URL that is still undecided, or that was found settled on Base within the last 120 seconds, `haltFailover` is `true` and the failover stops at that URL. It keeps stopping there until the undecided attempt is reconciled (`foundry_wallet_status` with `reconcile: true`). `safe_x402_request` then adds `retryAdvice`: check the payment state before calling again right away.
+- The Oracle's fee can be paid more than once for one target: once per failover candidate it checks, and again by another call that pays it after an earlier Oracle check of the same target settled, also when the two calls run at the same time (the verdict is not shared between processes). The target itself is not paid twice for the same call. A call that would already be refused (section 3b) is refused before the Oracle's fee is paid.
 
 ## 3b. What Is Signed Once, and What Is Not (`v0.4.7`)
 
-"The same call" means the same method, the same normalized URL and the same body text. Headers are not compared. Two JSON bodies with the same keys in another order are two calls. To buy the same thing twice at the same time on purpose, make the URL's query or the body different.
+"The same call" means the same method, the same normalized URL and the same body text. Headers are not compared. Two JSON bodies with the same keys in another order are two calls, except for Foundry's own paid MCP tools, where the order of the arguments' keys does not matter. To buy the same thing twice at the same time on purpose, add a value to the URL's query (for example `&n=2`). A different body also makes it another call, but while the first call's Oracle fee is still undecided the second is refused: the Oracle's check is per URL, not per body.
 
 **What `v0.4.7` does**
 
-- **`safe_x402_request` and Foundry's paid MCP tools:** while the clients use the same WAL file, a call is not signed again without a check as long as an earlier payment of the same call has no completely read answer. The check looks on Base. If the payment settled, the call is refused, and so is every same call that starts within 120 seconds after that was found; the earlier answer coming in late does not end this wait.
+- **`safe_x402_request` and Foundry's paid MCP tools:** while the clients use the same WAL file, or within one process also without a file, a call is not signed again without a check until the answer to an earlier payment of the same call has been handed over: all of it, or as much as the tool can hand over (see the size limit below). The check looks on Base. If the payment settled, the call is refused, and so is every same call that starts within 120 seconds after that was found; the earlier answer coming in late does not end this wait.
 - **Calls that overlap:** the same call made several times at once is signed once, between processes that share one WAL file, or within one reused `createSafeX402Fetch` instance (unless you turned its record off with `attemptStore: false`).
 - **Redirects:** a request signed through `paymentAdapter` is never sent on to a redirect target by itself.
+
+**This holds as long as**
+
+- the attempt record is on (not `attemptStore: false`);
+- a store of your own keeps a `RECONCILED_SETTLED` record's state and time when `SETTLED_CONFIRMED` is written later, as the two stores of this package do. If it does not, the 120-second wait can end early;
+- `retainSettledMs` of `InMemoryPaymentAttemptStore` is not set below 120,000 (the default is 600,000);
+- this computer's clock is not set forward: the 120 seconds are measured with it.
 
 **What it does not do**
 
@@ -188,11 +195,12 @@ A line cut short by a single crash is not refused: the last line with no newline
 - **A call that starts more than 120 seconds after the payment was found settled** is a new call and pays again, even if you still wait for the first answer.
 - **A call that was refused, made again after the first payment has finished,** is a new call and pays again.
 - **Different WAL files** (another `FOUNDRY_WAL_PATH`, another OS user, `'off'`, or another machine) do not see each other's payments.
-- **An answer longer than 131,072 bytes** is cut by `safe_x402_request` (`truncated: true`). It counts as read: calling again pays again and is cut at the same place.
-- **An answer that takes longer than 30 seconds** is cut off by `safe_x402_request` (`timedOut: true`, `doNotRetry: true`). The payment may have settled. Calling again after the wait pays again and is cut off again.
+- **An answer longer than 131,072 bytes** is cut by `safe_x402_request` (`truncated: true`). What it can hand over has been handed over, so calling again pays again and is cut at the same place.
+- **30 seconds** is the limit of `safe_x402_request` for its requests to the URL, from the first unpaid one to the end of the answer. When it cuts a call whose payment to the URL was already signed, the answer carries `timedOut: true` and `doNotRetry: true`: the payment may have settled, and calling again after the wait pays again and is cut off again. When nothing was signed for the URL yet, those two fields are not there.
+- **The Oracle's requests** have no time limit of their own, and the 30 seconds do not stop them. While one never ends, its call waits, and that process keeps a small record in memory for every other call that settles meanwhile.
+- **Two calls of one URL with different bodies at the same time:** while the first one's Oracle fee is undecided, the second is refused (as in `v0.4.6`). Once it is settled, the second pays the Oracle's fee again and goes on.
 - **The Foundry Oracle, `route-plan` and `recommend`** ($0.005 to $0.015 a call) are recorded at the headers of their answer, as in the SDK. If the body is cut, the next call pays that fee again.
-- **A store of your own** must keep a `RECONCILED_SETTLED` record's state and time when `SETTLED_CONFIRMED` is written later, as the two stores of this package do. If it does not, the 120-second wait can end early.
-- **`maxPriceUsd` of `fetchWithSafeFailover`** only filters the search by `need`. It does not limit the URLs you pass in `candidates`. Set `maxAcceptableUsd` in `createSafeX402Fetch`: it limits every USDC payment.
+- **`maxPriceUsd` of `fetchWithSafeFailover`** only filters the search by `need`. It does not limit the URLs you pass in `candidates`, and the price a URL then asks for is not compared with it. Set `maxAcceptableUsd` in `createSafeX402Fetch`: it limits every payment in USDC on Base. Payments in another asset, off unless you allow them, are limited by `maxAcceptableNonBaseAtomic`.
 
 ## 4. Wrapping an Existing `paidFetch`
 
