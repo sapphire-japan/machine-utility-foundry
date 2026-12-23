@@ -560,3 +560,85 @@ describe("build-24 E: a call whose own signal is aborted signs nothing any more"
     expect(w.paid).toMatchObject({ target: 0, oracle: 1 });
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------
+// build-26 (relay 36, 8; relay 35a, 1-2). A store without a payment lock: the look right before signing (build-24 D)
+// reads what pass 1 saw in flight, too. Up to build-25 no test saw that for the Oracle's fee: with the line that
+// remembers it removed (`seenInFlight.add`), every test of "build-23 A" still passed. The guard alone, as above.
+describe("build-23 A, on a store without a payment lock (build-26): the Oracle's fee after a payment seen in flight", { timeout: 30_000 }, () => {
+  const paysAgainOnceSettled = true;
+  const turns = async (n: number) => {
+    for (let i = 0; i < n; i += 1) await null;
+  };
+
+  it("(A) the built-in in-memory store: the fee is never signed once a payment this call saw in flight is numbered settled", async () => {
+    const outcomes = new Set<string>();
+    // The earlier payment's 2xx answer is taken in `n` turns of the microtask queue after this call asked the chain:
+    // before the second look at the store, between that look and the signing, and after the signing.
+    for (let n = 0; n <= 80; n += 1) {
+      const digestMutex = createKeyedMutex();
+      const store = new InMemoryPaymentAttemptStore();
+      store.recordSignedInFlight(rec("a"));
+      let settled = false;
+      let signedAfterSettled = false;
+      // As safeFetch does for a 2xx answer: numbered settled, then the store is told, with no await in between.
+      const settle = () => {
+        settled = true;
+        noteSettled(digestMutex, D, rec("a", { state: "SETTLED_CONFIRMED" }));
+        store.updateAttemptState("a", { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() });
+      };
+      const arrival = await readArrival(store, digestMutex);
+      try {
+        const out = await guard(store, [], {
+          digestMutex,
+          arrival,
+          paysAgainOnceSettled,
+          reconcile: async () => {
+            void turns(n).then(settle);
+            return notSettled();
+          },
+          signAndRecord: async () => {
+            signedAfterSettled = settled;
+            return "signed";
+          },
+        });
+        expect(signedAfterSettled, `settled ${n} turns after the chain was asked`).toBe(false);
+        outcomes.add(out === "signed" ? "signed" : out.kind);
+      } finally {
+        endCall(arrival.call);
+      }
+    }
+    // The turns reach both sides of the signing: refused (as settled together; as unresolved when it settled between
+    // this call's two reads of the store, as in 0.4.6), and signed before it settled.
+    expect([...outcomes].sort()).toEqual(["settledTogether", "signed", "unresolved"]);
+  });
+
+  it("(A) a store of one's own that answers late: settled while the store is told what the chain said: the fee is refused", async () => {
+    const digestMutex = createKeyedMutex();
+    const { inner, store } = lateStore({ beforeUpdate: () => noteSettled(digestMutex, D, rec("a", { state: "SETTLED_CONFIRMED" })) });
+    inner.recordSignedInFlight(rec("a"));
+    const arrival = await readArrival(store, digestMutex);
+    try {
+      expect(await guard(store, [], { digestMutex, arrival, paysAgainOnceSettled, reconcile: notSettled })).toMatchObject({ kind: "settledTogether" });
+    } finally {
+      endCall(arrival.call);
+    }
+  });
+
+  it("(A) as 26 A wants it: a fee that settled, and that this call did not see in flight, does not refuse this call's fee", async () => {
+    const digestMutex = createKeyedMutex();
+    const store = new InMemoryPaymentAttemptStore();
+    const arrival = await readArrival(store, digestMutex);
+    try {
+      // Another call's fee, signed and settled after this call started; this call never saw it in flight.
+      store.recordSignedInFlight(rec("a"));
+      store.updateAttemptState("a", { state: "SETTLED_CONFIRMED", updatedAtUtc: iso() });
+      noteSettled(digestMutex, D, rec("a", { state: "SETTLED_CONFIRMED" }));
+      expect(await guard(store, [], { digestMutex, arrival, paysAgainOnceSettled })).toBe("signed");
+      // The target itself is refused in the same place (the promise of section 3b).
+      expect(await guard(store, [], { digestMutex, arrival })).toMatchObject({ kind: "settledTogether" });
+    } finally {
+      endCall(arrival.call);
+    }
+  });
+});

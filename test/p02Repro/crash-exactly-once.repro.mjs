@@ -325,7 +325,12 @@ for (const at of ["f1a", "f1b"]) {
     // The other call is refused: as having run together with the paid one, or because it found that call's new
     // attempt in flight (not proven unsettled: the same "wait for the reconciliation" rule).
     assert.ok(afterOut.every((o) => o === "paid" || o === "unresolved" || REFUSED_AFTER_SETTLE.has(o)), `an unexpected answer: ${JSON.stringify(afterOut)}`);
-    assert.deepEqual(states, ["RECONCILED_NOT_SETTLED", "SETTLED_CONFIRMED"], "the killed call's record did not end RECONCILED_NOT_SETTLED");
+    // build-26 (relay 36, 7): the paid call's record ends SETTLED_CONFIRMED; or RECONCILED_SETTLED, and that only when
+    // the other call answered "reconciledSettled": it found that payment settled on chain before the paid call's own
+    // answer was recorded, and since build-22 a late SETTLED_CONFIRMED no longer changes that state (walStore.ts,
+    // keepReconciledSettled). Up to build-25 this line asked for SETTLED_CONFIRMED alone, and failed in such a run.
+    const paidRecordEnds = states.includes("RECONCILED_SETTLED") && afterOut.includes("reconciledSettled") ? "RECONCILED_SETTLED" : "SETTLED_CONFIRMED";
+    assert.deepEqual(states, ["RECONCILED_NOT_SETTLED", paidRecordEnds], "the killed call's record did not end RECONCILED_NOT_SETTLED, or the paid call's record did not end as its payment was found");
   });
 }
 

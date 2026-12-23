@@ -3,6 +3,12 @@
  * fetch or the MCP bridge is made, before anything is asked, signed or recorded, unless
  * `allowCustomAttemptStore: true` is passed and the store has `listUnresolved` and `findRecentReconciledSettled`.
  * The paying path is as it was in build-24.
+ * build-26 (relay 36, 1 to 5), at the end of this file: what the review of build-25 found in the gate.
+ *  1  only `undefined`, `null` and `false` are "no store"; `""`, `0` and `NaN` are refused
+ *  2  the MCP bridge looks at its store once, when it is made, and passes no flag of its own to its fetch
+ *  3  a name of the class or of the store's interface on the store itself, also as a getter, is seen; no getter is run
+ *  4  a store of another copy of the package: the refusal says that the package is loaded twice
+ *  5  `PaymentAttemptStore` asks for `listUnresolved` and `findRecentReconciledSettled` (a test of the type: tsc)
  * No network: the payee and the chain are the `world` below. The Oracle's check is skipped in every call.
  */
 import { mkdtempSync } from "node:fs";
@@ -300,6 +306,222 @@ describe("build-25: the stores of relay 32 (holes 1, 4 and 5) are refused at eve
     // The flag does not let holes 1 and 5 through either: the function is missing.
     for (const attemptStore of [hole1, hole5]) {
       expect(refusal(() => entry(world(), { attemptStore, allowCustomAttemptStore: true }))).toMatchObject(REFUSED);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// build-26 (relay 36): what the review of build-25 found in the gate. The paying path is not touched.
+const BUILT_IN: Array<[string, () => PaymentAttemptStore, { prototype: object }]> = [
+  ["InMemoryPaymentAttemptStore", () => new InMemoryPaymentAttemptStore(), InMemoryPaymentAttemptStore],
+  ["FileWriteAheadPaymentStore", () => new FileWriteAheadPaymentStore(newWal()), FileWriteAheadPaymentStore],
+];
+/** Every name of `PaymentAttemptStore`, as attemptStoreGate.ts lists them. */
+const STORE_NAMES = [
+  "withPaymentLock",
+  "recordSignedInFlight",
+  "updateAttemptState",
+  "listUnresolved",
+  "findRecentReconciledSettled",
+  "patchIfUnchanged",
+  "listAttemptsOfRequest",
+  "walView",
+  "isPaymentLockHeld",
+];
+const twice = async (call: () => Promise<boolean>) => (await Promise.all([call(), call()].map((c) => c.catch(() => false)))).filter(Boolean).length;
+
+describe.each(ENTRIES)("build-26, %s: the gate after the review of build-25", { timeout: 30_000 }, (name, entry) => {
+  // 1: `if (!store) return` let every falsy value through as "no store".
+  it.each<[string, unknown]>([['""', ""], ["0", 0], ["NaN", Number.NaN], ["0n", 0n]])(
+    "(1) attemptStore: %s is not 'no store': refused, with or without the flag, and nothing is asked",
+    (_shown, value) => {
+      for (const flag of [undefined, true]) {
+        const w = world();
+        expect(refusal(() => entry(w, { attemptStore: value, allowCustomAttemptStore: flag }))).toMatchObject(REFUSED);
+        expect(w.seen.asked).toBe(0);
+      }
+    },
+  );
+
+  it("(1) undefined, null and false are 'no store', each as it was at this entry", async () => {
+    const isBridge = name === "new FoundryLocalMcpBridge";
+    // The same call at once, twice: paid once where a record is kept, twice where none is.
+    const paid: Array<[unknown, number]> = [
+      [undefined, name === "wrapFetchWithSafeX402" ? 2 : 1], // createSafeX402Fetch and the bridge: an in-memory store
+      [null, isBridge ? 1 : 2], // the SDK: no record; the bridge: its default in-memory store
+      [false, 2], // no record
+    ];
+    for (const [value, expected] of paid) {
+      for (const flag of [undefined, true]) {
+        const w = world();
+        expect(await twice(entry(w, { attemptStore: value, allowCustomAttemptStore: flag })), String(value)).toBe(expected);
+        expect(w.seen.paid, String(value)).toBe(expected);
+      }
+    }
+  });
+
+  // 3: the look compared what the store shows; a getter on the store itself that answers with the class's own
+  // function was run and taken as the class's function.
+  it.each(BUILT_IN)("(3) %s with a name of its class or of the interface on the object itself, also as a getter: a store of your own; no getter is run", (_n, make, Class) => {
+    const ofClass = (fn: string): unknown => Object.getOwnPropertyDescriptor(Class.prototype, fn)?.value;
+    // Both kinds of name: those of the interface, and the functions only the class has (`getAll`, `prune`, ...).
+    const onlyOfClass = Object.getOwnPropertyNames(Class.prototype).filter(
+      (n) => n !== "constructor" && typeof ofClass(n) === "function" && !STORE_NAMES.includes(n),
+    );
+    expect(onlyOfClass.length).toBeGreaterThan(0);
+    for (const fn of [...STORE_NAMES, ...onlyOfClass]) {
+      let ran = 0;
+      const withGetter = make();
+      // Answers as the class does now (also for a name the class does not have: undefined); it can answer otherwise later.
+      Object.defineProperty(withGetter, fn, { configurable: true, get: () => ((ran += 1), ofClass(fn)) });
+      expect(refusal(() => entry(world(), { attemptStore: withGetter })), `getter ${fn}`).toMatchObject(REFUSED);
+      expect(ran, `getter ${fn}`).toBe(0);
+
+      const withValue = make();
+      Object.defineProperty(withValue, fn, { configurable: true, writable: true, value: ofClass(fn) });
+      expect(refusal(() => entry(world(), { attemptStore: withValue })), `value ${fn}`).toMatchObject(REFUSED);
+    }
+  });
+
+  it.each(BUILT_IN)("(3) %s as the package makes it has none of these names as its own, also after a paid call", async (_n, make, Class) => {
+    const looked = new Set([...Object.getOwnPropertyNames(Class.prototype), ...STORE_NAMES]);
+    const store = make();
+    const own = () => [...Object.getOwnPropertyNames(store), ...Object.getOwnPropertySymbols(store).map(String)].filter((k) => looked.has(k));
+    expect(own()).toEqual([]);
+    const w = world();
+    expect(await entry(w, { attemptStore: store })()).toBe(true);
+    expect(own()).toEqual([]);
+    // A second fetch or bridge on the store that was used is made as the first was.
+    expect(refusal(() => entry(w, { attemptStore: store }))).toBeUndefined();
+  });
+
+  // 4: a store made by another copy of the package has a class of the same name, and is not this copy's class.
+  it("(4) a class with a built-in class's name that is not this copy's class: the refusal says the package is loaded twice", () => {
+    // A class whose name is `className` (a class written under that name here would be renamed by the test's
+    // compiler, since it hides the import; so the name is set).
+    const classNamed = (className: string, Base?: new () => object) => {
+      const made = Base
+        ? class extends Base {}
+        : class {
+            recordSignedInFlight() {}
+            updateAttemptState() {}
+            listUnresolved() { return []; }
+            findRecentReconciledSettled() { return null; }
+          };
+      Object.defineProperty(made, "name", { value: className });
+      return made;
+    };
+    for (const className of ["InMemoryPaymentAttemptStore", "FileWriteAheadPaymentStore"]) {
+      const OfAnotherCopy = classNamed(className);
+      expect(OfAnotherCopy.name).toBe(className);
+      const err = refusal(() => entry(world(), { attemptStore: new OfAnotherCopy() })) as Error;
+      expect(err).toMatchObject(REFUSED);
+      expect(err.message).toContain(`named ${className}`);
+      expect(err.message).toContain("loaded twice");
+      expect(err.message).toContain("Do not pass allowCustomAttemptStore for that");
+    }
+
+    // Not said of any other store of one's own: another name, a subclass of this copy's class (whatever its name),
+    // a built-in store that was changed, a Proxy around one.
+    const SubclassOfThisCopy = classNamed("InMemoryPaymentAttemptStore", InMemoryPaymentAttemptStore);
+    expect(SubclassOfThisCopy.name).toBe("InMemoryPaymentAttemptStore");
+    const subclassOfThisCopy = new SubclassOfThisCopy();
+    const changed = new InMemoryPaymentAttemptStore() as PaymentAttemptStore;
+    changed.listUnresolved = () => [];
+    const proxied = new Proxy(new InMemoryPaymentAttemptStore(), { get: (t, k) => (k === "walView" ? async () => null : Reflect.get(t, k)) });
+    for (const store of [ownStore().store, subclassOfThisCopy, changed, proxied, fileWrapper(newWal())]) {
+      const err = refusal(() => entry(world(), { attemptStore: store })) as Error;
+      expect(err).toMatchObject(REFUSED);
+      expect(err.message).not.toContain("loaded twice");
+    }
+  });
+});
+
+describe("build-26: a store of another copy of the package, loaded a second time", () => {
+  it("(4) the classes of a second copy of walStore are not this copy's: refused, and the refusal says so", async () => {
+    // The same source loaded once more, as a second install of the package would be.
+    const again = "../packages/x402-safe-fetch/src/walStore.js?secondCopy";
+    const copy = (await import(/* @vite-ignore */ again)) as typeof import("../packages/x402-safe-fetch/src/walStore.js");
+    expect(copy.InMemoryPaymentAttemptStore).not.toBe(InMemoryPaymentAttemptStore);
+    for (const store of [new copy.InMemoryPaymentAttemptStore(), new copy.FileWriteAheadPaymentStore(newWal())]) {
+      const w = world();
+      const err = refusal(() => createSafeX402Fetch(sdkOptions(w, { attemptStore: store }))) as Error;
+      expect(err).toMatchObject(REFUSED);
+      expect(err.message).toContain("loaded twice");
+      expect(w.seen.asked).toBe(0);
+    }
+  });
+});
+
+// 2: the bridge looked at its store when it was made, and then again each time it made a fetch for a request, with
+// a flag of its own: a built-in store changed in between was refused in words about a flag the caller never passed.
+describe("build-26: the MCP bridge looks at its store once, when it is made", { timeout: 30_000 }, () => {
+  const bridgeEntry = ENTRIES.find(([n]) => n === "new FoundryLocalMcpBridge")![1];
+
+  it.each<["listUnresolved" | "findRecentReconciledSettled"]>([["listUnresolved"], ["findRecentReconciledSettled"]])(
+    "(2) a built-in store that loses %s after the bridge was made is not looked at again: no refusal, no word of a flag",
+    async (fn) => {
+      const w = world();
+      const store = new InMemoryPaymentAttemptStore();
+      const bridge = new FoundryLocalMcpBridge({
+        foundryOrigin: FOUNDRY,
+        privateKeyHex: KEY,
+        rpcUrls: [RPC],
+        rawFetch: w.rawFetch,
+        dnsLookup: async () => ["93.184.216.34"],
+        attemptStore: store,
+      });
+      // Changed afterwards; README 3a: a store you change afterwards is not looked at again.
+      (store as unknown as Record<string, unknown>)[fn] = undefined;
+      const params = { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: "{}", skipOracleForMicroUsdBelow: 0.05 } };
+      const answer = (await bridge.handleRpcMessage({ jsonrpc: "2.0", id: 7, method: "tools/call", params })) as any;
+      const text = JSON.stringify(answer);
+      expect(text).not.toContain("allowCustomAttemptStore");
+      expect(text).not.toContain("ATTEMPT_STORE_NOT_BUILT_IN");
+      expect(answer.result.isError).not.toBe(true);
+      expect(w.seen.paid).toBe(1);
+    },
+  );
+
+  it("(2) a store of one's own that the bridge took with the flag is used by every request, though the bridge passes no flag on", async () => {
+    const w = world();
+    const { store, inner } = ownStore();
+    const call = bridgeEntry(w, { attemptStore: store, allowCustomAttemptStore: true });
+    expect([await call(), await call()]).toEqual([true, true]); // one after the other: two calls, two payments
+    expect(w.seen.paid).toBe(2);
+    expect(inner.getAll().map((r) => r.state)).toEqual(["SETTLED_CONFIRMED", "SETTLED_CONFIRMED"]);
+  });
+
+  it("(2) the options of a fetch the caller makes carry no mark: the store is looked at each time one is made", () => {
+    const w = world();
+    const options = sdkOptions(w, { attemptStore: ownStore().store, allowCustomAttemptStore: true });
+    expect(refusal(() => createSafeX402Fetch(options))).toBeUndefined();
+    (options as StoreOptions).allowCustomAttemptStore = false;
+    expect(refusal(() => createSafeX402Fetch(options))).toMatchObject(REFUSED);
+    expect(refusal(() => wrapFetchWithSafeX402(w.rawFetch, options))).toMatchObject(REFUSED);
+  });
+});
+
+// 5: the type. Up to build-25 the two functions were optional in `PaymentAttemptStore`, so TypeScript let through a
+// store that the gate then refused. The two `@ts-expect-error` lines are what tests the type: with a `?` back in
+// types.ts, tsc reports that line as an unused directive (`npm run typecheck`; vitest does not check types).
+describe.each(ENTRIES)("build-26, %s: the type asks for the two functions the gate asks for", (_name, entry) => {
+  it("(5) a store without listUnresolved or without findRecentReconciledSettled is not a PaymentAttemptStore, and is refused with the same code", () => {
+    const two = { recordSignedInFlight: () => {}, updateAttemptState: () => {} };
+    const all: PaymentAttemptStore = { ...two, listUnresolved: () => [], findRecentReconciledSettled: () => null };
+    // @ts-expect-error build-26: listUnresolved is required
+    const noList: PaymentAttemptStore = { ...two, findRecentReconciledSettled: () => null };
+    // @ts-expect-error build-26: findRecentReconciledSettled is required
+    const noFind: PaymentAttemptStore = { ...two, listUnresolved: () => [] };
+
+    expect(refusal(() => entry(world(), { attemptStore: all, allowCustomAttemptStore: true }))).toBeUndefined();
+    // One code, with or without the flag; which function is missing is in the message only.
+    for (const [attemptStore, missing, there] of [[noList, "listUnresolved", "findRecentReconciledSettled"], [noFind, "findRecentReconciledSettled", "listUnresolved"]] as const) {
+      const withFlag = refusal(() => entry(world(), { attemptStore, allowCustomAttemptStore: true })) as X402AttemptStoreError;
+      expect(withFlag).toMatchObject(REFUSED);
+      expect(withFlag.message).toContain(`has no function ${missing}:`);
+      expect(withFlag.message).not.toContain(`has no function ${there}`);
+      expect(refusal(() => entry(world(), { attemptStore }))).toMatchObject(REFUSED);
     }
   });
 });
