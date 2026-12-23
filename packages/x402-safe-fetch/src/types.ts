@@ -280,8 +280,18 @@ export interface SafeX402FetchOptions {
    * socket I/O and tracks `OUTCOME_UNKNOWN` / `SETTLED_CONFIRMED` / `RECONCILED_*` state transitions.
    * Note: `createSafeX402Fetch` enables `new InMemoryPaymentAttemptStore()` by default when omitted;
    * pass `new FileWriteAheadPaymentStore(path)` to persist across process crashes/restarts, or `false` to disable.
+   * Anything that is not one of these two built-in stores themselves (a store of your own, a subclass, an object
+   * around a built-in store, a built-in store with a function replaced or added) is refused when the fetch is made
+   * (`X402AttemptStoreError`), unless `allowCustomAttemptStore` is `true`. The store is looked at once, then.
    */
   attemptStore?: PaymentAttemptStore | false;
+  /**
+   * `true` lets a store of your own through as `attemptStore` (default: refused when the fetch is made). The store
+   * must have `listUnresolved` and `findRecentReconciledSettled`, or it is refused all the same. With a store of
+   * your own, the SDK does not promise that the same call made several times at once is paid only once (README 3b).
+   * It changes nothing for the two built-in stores, for `attemptStore: false`, or when no store is passed.
+   */
+  allowCustomAttemptStore?: boolean;
   /** Custom Base Mainnet JSON-RPC URLs used for automatic `OUTCOME_UNKNOWN` L2 reconciliation */
   rpcUrls?: string[];
   /** Maximum acceptable Base L2 `latest` block age in seconds during RPC reconciliation (default: `120`) */
@@ -372,6 +382,21 @@ export class X402BlockedError extends Error {
   }
 }
 
+/**
+ * Thrown when a fetch or the MCP bridge is made (`createSafeX402Fetch`, `wrapFetchWithSafeX402`,
+ * `new FoundryLocalMcpBridge`), before any request, signature or record (build-25): `attemptStore` is not one of
+ * the two built-in stores themselves, and either `allowCustomAttemptStore: true` was not passed, or the store has
+ * no `listUnresolved` or no `findRecentReconciledSettled` (the message names which).
+ */
+export class X402AttemptStoreError extends Error {
+  public readonly code = "ATTEMPT_STORE_NOT_BUILT_IN" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "X402AttemptStoreError";
+  }
+}
+
 export type PaymentAttemptState =
   | "SIGNED_IN_FLIGHT"
   | "SETTLED_CONFIRMED"
@@ -412,6 +437,11 @@ export interface PaymentLock {
   assertHeld(): Promise<void>;
 }
 
+/**
+ * What the two built-in stores are. An object of your own with this shape is refused as `attemptStore` unless
+ * `allowCustomAttemptStore: true` is passed, and then it must also have `listUnresolved` and
+ * `findRecentReconciledSettled` (optional below, as before, for the type's sake).
+ */
 export interface PaymentAttemptStore {
   /**
    * Optional: runs `fn` while holding a lock shared by every process that uses the same store
@@ -457,8 +487,10 @@ export interface PaymentAttemptStore {
    * before its unpaid request, and again inside the lock. A compaction keeps every record added since the
    * compaction before it, so if at most one compaction ran in between, nothing added after the call arrived
    * was dropped; if more ran, the call is refused without signing.
-   * Required for a store that has `withPaymentLock` (a wrapper must pass it through): without it, paid calls are
-   * refused before signing (`WAL_STORE_WITHOUT_VIEW`, 05ze decision 1). Free calls are not affected.
+   * Required for a store that has `withPaymentLock`: without it, paid calls are refused before signing
+   * (`WAL_STORE_WITHOUT_VIEW`, 05ze decision 1). Free calls are not affected. Only a store of your own, let through
+   * with `allowCustomAttemptStore`, can lack it; having it does not make the promise of the built-in stores hold
+   * for that store (build-25).
    */
   walView?(): Promise<PaymentWalView>;
   /**

@@ -3,6 +3,7 @@ export {
   LEGACY_FOUNDRY_ORIGINS,
   OFFICIAL_BASE_USDC,
   OFFICIAL_POLYGON_JPYC,
+  X402AttemptStoreError,
   X402BlockedError,
   X402OutcomeUnknownError,
   type BaseUsdcReconciliationResult,

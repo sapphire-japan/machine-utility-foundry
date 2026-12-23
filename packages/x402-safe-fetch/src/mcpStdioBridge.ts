@@ -1,3 +1,4 @@
+import { assertAttemptStoreAllowed } from "./attemptStoreGate.js";
 import { endCall, noteSettled } from "./callLedger.js";
 import { canonicalizeJson, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
@@ -53,8 +54,14 @@ export interface LocalMcpBridgeOptions {
   settledRetryCooldownMs?: number;
   /** Optional custom DNS resolver override for deterministic DNS-rebinding tests */
   dnsLookup?: (hostname: string) => Promise<string[]>;
-  /** Optional write-ahead payment store (`SIGNED_IN_FLIGHT` -> `OUTCOME_UNKNOWN`; pass `false` to disable) */
+  /**
+   * Optional write-ahead payment store (`SIGNED_IN_FLIGHT` -> `OUTCOME_UNKNOWN`; pass `false` to disable). Anything
+   * that is not one of the two built-in stores themselves is refused when the bridge is made
+   * (`X402AttemptStoreError`), unless `allowCustomAttemptStore` is `true`.
+   */
   attemptStore?: PaymentAttemptStore | false;
+  /** `true` lets a store of your own through as `attemptStore`; see `SafeX402FetchOptions.allowCustomAttemptStore` */
+  allowCustomAttemptStore?: boolean;
   /** Optional local JSONL WAL file path (creates `FileWriteAheadPaymentStore` with fsync) */
   walFilePath?: string;
 }
@@ -439,6 +446,8 @@ export class FoundryLocalMcpBridge {
   private cachedRemoteTools: Array<Record<string, unknown>> | null = null;
 
   constructor(options?: LocalMcpBridgeOptions) {
+    // build-25: a store that is not built in is refused here, when the bridge is made, before anything else.
+    assertAttemptStoreAllowed(options?.attemptStore, options?.allowCustomAttemptStore);
     this.foundryOrigin = (options?.foundryOrigin || DEFAULT_FOUNDRY_ORIGIN).replace(/\/+$/, "");
     this.trustedFoundryOrigins = options?.trustedFoundryOrigins;
     this.rawFetch = options?.rawFetch ?? globalThis.fetch.bind(globalThis);
@@ -767,6 +776,9 @@ export class FoundryLocalMcpBridge {
       trustedFoundryOrigins: this.trustedFoundryOrigins,
       paymentAdapter: meteredAdapter,
       attemptStore: this.attemptStore ?? false,
+      // build-25: the store was checked once, when the bridge was made (the constructor). The fetch made here for
+      // one request does not check its class again; this passes no store that the constructor refused.
+      allowCustomAttemptStore: true,
       digestMutex: this.digestMutex,
       rpcUrls: this.rpcUrls,
       maxBlockAgeSec: this.maxBlockAgeSec,

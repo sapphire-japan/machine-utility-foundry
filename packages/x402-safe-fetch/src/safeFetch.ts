@@ -1,3 +1,4 @@
+import { assertAttemptStoreAllowed } from "./attemptStoreGate.js";
 import { endCall, noteSettled } from "./callLedger.js";
 import { JwksVerdictVerifier, sha256Hex } from "./crypto.js";
 import { recordSdkDiagnostic } from "./diagnostics.js";
@@ -521,6 +522,9 @@ export function wrapFetchWithSafeX402(
   const foundryOriginNorm = new URL(foundryOrigin).origin.toLowerCase();
   const policy = options?.policy ?? "block-do-not-pay";
   const attemptStore = options?.attemptStore === false ? undefined : options?.attemptStore;
+  // build-25: a store that is not built in is refused here, when the fetch is made (`createSafeX402Fetch` comes
+  // through here too), unless `allowCustomAttemptStore: true` and it has the two functions.
+  assertAttemptStoreAllowed(attemptStore, options?.allowCustomAttemptStore);
   // 05zzk §5: an arrival copy for this fetch's first call, given only inside the package (the MCP bridge's
   // safe_x402_request; `createSafeX402FetchWithArrival`), never by an option or a field of init.
   let presetArrival: ArrivalCopy | undefined = options ? presetArrivals.get(options) : undefined;
