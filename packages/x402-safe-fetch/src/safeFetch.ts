@@ -10,6 +10,7 @@ import type {
   FetchLike,
   ParsedX402Challenge,
   PaymentAttemptRecord,
+  PaymentLock,
   PaymentWalView,
   RecommendX402Result,
   RoutePlanResult,
@@ -580,19 +581,23 @@ export function wrapFetchWithSafeX402(
     onFeedbackResult: options?.telemetry?.onFeedbackResult,
   };
 
-  const executeSignedSettlement = async (params: {
+  interface GuardedCall {
     url: string;
-    buildInit: (extraHeaders?: Record<string, string>) => RequestInit;
     challengeRes: Response;
-    parsedChallenge: ParsedX402Challenge;
     method: string;
     body: BodyInit | null | undefined;
     /** What the WAL held when this call started, before its unpaid request (05z K3; `readArrival`; 05zzk §2). */
     arrival: ArrivalCopy;
-    /** The caller writes SETTLED_CONFIRMED itself, after it has read the answer's body (23 §3). */
-    callerRecordsSettled?: boolean;
-  }): Promise<Response> => {
-    const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
+    /** This is the Oracle's own fee (26 A; `paysAgainOnceSettled`). */
+    paysAgainOnceSettled?: boolean;
+  }
+
+  /** The guards of one paid call, and `signAndRecord` inside them. Throws the call's refusal; the 402 body is closed. */
+  const runGuards = async <T>(
+    params: GuardedCall & { requestDigest: string; lookOnly?: boolean },
+    signAndRecord: (lock: PaymentLock | null) => Promise<T>,
+  ): Promise<T> => {
+    const { requestDigest } = params;
 
     // [cooldown check -> listUnresolved / reconcile -> sign -> recordSignedInFlight], serialized per requestDigest
     // in this process AND, with a file WAL, across every process sharing it (P0-2: the WAL payment lock),
@@ -602,11 +607,13 @@ export function wrapFetchWithSafeX402(
         recordSdkDiagnostic("challenge_body_cancel_failed", cancelErr);
       });
     // 05r J9: the 402 body is closed on every way out, also when the section throws (lock refused, orphan pause).
-    const { paymentHeaders, attemptId, inFlightRecord } = await runGuardedPaidSection({
+    const result = await runGuardedPaidSection<T>({
       store: attemptStore,
       digestMutex,
       requestDigest,
       arrival: params.arrival,
+      paysAgainOnceSettled: params.paysAgainOnceSettled,
+      lookOnly: params.lookOnly,
       // [A] Reflexive-retry cooldown guard after an OUTCOME_UNKNOWN attempt was reconciled as SETTLED on-chain:
       // prevents an LLM/caller from immediately re-paying when the prior call already settled but lost its response.
       settledRetryCooldownMs,
@@ -668,7 +675,27 @@ export function wrapFetchWithSafeX402(
           message: `Blocked duplicate retry for ${params.url}: unresolved signed attempt ${block.record.attemptId} (nonce=${String(block.record.nonce ?? "unknown")}) exists in WAL`,
         });
       }),
-      signAndRecord: async (lock) => {
+      signAndRecord,
+    }).catch(async (sectionErr: unknown) => {
+      await cancelChallenge();
+      throw sectionErr;
+    });
+    if (!params.lookOnly) await cancelChallenge();
+    return result;
+  };
+
+  const executeSignedSettlement = async (
+    params: GuardedCall & {
+      buildInit: (extraHeaders?: Record<string, string>) => RequestInit;
+      parsedChallenge: ParsedX402Challenge;
+      /** The caller writes SETTLED_CONFIRMED itself, after it has read the answer's body (23 §3). */
+      callerRecordsSettled?: boolean;
+    },
+  ): Promise<Response> => {
+    const requestDigest = await computeRequestDigest(params.method, params.url, params.body);
+    const { paymentHeaders, attemptId, inFlightRecord } = await runGuards(
+      { ...params, requestDigest },
+      async (lock) => {
         let signedHeaders: Record<string, string> | null = null;
         if (options?.paymentAdapter) {
           signedHeaders = await options.paymentAdapter.createPaymentHeaders(
@@ -712,11 +739,7 @@ export function wrapFetchWithSafeX402(
           inFlightRecord: nextInFlightRecord,
         };
       },
-    }).catch(async (sectionErr: unknown) => {
-      await cancelChallenge();
-      throw sectionErr;
-    });
-    await cancelChallenge();
+    );
 
     let res: Response;
     try {
@@ -854,6 +877,7 @@ export function wrapFetchWithSafeX402(
         method: "POST",
         body: bodyText,
         arrival: oracleArrival,
+        paysAgainOnceSettled: true,
         buildInit: (payHeaders) => ({
           method: "POST",
           headers: {
@@ -1073,6 +1097,20 @@ export function wrapFetchWithSafeX402(
       verdictResult === null && willCallPaidOracleIfCleared;
 
     if (shouldCallPaidOracle) {
+      // 26 B: a call that would be refused now is refused here, before the Oracle's fee is paid for it. This look
+      // never allows a payment: the target's own guards run in full below, whatever it found.
+      await runGuards(
+        {
+          url: prepared.url,
+          challengeRes,
+          method: methodUpper,
+          body: baseInit.body,
+          arrival,
+          requestDigest: await computeRequestDigest(methodUpper, prepared.url, baseInit.body),
+          lookOnly: true,
+        },
+        async () => null,
+      );
       const reqMethod: "GET" | "POST" =
         (unpaidInit.method ?? "GET").toUpperCase() === "GET" ? "GET" : "POST";
       // The target's 402 body is closed if the Oracle's call throws (review of 05z: its arrival read may refuse).
@@ -1081,8 +1119,8 @@ export function wrapFetchWithSafeX402(
         // 05zzp P6: a refusal or unknown outcome of the Oracle's own paid call is returned apart from the target's
         // settlement: the target was not signed. Its record stays the Oracle call's (never the target's).
         // A block by another attempt of the same Oracle call (another process running the same step, or an earlier
-        // call whose Oracle attempt is still unresolved) keeps failover from going on (haltFailover): another process
-        // may be paying this target now. Only the Oracle call's own
+        // call) that is unresolved or was found settled on chain (26 A: not one simply settled) keeps failover from
+        // going on (haltFailover): another process may be paying this target now. Only the Oracle call's own
         // failure (its request dropped, or a non-2xx after its fee was signed) lets failover try the next URL.
         if (oracleErr instanceof X402OutcomeUnknownError && oracleErr.stage === "target") {
           throw new X402OutcomeUnknownError({

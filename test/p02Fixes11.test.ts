@@ -584,12 +584,14 @@ describe("P0-2 05zzp P6: the Oracle stage is reported apart from the target's se
     expect(sends[TARGET] ?? 0).toBe(0);
   });
 
-  it("(P6) safe_x402_request: the Oracle's call settled by another process while this one waited: not SETTLED_CONFIRMED / doNotRetry for the target; the Oracle's record given apart", async () => {
+  it("(P6) safe_x402_request: the Oracle's call, seen in flight in another process, settled while this one reconciled it: not SETTLED_CONFIRMED / doNotRetry for the target; the Oracle's record given apart", async () => {
     const wal = newWal("p6-bridge");
     const counter = { sends: 0, oracleSends: 0 };
     const bAtOracle = deferred();
-    const aDone = deferred();
-    const bridgeOn = (onOracleUnpaid?: () => Promise<void>) =>
+    const aSent = deferred();
+    const aMayAnswer = deferred();
+    let callA: Promise<unknown> | undefined;
+    const bridgeOn = (who: "a" | "b") =>
       new FoundryLocalMcpBridge({
         privateKeyHex: THROWAWAY_KEY,
         foundryOrigin: FOUNDRY,
@@ -598,14 +600,23 @@ describe("P0-2 05zzp P6: the Oracle stage is reported apart from the target's se
         dnsLookup: async () => ["93.184.216.34"],
         rawFetch: async (input, init) => {
           const u = String(input);
-          if (u.startsWith(RPC)) throw new Error("no RPC in this test");
+          if (u.startsWith(RPC)) {
+            aMayAnswer.resolve(); // B looks at the chain for A's Oracle payment: A's answer comes just now
+            await callA;
+            throw new Error("no RPC in this test");
+          }
           const paid = new Headers(init?.headers).has("PAYMENT-SIGNATURE");
           if (u.includes("/v1/oracle/x402-counterparty")) {
             if (!paid) {
-              await onOracleUnpaid?.();
+              if (who === "b") {
+                bAtOracle.resolve();
+                await aSent.promise;
+              }
               return challenge();
             }
             counter.oracleSends += 1;
+            aSent.resolve();
+            await aMayAnswer.promise;
             return Response.json({ verdict: "SAFE_TO_PAY" }); // settled; its signature never checks out here
           }
           if (!paid) return challenge();
@@ -620,16 +631,9 @@ describe("P0-2 05zzp P6: the Oracle stage is reported apart from the target's se
         method: "tools/call",
         params: { name: "safe_x402_request", arguments: { url: TARGET, method: "POST", body: { q: 9 }, skipOracleForMicroUsdBelow: 0 } },
       }) as Promise<{ result: { isError?: boolean; structuredContent: Record<string, unknown> } }>;
-    const b = bridgeOn(async () => {
-      bAtOracle.resolve();
-      await aDone.promise;
-    });
-    const a = bridgeOn();
-    const callB = callSafe(b);
+    const callB = callSafe(bridgeOn("b"));
     await bAtOracle.promise;
-    await callSafe(a); // pays the Oracle's call (settled), then its verdict does not verify: the target is not paid
-    expect(counter.oracleSends).toBe(1);
-    aDone.resolve();
+    callA = callSafe(bridgeOn("a")); // pays the Oracle's call; then its verdict does not verify: the target is not paid
     const res = await callB;
     const sc = res.result.structuredContent;
     expect(res.result.isError).toBe(true);

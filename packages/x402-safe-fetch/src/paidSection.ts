@@ -34,6 +34,17 @@ export interface GuardedPaidSectionParams<T> {
    * the call at the section's entry, before the digest mutex.
    */
   arrival: ArrivalCopy;
+  /**
+   * 26 A, the Oracle's own fee only: an attempt of the same call that ran together with this one and is
+   * SETTLED_CONFIRMED does not refuse it (as in 0.4.6): two calls of one URL with different bodies share the Oracle's
+   * call, and each needs its verdict. One this call itself saw in flight, or a RECONCILED_SETTLED, still does.
+   */
+  paysAgainOnceSettled?: boolean;
+  /**
+   * 26 B: a look ahead, before the Oracle's fee is paid for a call that would be refused. `signAndRecord` signs
+   * nothing, and a record proven not settled is left as it is, so the real section proves it again itself.
+   */
+  lookOnly?: boolean;
   /** The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). */
   localCooldownGet(nowMs: number): PaymentAttemptRecord | null;
   localCooldownSet(record: PaymentAttemptRecord): void;
@@ -289,6 +300,10 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     }
     return { byId: ofRequest(await store!.listAttemptsOfRequest!(p.requestDigest)), compaction: undefined };
   };
+  /** The attempts this call saw in flight in pass 1. */
+  const seenInFlight = new Set<string>();
+  const refusedAsSettled = (r: PaymentAttemptRecord) =>
+    isSettled(r) && !(p.paysAgainOnceSettled && r.state === "SETTLED_CONFIRMED" && !seenInFlight.has(r.attemptId));
   const ranTogether = async (): Promise<PaidSectionBlock | null> => {
     if (!arrival) return null;
     const now = await readNow();
@@ -307,10 +322,10 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       if (!isUnresolved(then)) continue;
       const cur = now.byId.get(id);
       if (!cur) return { kind: "settledTogether", record: then, gone: true };
-      if (isSettled(cur)) return { kind: "settledTogether", record: cur };
+      if (refusedAsSettled(cur)) return { kind: "settledTogether", record: cur };
     }
     for (const [id, cur] of now.byId) {
-      if (!arrival.byId.has(id) && isSettled(cur)) return { kind: "settledTogether", record: cur };
+      if (!arrival.byId.has(id) && refusedAsSettled(cur)) return { kind: "settledTogether", record: cur };
     }
     // 05z K2: a compaction keeps every record added since the compaction before it. One compaction since this
     // call arrived dropped nothing added after it arrived; more than one may have. Then whether the same call
@@ -337,7 +352,7 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     if (together) return together;
     if (store && !store.withPaymentLock) {
       const settled = settledSince(p.arrival.call, p.requestDigest); // 23 §4
-      if (settled) return { kind: "settledTogether", record: settled };
+      if (settled && refusedAsSettled(settled)) return { kind: "settledTogether", record: settled };
     }
     if (p.settledRetryCooldownMs <= 0) return null;
     // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
@@ -368,6 +383,7 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     if ("block" in first) return p.onBlocked(first.block);
     if ("done" in first) return first.done;
 
+    for (const r of first.matching) seenInFlight.add(r.attemptId);
     // 05z K1: the records seen in flight in pass 1 were in flight while this call waited: if one of them is
     // settled or gone by pass 2, it ran together with this call.
     if (arrival) for (const r of first.matching) if (!arrival.byId.has(r.attemptId)) arrival.byId.set(r.attemptId, r);
@@ -406,10 +422,12 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
           notWritten ??= o.dup; // someone else changed it meanwhile: never overwrite
           continue;
         }
-        await store!.updateAttemptState(o.dup.attemptId, {
-          state: o.status === "settled" ? "RECONCILED_SETTLED" : "RECONCILED_NOT_SETTLED",
-          updatedAtUtc: reconIso,
-        });
+        if (o.status === "settled" || !p.lookOnly) {
+          await store!.updateAttemptState(o.dup.attemptId, {
+            state: o.status === "settled" ? "RECONCILED_SETTLED" : "RECONCILED_NOT_SETTLED",
+            updatedAtUtc: reconIso,
+          });
+        }
         byId.delete(o.dup.attemptId);
       }
       const settled = outcomes.find((o) => o.status === "settled");

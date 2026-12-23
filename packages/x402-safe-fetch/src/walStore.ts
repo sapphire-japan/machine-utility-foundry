@@ -97,7 +97,10 @@ function keepReconciledSettled(cur: PaymentAttemptRecord | undefined, patch: Att
 export interface InMemoryAttemptStoreOptions {
   /** Maximum retained entries before pruning terminal resolved records (default: 500). */
   maxEntries?: number;
-  /** Retention window in ms for RECONCILED_SETTLED cooldown records during pruning (default: 600_000). */
+  /**
+   * Retention window in ms for RECONCILED_SETTLED cooldown records during pruning (default: 600_000). Keep it at least
+   * as long as `settledRetryCooldownMs` (default 120_000): a record dropped earlier ends that wait early.
+   */
   retainSettledMs?: number;
 }
 
