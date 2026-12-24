@@ -769,9 +769,12 @@ export function wrapFetchWithSafeX402(
         });
       } else {
         const paidInit = params.buildInit();
+        // 0.4.8 (P0-3 B): paidFetch signs, so it is never asked to "follow" either. Up to 0.4.7 this was
+        // `paidInit.redirect ?? "manual"`, which handed on the "follow" of a Request object or of the caller's init.
+        // This is all the SDK can do here: what paidFetch does with the mode it is asked for is not visible to it.
         res = await paidFetch(params.url, {
           ...paidInit,
-          redirect: paidInit.redirect ?? "manual",
+          redirect: signedRedirect(paidInit.redirect),
         });
       }
     } catch (err) {

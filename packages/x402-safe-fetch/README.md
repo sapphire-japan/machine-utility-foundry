@@ -218,6 +218,8 @@ With one of the two built-in stores (`FileWriteAheadPaymentStore`, also between 
 
 > **Note:** used directly like this, wrapFetchWithSafeX402 keeps no attempt record and does not serialize identical calls, so identical calls made at the same time can both be signed. For paid calls, use one reused createSafeX402Fetch instance with a paymentAdapter.
 
+> **Redirects:** `wrapFetchWithSafeX402` asks your `paidFetch` for `redirect: "manual"` (or `"error"` if you asked for it), also when you pass a `Request` object or `redirect: "follow"`. It cannot see inside `paidFetch`: if `paidFetch` does not pass `init.redirect` on to every request it sends, a signed request can follow a redirect to a host that was not checked.
+
 ```ts
 import { wrapFetchWithSafeX402, type FetchLike } from "foundry-x402";
 
