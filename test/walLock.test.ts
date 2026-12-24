@@ -362,7 +362,7 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     }
   }, 30_000);
 
-  it("(d) PID reuse: a live unrelated process with the ticket's pid is recognised as not the holder", async () => {
+  it("(d) PID reuse: a live unrelated process with the ticket's pid is recognised as not the holder (Linux, macOS); on Windows the ticket is kept until that process ends", async () => {
     const id = await realIdentity();
     const sleeper = spawn(process.execPath, ["-e", "setTimeout(()=>{},60000)"], { stdio: "ignore" });
     children.push(sleeper);
@@ -374,13 +374,45 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     if (process.platform === "linux") reuse.startTicks = "1";
     if (process.platform === "darwin") reuse.lstart = "Thu Jan 1 00:00:00 1970";
     writeTicket(wal, 5, reuse);
-    expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 6 });
+    if (IS_WIN) {
+      // 0.4.8 (P0-3 A), changed on purpose. Up to 0.4.7 this ticket was taken (gen 6): the pid exists, the pipe the
+      // ticket names answers ENOENT, and that was read as "the holder is dead, the pid is someone else's now". But
+      // the pipe of a holder that is alive and answering gives ENOENT too at times (measured on an ordinary Windows
+      // PC with 64 probes at once, where 0.4.7 was seen to take a living holder's lock; reported from a sandbox from
+      // the fifth probe on). On Windows nothing else in the ticket tells the two apart, so a pid that exists is never
+      // called dead: nothing is signed, and a person follows "Lock recovery". What is given up: this case no longer
+      // frees itself while the process that now has the pid lives. It does once that process ends.
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    } else {
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 6 });
+    }
 
     // Without the per-OS evidence field the same ticket stays "unknown": not taken over.
     const wal2 = newWal("pidreuse-noevidence");
     await b.run({ op: "paths", wals: [wal2] });
     writeTicket(wal2, 5, { ...reuse, pipe: undefined, startTicks: undefined, lstart: undefined });
     expect(await b.run({ op: "lock", wal: wal2, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+
+    if (IS_WIN) {
+      // 0.4.8 (P0-3 A): the same holds for such a ticket one below a released top: a holder that died (g-5), was
+      // passed over while its pid was gone (g-6, released since), and whose pid another process got afterwards.
+      // Up to 0.4.7 g-5 read as "dead" (ENOENT); now it cannot be checked, so this call is refused as well.
+      const wal3 = newWal("pidreuse-below-top");
+      await b.run({ op: "paths", wals: [wal3] });
+      const over = "f".repeat(32);
+      writeTicket(wal3, 5, reuse);
+      writeTicket(wal3, 6, { ...id, pid: await deadPid(), instanceId: over, pipe: `\\\\.\\pipe\\foundry-x402-${over}` });
+      writeFileSync(join(lockDirOf(wal3), `g-6.${over}.rel`), "");
+      expect(await b.run({ op: "lock", wal: wal3, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+
+      // Both free themselves once the process that has the pid ends (the pid is gone).
+      await new Promise<void>((res) => {
+        sleeper.once("exit", () => res());
+        sleeper.kill("SIGKILL");
+      });
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: 6 });
+      expect(await b.run({ op: "lock", wal: wal3, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: 7 });
+    }
   });
 
   it("(e2) a release marker written by another instance does not release the live holder's ticket", async () => {
@@ -675,14 +707,18 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     expect((await a.run({ op: "workerHoldTerminate", wal })).ok).toBe(true);
     const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
     if (IS_WIN) {
-      // The worker owned its liveness pipe; terminate() closed it, and a terminated worker runs no code.
-      expect(r.ok).toBe(true);
+      // 0.4.8 (P0-3 A), changed on purpose. The worker owned its liveness pipe and terminate() closed it, so the
+      // probe answers ENOENT. Up to 0.4.7 that alone meant "dead" and the lock was taken here (r.ok was true). The
+      // pid in the ticket is the worker's process, and it is alive: a pid that exists is never called dead on
+      // Windows any more (a living holder's pipe answers ENOENT too at times), so this waits for the process to end,
+      // as on Linux and macOS.
+      expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
     } else {
       // Linux/macOS: same pid and start time as the live process, so it is "alive" until the process ends.
       expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
-      await a.kill();
-      expect((await b.run({ op: "lock", wal, diskWaitMs: 5000 })).ok).toBe(true);
     }
+    await a.kill();
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 5000 })).ok).toBe(true);
   }, 30_000);
 
   it.runIf(IS_WIN)("(j5) Windows: the ticket names a pipe that is listening while the holder lives", async () => {

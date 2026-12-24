@@ -450,7 +450,7 @@ describe("P0-2 03-design 8 (missing per 05x 4-4) and 05z K9", { timeout: 30_000 
       const base = { ...id, pid: process.pid, instanceId: holderId };
       const variants: Record<string, string> = {
         decoyListening: decoyName, // without the check: "connected" -> alive
-        nobodyListening: `\\\\.\\pipe\\p02d8-nowhere-${"c3".repeat(16)}`, // without the check: ENOENT -> "dead" -> taken
+        nobodyListening: `\\\\.\\pipe\\p02d8-nowhere-${"c3".repeat(16)}`, // without the check: ENOENT -> "dead" -> taken (up to 0.4.7; from 0.4.8 ENOENT ends the same way, so only the decoy tells)
       };
       for (const [name, pipe] of Object.entries(variants)) {
         const wal = newWal(`k9pipe-${name}`);
@@ -462,11 +462,28 @@ describe("P0-2 03-design 8 (missing per 05x 4-4) and 05z K9", { timeout: 30_000 
       }
       expect(decoyConnections).toBe(0);
 
-      // Sanity: the instance's own pipe name with nobody listening IS judged (ENOENT -> dead) and taken.
+      // Sanity: the instance's own pipe name IS judged, that is, connected to: with someone listening under it the
+      // holder reads as alive (WAL_LOCK_BUSY, not "unverifiable"), and the listener saw the connection.
+      // 0.4.8 (P0-3 A), changed on purpose. Up to 0.4.7 this check had nobody listening and the ticket was taken
+      // (ENOENT -> "dead", gen 8). A pid that exists is never called dead on Windows any more, so "nobody listening"
+      // now ends like the variants above (WAL_LOCK_HOLDER_UNVERIFIABLE) and would not show that the name was judged.
+      const ownName = `\\\\.\\pipe\\foundry-x402-${holderId}`;
+      let ownConnections = 0;
+      const own = createServer((s) => {
+        ownConnections += 1;
+        s.destroy();
+      });
+      servers.push(own);
+      await new Promise<void>((res, rej) => {
+        own.once("error", rej);
+        own.listen(ownName, () => res());
+      });
       const wal = newWal("k9pipe-own-name");
       await b.run({ op: "paths", wals: [wal] });
-      writeTicket(wal, 7, { ...base, pipe: `\\\\.\\pipe\\foundry-x402-${holderId}` });
-      expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 8 });
+      writeTicket(wal, 7, { ...base, pipe: ownName });
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+      expect(ownConnections).toBeGreaterThan(0);
+      expect(ticketNames(wal)).toEqual(["g-7"]);
     },
   );
 

@@ -413,7 +413,8 @@ function ensureWindowsPipe(mods: Mods): Promise<string | undefined> {
       if (!listening) {
         resolve(undefined);
       } else {
-        // Never close a pipe that has been written into a ticket: a missing pipe means "dead".
+        // Never close a pipe that has been written into a ticket: to a waiter of 0.4.7 a missing pipe means
+        // "dead"; from 0.4.8 on it means "cannot be checked" while this process lives.
         recordSdkDiagnostic("wal_lock_pipe_error", err);
       }
     });
@@ -647,7 +648,14 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
     // \\server\pipe\..., never another name): anything else is not a ticket this SDK can judge.
     if (t.pipe !== pipeNameOf(t.instanceId)) return "unverifiable";
     const r = await probeWindowsPipe(mods, t.pipe);
-    if (r === "enoent") return "dead";
+    // 0.4.8 (P0-3 A): the pid exists (checked above), so ENOENT from the pipe is no proof that the holder died. The
+    // pipe of a holder that is alive and answering gives ENOENT too at times (measured on an ordinary Windows PC
+    // with 64 probes at once; reported from a sandbox from the fifth probe on), and 0.4.7, which said "dead" here,
+    // was seen to take a living holder's lock. Nothing in a Windows ticket tells this apart from a dead holder
+    // whose pid another process has now, so the ticket is never passed over: WAL_LOCK_HOLDER_UNVERIFIABLE when
+    // every probe of the wait ended like this (README, "Lock recovery"), WAL_LOCK_BUSY otherwise. A holder whose
+    // pid is gone is still "dead" (ESRCH above), so the case frees itself once no process has that pid.
+    if (r === "enoent") return "unverifiable";
     if (r === "connected") return "alive";
     return "unknown";
   }
