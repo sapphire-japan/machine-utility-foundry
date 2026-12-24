@@ -654,7 +654,10 @@ async function judgeHolder(mods: Mods, t: WalLockTicket): Promise<Verdict> {
     // was seen to take a living holder's lock. Nothing in a Windows ticket tells this apart from a dead holder
     // whose pid another process has now, so the ticket is never passed over: WAL_LOCK_HOLDER_UNVERIFIABLE when
     // every probe of the wait ended like this (README, "Lock recovery"), WAL_LOCK_BUSY otherwise. A holder whose
-    // pid is gone is still "dead" (ESRCH above), so the case frees itself once no process has that pid.
+    // pid is gone is still "dead" (ESRCH above), so the case frees itself once no process has that pid, as long as
+    // samePlace() above still holds. It no longer holds for a ticket written before the wall clock was set by more
+    // than WIN_BOOT_TOLERANCE_SEC (seconds are rounded, so up to a second more): such a ticket is never passed over,
+    // on top or below a released one (liveYounger), and a person clears the lock (tests (c4), (c5)).
     if (r === "enoent") return "unverifiable";
     if (r === "connected") return "alive";
     return "unknown";

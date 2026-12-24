@@ -10,6 +10,12 @@
  *
  * RED on 0.4.7 (42ef51c): the tests marked RED fail until the lock stops reading that answer as proof of death.
  * The control tests pass on 0.4.7 and must keep passing after the fix.
+ *
+ * 0.4.8 (build-30): the judge answers "unverifiable" for ENOENT while the pid exists. The RED tests name the code
+ * that follows from it (they allowed two codes before the fix was chosen). The second group below (build-30b) says,
+ * answer by answer, what the waiter is told while the holder's pid exists: only ENOENT on every probe of the wait is
+ * "cannot be checked"; another error, no answer within the probe's 1 s, or any mix is WAL_LOCK_BUSY. In no case is
+ * the lock taken.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -101,8 +107,11 @@ function startLock(c: Child, op: Record<string, unknown>) {
   return { id, done, held: () => c.held(id) };
 }
 
-/** A waiting process whose probe of another process's pipe gets `answer` ("" = the real connect). */
-function startWaiter(answer: "ENOENT" | "", log: string) {
+/**
+ * A waiting process whose probes of another process's pipe get `answer` ("" = the real connect; a list with commas
+ * gives the n-th probe the n-th answer and repeats the last one: see the preload).
+ */
+function startWaiter(answer: string, log: string) {
   return startChild({
     execArgv: ["--import", pathToFileURL(PIPE_ANSWER).href],
     env: { P03_PIPE_ANSWER: answer, P03_PIPE_LOG: log },
@@ -182,11 +191,16 @@ describe.runIf(IS_WIN)("P0-3 A: Windows, a living holder whose pipe probe answer
 
     const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
 
-    // What the waiter's probe was given: ENOENT for the holder's pipe.
-    expect(probesIn(log).some((p) => p.pipe === ticket.pipe && p.answer === "ENOENT")).toBe(true);
+    // What the waiter's probes were given: ENOENT for the holder's pipe, every time.
+    const given = probesIn(log).filter((p) => p.pipe === ticket.pipe).map((p) => p.answer);
+    expect(given.length).toBeGreaterThan(0);
+    expect(new Set(given)).toEqual(new Set(["ENOENT"]));
     // The promise: a living holder is never passed over. 0.4.7 gives { ok: true, gen: h.gen + 1 } here.
     expect({ ok: r.ok, gen: r.gen ?? null }, `the waiter took the lock of a living holder (the holder has gen ${h.gen})`).toEqual({ ok: false, gen: null });
-    expect(["WAL_LOCK_BUSY", "WAL_LOCK_HOLDER_UNVERIFIABLE"]).toContain(r.code);
+    // 0.4.8: every probe of the wait ended in ENOENT, so the one answer is "cannot be checked" (never "try again",
+    // which would hide a dead holder whose pid another process has, and never the lock).
+    expect(r.code).toBe("WAL_LOCK_HOLDER_UNVERIFIABLE");
+    expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
     a.release(hold.id);
     // 0.4.7: stillHeld is false (the holder finds, at its end, that it lost the lock while it was inside).
     expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
@@ -217,7 +231,7 @@ describe.runIf(IS_WIN)("P0-3 A: Windows, a living holder whose pipe probe answer
     // What the waiter's probe was given: ENOENT for the holder's pipe (so this test did put its answer in the way).
     expect(probesIn(log).some((p) => p.pipe === ticket.pipe && p.answer === "ENOENT")).toBe(true);
     expect(insideAtOnce, "processes inside the lock at the same time").toHaveLength(1);
-    expect(first).toMatchObject({ what: "answered", ok: false });
+    expect(first).toMatchObject({ what: "answered", ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
     expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
   });
 
@@ -237,4 +251,79 @@ describe.runIf(IS_WIN)("P0-3 A: Windows, a living holder whose pipe probe answer
     const r = await b.run({ op: "lock", wal, diskWaitMs: 5000 });
     expect(r).toMatchObject({ ok: true, gen: h.gen + 1 });
   });
+});
+
+/**
+ * 0.4.8 (build-30b). The holder is alive and holds the lock; only what the waiter's probes of its pipe are given
+ * changes. `answers` is the preload's list (the last one repeats). `given` is what must be in the preload's log for
+ * the holder's pipe, so each test shows that its answers were really in the way.
+ *
+ * Why these are here: with the judge changed to "connected is alive, anything else cannot be checked", the tests of
+ * build-30 all passed. "Cannot be checked" tells a person to follow the lock recovery steps; a pipe that is busy, or
+ * that this process may not open, is no reason for that.
+ */
+describe.runIf(IS_WIN)("P0-3 A: Windows, what the waiter is told for each answer of a living holder's pipe", { timeout: 30_000 }, () => {
+  const cases: { name: string; answers: string; code: string; given: string[] }[] = [
+    {
+      name: "another error than ENOENT on every probe (EACCES)",
+      answers: "EACCES",
+      code: "WAL_LOCK_BUSY",
+      given: ["EACCES"],
+    },
+    {
+      name: "no answer within the probe's 1 s on every probe (the pipe is busy)",
+      answers: "NOANSWER",
+      code: "WAL_LOCK_BUSY",
+      given: ["NOANSWER"],
+    },
+    {
+      // A restricted sandbox answers like this from its fifth connect on; one probe of the real pipe is enough here.
+      name: "the real pipe first, then ENOENT for good (as in a restricted sandbox)",
+      answers: "real,ENOENT",
+      code: "WAL_LOCK_BUSY",
+      given: ["ENOENT", "real"],
+    },
+    {
+      name: "ENOENT first, the real pipe later",
+      answers: "ENOENT,ENOENT,real",
+      code: "WAL_LOCK_BUSY",
+      given: ["ENOENT", "real"],
+    },
+    {
+      name: "ENOENT first, then no answer",
+      answers: "ENOENT,NOANSWER",
+      code: "WAL_LOCK_BUSY",
+      given: ["ENOENT", "NOANSWER"],
+    },
+    {
+      name: "ENOENT first, then another error",
+      answers: "ENOENT,EACCES",
+      code: "WAL_LOCK_BUSY",
+      given: ["EACCES", "ENOENT"],
+    },
+  ];
+  for (const c of cases) {
+    it(`${c.name}: ${c.code}, and the holder keeps the lock`, async () => {
+      const wal = newWal("answers");
+      const log = join(dirname(wal), "probes.jsonl");
+      const a = await startChild();
+      const b = await startWaiter(c.answers, log);
+      const hold = startLock(a, { wal, waitRelease: true });
+      const h = await hold.held();
+      const ticket = readTicket(wal, h.gen);
+      expect(() => process.kill(ticket.pid, 0)).not.toThrow(); // the holder's pid exists
+
+      // 2 s: room for the probes each list needs (three at most), also on a busy PC. "real" is a probe let through
+      // to the holder's real pipe: whether it connected is not checked, and the code is the same either way.
+      const r = await b.run({ op: "lock", wal, diskWaitMs: 2000 });
+
+      const given = probesIn(log).filter((p) => p.pipe === ticket.pipe).map((p) => p.answer);
+      expect([...new Set(given)].sort()).toEqual(c.given);
+      expect({ ok: r.ok, gen: r.gen ?? null }).toEqual({ ok: false, gen: null });
+      expect(r.code).toBe(c.code);
+      expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
+      a.release(hold.id);
+      expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+    });
+  }
 });

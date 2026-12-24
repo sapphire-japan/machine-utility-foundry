@@ -34,6 +34,7 @@ const STALE = join(HERE, "walLock", "stale-view-preload.mjs");
 const FLAKY_READBACK = join(HERE, "walLock", "flaky-readback-preload.mjs");
 const FAKE_LINUX = join(HERE, "walLock", "fake-linux-preload.mjs");
 const CLOCK_BACK = join(HERE, "walLock", "clock-back-preload.mjs");
+const PIPE_ANSWER = join(HERE, "p03Lock", "pipe-answer-preload.mjs");
 const IS_WIN = process.platform === "win32";
 
 let BUILD = "";
@@ -344,6 +345,85 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     writeTicket(wal, 3, { ...id, pid: await deadPid(), instanceId: "b".repeat(32) });
     expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 4 });
   });
+
+  // 0.4.8 (build-30b). On Windows "the same place" is the machine and its boot time, and the boot time is the wall
+  // clock minus the uptime: once the wall clock has been set by more than a few seconds, a ticket written before that
+  // reads as "from another place", and that is asked BEFORE the pid. So a ticket of a holder that died is then never
+  // passed over, although no process has its pid any more. This is why the README does not say that such a refusal
+  // always ends once the pid is gone. (Linux and macOS do not use the wall clock for this.)
+  it.runIf(IS_WIN)("(c4) Windows: the wall clock is set after a holder died holding the lock: its ticket is not passed over although its pid is gone; a person clears it", async () => {
+    const flag = join(dirname(newWal("clock-flag")), "clock-back.flag");
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(CLOCK_BACK).href], env: { P02_CLOCK_BACK_FLAG: flag } });
+
+    // With the clock as it was, B passes over a dead holder (the pid is gone: ESRCH).
+    const wal0 = newWal("clock-before");
+    const a0 = await startChild();
+    const h0 = await startLock(a0, { wal: wal0, waitRelease: true }).held();
+    await a0.kill();
+    expect(await b.run({ op: "lock", wal: wal0, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: h0.gen + 1 });
+
+    // Another holder dies holding its lock; then B's wall clock goes back 10 minutes (the preload: from 100 ms after
+    // B's first reading of the clock once the flag file exists).
+    const wal = newWal("clock-after");
+    const a = await startChild();
+    const h = await startLock(a, { wal, waitRelease: true }).held();
+    await a.kill();
+    expect(() => process.kill(a.pid, 0)).toThrow(); // no process has that pid
+    writeFileSync(flag, "");
+    expect((await b.run({ op: "lock", wal: newWal("clock-arm"), diskWaitMs: 0 })).ok).toBe(true);
+    await sleep(300);
+
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 600 });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
+    rmSync(lockDirOf(wal), { recursive: true, force: true }); // the person's recovery step
+    expect((await b.run({ op: "lock", wal, diskWaitMs: 300 })).ok).toBe(true);
+  }, 60_000);
+
+  // 0.4.8 (P0-3 A, build-30b). The same reason reaches a lock that its holder RELEASED: the ticket of a holder that
+  // died before stays one below the top until the lock has been taken twice more, and a ticket below a released one
+  // is judged like any other (liveYounger). With the clock as it was it is "dead" and skipped; after the clock was
+  // set it reads as "from another place" and holds everyone back. This is why the README says that the refusal
+  // "usually" ends once the holder releases the lock.
+  it.runIf(IS_WIN)("(c5) Windows: the wall clock is set while the ticket of a holder that died is below the top: the lock stays refused after its living holder released it; a person clears it", async () => {
+    const flag = join(dirname(newWal("clock-flag")), "clock-back.flag");
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(CLOCK_BACK).href], env: { P02_CLOCK_BACK_FLAG: flag } });
+    /** X dies holding the lock (its pid is gone), then a living A takes it over X's ticket and holds it. */
+    const diedThenTaken = async (name: string) => {
+      const wal = newWal(name);
+      const x = await startChild();
+      const hx = await startLock(x, { wal, waitRelease: true }).held();
+      await x.kill();
+      expect(() => process.kill(x.pid, 0)).toThrow();
+      const a = await startChild();
+      const hold = startLock(a, { wal, waitRelease: true, diskWaitMs: 5000 });
+      expect((await hold.held()).gen).toBe(hx.gen + 1);
+      const release = async () => {
+        a.release(hold.id);
+        expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+        // A's ticket has its release marker, and X's ticket is still below it
+        expect(ticketNames(wal).sort()).toEqual(expect.arrayContaining([`g-${hx.gen}`, `g-${hx.gen + 1}`]));
+        expect(ticketNames(wal).some((n) => n.startsWith(`g-${hx.gen + 1}.`) && n.endsWith(".rel"))).toBe(true);
+      };
+      return { wal, topGen: hx.gen + 1, release };
+    };
+
+    // With the clock as it was: once A has released, B takes the lock.
+    const before = await diedThenTaken("clock-released-before");
+    await before.release();
+    expect(await b.run({ op: "lock", wal: before.wal, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: before.topGen + 1 });
+
+    // The same, but B's wall clock goes back 10 minutes while A holds.
+    const after = await diedThenTaken("clock-released-after");
+    writeFileSync(flag, "");
+    expect((await b.run({ op: "lock", wal: newWal("clock-arm"), diskWaitMs: 0 })).ok).toBe(true);
+    await sleep(300);
+    await after.release();
+    const r = await b.run({ op: "lock", wal: after.wal, diskWaitMs: 600 });
+    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    rmSync(lockDirOf(after.wal), { recursive: true, force: true }); // the person's recovery step
+    expect((await b.run({ op: "lock", wal: after.wal, diskWaitMs: 300 })).ok).toBe(true);
+  }, 60_000);
 
   it("(c3) a process that cannot learn its own identity still pays, but never declares another holder dead", async () => {
     const id = await realIdentity();
@@ -742,7 +822,15 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     await hold.done;
   });
 
-  it.runIf(IS_WIN)("(j6) Windows: a frozen holder whose pipe instances are all busy is never seen as gone (no ENOENT)", async () => {
+  // 0.4.8 (P0-3 A, build-30b), changed on purpose. Up to 0.4.7 this test was named "... is never seen as gone (no
+  // ENOENT)" and failed when one of the raw answers below was ENOENT. On an ordinary Windows PC a busy pipe gives no
+  // answer (ERROR_PIPE_BUSY: the connect waits), but in a restricted sandbox the fifth connect on answers ENOENT, and
+  // the lock code says so itself since build-30 (walLock.ts, judgeHolder). What the lock promises is the same in both
+  // places, and it is what this test holds now: a frozen, living holder is not taken over. The raw answers are still
+  // printed; of them only what both places share is checked. Which code the waiter gets depends on the place
+  // (no answer: WAL_LOCK_BUSY; ENOENT on every probe: WAL_LOCK_HOLDER_UNVERIFIABLE), so both are allowed here, and
+  // the two tests after this one put each answer in the way and name its code.
+  it.runIf(IS_WIN)("(j6) Windows: a frozen holder whose pipe instances are all busy is not taken over, whatever the busy pipe answers (nothing, or ENOENT)", async () => {
     const wal = newWal("pipebusy");
     const a = await startChild();
     const b = await startChild();
@@ -768,14 +856,53 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     const outcomes: string[] = [];
     for (let i = 0; i < 6; i++) outcomes.push(await probe());
     console.log(`[j6] holder frozen since ${heldSeenAt - h.startAt} ms after start; pipe outcomes: ${JSON.stringify(outcomes)}`);
-    expect(outcomes).not.toContain("ENOENT");
-    expect(outcomes).toContain("timeout"); // ERROR_PIPE_BUSY: the connect waits instead of failing
+    for (const o of outcomes) expect(["connected", "timeout", "ENOENT"]).toContain(o);
+    // The pipe did get busy: "timeout" on an ordinary PC (the connect waits), "ENOENT" in a restricted sandbox.
+    expect(outcomes.some((o) => o !== "connected")).toBe(true);
     // B's own probe now meets the busy pipe as well: it must refuse, not take over.
     const r = await b.run({ op: "lock", wal, diskWaitMs: 2000 });
-    expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_BUSY" });
+    expect({ ok: r.ok, gen: r.gen ?? null }).toEqual({ ok: false, gen: null });
+    expect(["WAL_LOCK_BUSY", "WAL_LOCK_HOLDER_UNVERIFIABLE"]).toContain(r.code);
+    expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
     for (const sock of socks) sock.destroy();
     expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
   }, 40_000);
+
+  // The two places of (j6), each with its answer put in the way of the waiter's probes (the test's preload), so that
+  // both run on every Windows machine: an ordinary PC never shows the sandbox's answer, and a sandbox never the other.
+  for (const [place, answer, code] of [
+    ["an ordinary PC (no answer from the busy pipe)", "NOANSWER", "WAL_LOCK_BUSY"],
+    ["a restricted sandbox (ENOENT from the busy pipe)", "ENOENT", "WAL_LOCK_HOLDER_UNVERIFIABLE"],
+  ] as const) {
+    it.runIf(IS_WIN)(`(j6) Windows, as in ${place}: the frozen holder is not taken over, and the waiter gets ${code}`, async () => {
+      const wal = newWal("pipebusy-place");
+      const log = join(dirname(wal), "probes.jsonl");
+      const a = await startChild();
+      const b = await startChild({
+        execArgv: ["--import", pathToFileURL(PIPE_ANSWER).href],
+        env: { P03_PIPE_ANSWER: answer, P03_PIPE_LOG: log },
+      });
+      // The holder stays frozen for 6 s and the waiter waits 1.5 s (about 2.5 s with "no answer": a probe is given
+      // up after 1 s), so the waiter has answered long before the holder wakes and releases, also on a busy PC.
+      const hold = startLock(a, { wal, freezeMs: 6000 });
+      const h = await hold.held();
+      const t = readTicket(wal, h.gen);
+      const r = await b.run({ op: "lock", wal, diskWaitMs: 1500 });
+      expect({ ok: r.ok, gen: r.gen ?? null }).toEqual({ ok: false, gen: null });
+      expect(r.code).toBe(code);
+      // every probe of the holder's pipe was given this place's answer
+      const given = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .filter((p) => p.pipe === t.pipe)
+        .map((p) => p.answer);
+      expect(given.length).toBeGreaterThan(0);
+      expect([...new Set(given)]).toEqual([answer]);
+      expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
+      expect(await hold.done).toMatchObject({ ok: true, stillHeld: true });
+    }, 30_000);
+  }
 
   it.runIf(process.platform === "linux")("(a, Linux) a zombie holder (killed, not reaped) is detected as dead", async () => {
     const wal = newWal("zombie");
