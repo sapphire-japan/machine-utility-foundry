@@ -199,6 +199,10 @@ describe.runIf(IS_WIN)("P0-3 A: Windows, a living holder whose pipe probe answer
     const b = await startWaiter("ENOENT", log);
     const hold = startLock(a, { wal, waitRelease: true });
     const h = await hold.held();
+    const ticket = readTicket(wal, h.gen);
+    // The holder is alive: the ticket names its pid, and that pid exists.
+    expect(() => process.kill(ticket.pid, 0)).not.toThrow();
+    expect(ticket.pid).toBe(a.pid);
 
     const second = startLock(b, { wal, waitRelease: true, diskWaitMs: 600 });
     const first = await Promise.race([
@@ -210,6 +214,8 @@ describe.runIf(IS_WIN)("P0-3 A: Windows, a living holder whose pipe probe answer
     if (first.what === "entered") b.release(second.id);
     a.release(hold.id);
     await Promise.all([hold.done, second.done]);
+    // What the waiter's probe was given: ENOENT for the holder's pipe (so this test did put its answer in the way).
+    expect(probesIn(log).some((p) => p.pipe === ticket.pipe && p.answer === "ENOENT")).toBe(true);
     expect(insideAtOnce, "processes inside the lock at the same time").toHaveLength(1);
     expect(first).toMatchObject({ what: "answered", ok: false });
     expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`]);
