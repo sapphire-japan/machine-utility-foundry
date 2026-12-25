@@ -11,8 +11,13 @@
  * `setupCommand`): on a machine where `npx` has an older copy cached, `npx -y foundry-x402 new-wallet` runs that
  * older `new-wallet`, which prints a config without a version (the outside review of bee9beb, 4-2 and 7-6).
  *
+ * build-33 (relay 49, section 2, B4 and B5): `--new-wallet` is the same command, and the config carries the key of
+ * the wallet it names.
+ *
  * The CLI is run in this process (its command is read from process.argv when the module is loaded), with stdout
- * caught: what it prints holds a key made for that one run, which is not shown and not used.
+ * caught: what it prints holds a key made for that one run. That key is never shown: where a test looks at it, it
+ * says yes or no, so that a failure prints no key either. One test derives its address from it, in this process;
+ * nothing else is done with it.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -55,15 +60,42 @@ const tool = async (b: FoundryLocalMcpBridge, name: string, args: Record<string,
   return { isError: r.result.isError === true, ...r.result.structuredContent } as Record<string, any>;
 };
 
+/** The `foundry-x402` server of the JSON block in what `new-wallet` printed. (No error here carries the text: it holds the key.) */
+function configIn(text: string): { command: unknown; args: unknown; env: Record<string, unknown> } {
+  const block = /\n(\{\n[\s\S]*?\n\})\n-{20,}\n/.exec(text);
+  if (!block) throw new Error("no JSON block in what was printed");
+  let parsed: any;
+  try {
+    parsed = JSON.parse(block[1]!);
+  } catch {
+    throw new Error("the printed block is not JSON");
+  }
+  return parsed.mcpServers["foundry-x402"];
+}
+
 describe("P0-3 (build-32): the config `new-wallet` prints", () => {
-  it("starts the bridge as this package at this very version (npx -y foundry-x402@<version> mcp)", async () => {
-    const text = await printedBy("new-wallet");
-    const block = /\n(\{\n[\s\S]*?\n\})\n-{20,}\n/.exec(text);
-    expect(block, "a JSON block in what was printed").not.toBeNull();
-    const server = JSON.parse(block![1]!).mcpServers["foundry-x402"];
+  // build-33 (relay 49, B4): under both names of the command.
+  it.each(["new-wallet", "--new-wallet"])("(%s) starts the bridge as this package at this very version (npx -y foundry-x402@<version> mcp)", async (command) => {
+    const server = configIn(await printedBy(command));
     expect(PKG.name).toBe("foundry-x402");
     expect(PKG.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect({ command: server.command, args: server.args }).toEqual({ command: "npx", args: ["-y", `foundry-x402@${PKG.version}`, "mcp"] });
+  });
+
+  // build-33 (relay 49, B5): the rest of the config. A config with the version in it and anything else in the key's
+  // place starts a bridge that cannot pay.
+  it("carries the key of the wallet it names, and the two limits", async () => {
+    const text = await printedBy("new-wallet");
+    const env = configIn(text).env;
+    const key = env.EVM_PRIVATE_KEY;
+    const address = /Wallet Address \(Base Mainnet\) : (0x[0-9a-fA-F]{40})\n/.exec(text)?.[1]?.toLowerCase();
+    const shownKey = /Private Key \(copy to config\)  : (\S+)\n/.exec(text)?.[1];
+    const isKey = typeof key === "string" && /^0x[0-9a-fA-F]{64}$/.test(key);
+    expect(isKey, "env.EVM_PRIVATE_KEY is 0x and 64 hex digits").toBe(true);
+    expect(key === shownKey, "it is the key printed above the config").toBe(true);
+    expect(isKey && createBaseUsdcPaymentAdapter(key as string).address.toLowerCase() === address, "it is the key of the address printed above the config").toBe(true);
+    expect(Object.keys(env).sort()).toEqual(["EVM_PRIVATE_KEY", "MAX_PAYMENT_USD", "SESSION_BUDGET_USD"]);
+    expect({ perCall: env.MAX_PAYMENT_USD, session: env.SESSION_BUDGET_USD }).toEqual({ perCall: "0.05", session: "1.00" });
   });
 });
 

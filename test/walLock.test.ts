@@ -459,6 +459,32 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     });
   }, 60_000);
 
+  // build-33 (relay 49, L3). The boot time is read to the NEAREST second, and the allowance of 2 seconds is counted
+  // from that. (c6) puts the waiter's reading a quarter second past a whole second, where "to the nearest" and "cut
+  // off" give the same second, so it does not hold which of the two it is. Here the reading is three quarters past S:
+  // to the nearest second that is S+1.
+  it.runIf(IS_WIN)("(c7) Windows: a boot time three quarters of a second past S reads as S+1: tickets at S-1 and S+3 are this place, at S-2 and S+4 not", async () => {
+    const id = await realIdentity();
+    const bootSec = id.bootSec as number;
+    expect(Number.isInteger(bootSec)).toBe(true);
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(BOOT_SEC).href], env: { P03_BOOT_SEC: String(bootSec), P03_BOOT_MS: "750" } });
+    const got: Record<string, string> = {};
+    for (const off of [-1, 3, -2, 4]) {
+      const wal = newWal(`boot-read-off-${off}`);
+      await b.run({ op: "paths", wals: [wal] });
+      const inst = "e".repeat(32);
+      writeTicket(wal, 3, { ...id, pid: await deadPid(), instanceId: inst, pipe: `\\\\.\\pipe\\foundry-x402-${inst}`, bootSec: bootSec + off });
+      const r = await b.run({ op: "lock", wal, diskWaitMs: off === -1 || off === 3 ? 3000 : 600 });
+      got[String(off)] = r.ok ? `taken as g-${r.gen}` : r.code;
+    }
+    expect(got).toEqual({
+      "-1": "taken as g-4",
+      "3": "taken as g-4",
+      "-2": "WAL_LOCK_HOLDER_UNVERIFIABLE",
+      "4": "WAL_LOCK_HOLDER_UNVERIFIABLE",
+    });
+  }, 60_000);
+
   it("(c3) a process that cannot learn its own identity still pays, but never declares another holder dead", async () => {
     const id = await realIdentity();
     const b = await startChild({ execArgv: ["--import", pathToFileURL(NO_SPAWN).href] });
@@ -528,6 +554,36 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
       expect(await b.run({ op: "lock", wal: wal3, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: 7 });
     }
   });
+
+  // build-33 (relay 49, L2). "Is there a process with this pid?" can also be answered EPERM: there is one, and it is
+  // not this user's (on Windows a process of another user, or of the system). That is "it exists", and the ticket is
+  // then judged by what else it carries, like any ticket whose pid exists: (d) above, with that answer. Read as "could
+  // not find out", the ticket would be waited for as busy without end on Windows, with no advice to clear it, and on
+  // Linux and macOS it would never be recognised as another process's. (k6u) puts another error in the way (EIO),
+  // which IS "could not find out".
+  it("(d2) PID reuse, and asking about that pid answers EPERM (a process of another user): the ticket is judged as in (d)", async () => {
+    const id = await realIdentity();
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(()=>{},60000)"], { stdio: "ignore" });
+    children.push(sleeper);
+    const wal = newWal("pidreuse-eperm");
+    const flag = join(dirname(wal), "kill-answer.flag");
+    const b = await startChild({
+      execArgv: ["--import", pathToFileURL(KILL_ANSWER).href],
+      env: { P03_KILL_ANSWER_FLAG: flag, P03_KILL_ANSWER_PID: String(sleeper.pid), P03_KILL_ANSWER_CODE: "EPERM" },
+    });
+    await b.run({ op: "paths", wals: [wal] });
+    const reuse: Record<string, unknown> = { ...id, pid: sleeper.pid, instanceId: "d".repeat(32) };
+    if (IS_WIN) reuse.pipe = `\\\\.\\pipe\\foundry-x402-${"d".repeat(32)}`;
+    if (process.platform === "linux") reuse.startTicks = "1";
+    if (process.platform === "darwin") reuse.lstart = "Thu Jan 1 00:00:00 1970";
+    writeTicket(wal, 5, reuse);
+    writeFileSync(flag, "");
+    if (IS_WIN) {
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 600 })).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
+    } else {
+      expect(await b.run({ op: "lock", wal, diskWaitMs: 3000 })).toMatchObject({ ok: true, gen: 6 });
+    }
+  }, 30_000);
 
   // 0.4.8 (build-31c). A ticket below a released (or dead) top one is passed over only when its holder is KNOWN to be
   // gone: released, or dead. "Could not find out" (unknown) is not that. The holder below here is a real, living
@@ -635,6 +691,84 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     // Once A's process is gone, its ticket is a dead holder's: the lock is free.
     await a.kill();
     expect(await b.run({ op: "lock", wal, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: h.gen + 3 });
+  }, 40_000);
+
+  // build-33 (relay 49, L4). The same when the top ticket is a dead holder's (no release marker; its pid is gone)
+  // and not a released one: every ticket below it is looked at, not only the one right below. (k6y) has a released
+  // top, and K6 (p02Fixes10) has the living holder right below a dead top: a lock that looked one ticket down below
+  // a dead top passed both, and here it would take the lock while its holder lives.
+  it("(k6z) a living holder is not passed over when the top ticket is a dead holder's and a released ticket lies between", async () => {
+    const wal = newWal("k6-below-dead-top");
+    const a = await startChild();
+    const hold = startLock(a, { wal, waitRelease: true });
+    const h = await hold.held();
+    const b = await startChild();
+    const gone = await deadPid();
+    const like = readTicket(wal, h.gen);
+    // Over A's ticket: a released ticket of another instance, and over that the ticket of a holder that died holding.
+    const released = "8".repeat(32);
+    const died = "9".repeat(32);
+    for (const [gen, inst] of [[h.gen + 1, released], [h.gen + 2, died]] as const) {
+      const t: Record<string, unknown> = { ...like, pid: gone, instanceId: inst };
+      if (IS_WIN) t.pipe = `\\\\.\\pipe\\foundry-x402-${inst}`;
+      writeTicket(wal, gen, t);
+    }
+    writeFileSync(join(lockDirOf(wal), `g-${h.gen + 1}.${released}.rel`), "");
+
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 1500 });
+    expect({ ok: r.ok, gen: r.gen ?? null, code: r.code }).toEqual({ ok: false, gen: null, code: "WAL_LOCK_BUSY" });
+    expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual([`g-${h.gen}`, `g-${h.gen + 1}`, `g-${h.gen + 2}`]);
+    expect(() => process.kill(a.pid, 0)).not.toThrow(); // A lived all the while
+
+    // Once A's process is gone, its ticket is a dead holder's: the lock is free.
+    await a.kill();
+    expect(await b.run({ op: "lock", wal, diskWaitMs: 5000 })).toMatchObject({ ok: true, gen: h.gen + 3 });
+  }, 40_000);
+
+  // build-33 (relay 49, L1). The tickets below the top are looked at from the youngest down, and the first that is
+  // neither released nor dead is the answer. Here a living holder (g-2) has an older ticket below it that cannot be
+  // judged from here (g-1, written in another place), and a released ticket above it. The answer is the living
+  // holder ("busy: wait"), not the older ticket ("cannot be checked: a person clears the lock"): a person who
+  // followed that would remove the lock of a holder that lives.
+  it("(k6w) below a released top, a living holder over an older ticket that cannot be judged: refused as busy (the living holder is the answer)", async () => {
+    const id = await realIdentity();
+    const wal = newWal("k6-youngest-first");
+    const a = await startChild();
+    await a.run({ op: "paths", wals: [wal] });
+    // g-1 is first the ticket of a holder that died (its pid is gone), so that A passes over it and holds g-2.
+    const older = "7".repeat(32);
+    const olderTicket: Record<string, unknown> = { ...id, pid: await deadPid(), instanceId: older };
+    if (IS_WIN) olderTicket.pipe = `\\\\.\\pipe\\foundry-x402-${older}`;
+    writeTicket(wal, 1, olderTicket);
+    const hold = startLock(a, { wal, waitRelease: true, diskWaitMs: 5000 });
+    expect((await hold.held()).gen).toBe(2);
+    // Now g-1 reads as written in another place, and over A's ticket lies a released one.
+    writeTicket(wal, 1, { ...olderTicket, platform: "a-platform-that-is-not-this-one" });
+    const over = "9".repeat(32);
+    const top: Record<string, unknown> = { ...readTicket(wal, 2), pid: await deadPid(), instanceId: over };
+    if (IS_WIN) top.pipe = `\\\\.\\pipe\\foundry-x402-${over}`;
+    writeTicket(wal, 3, top);
+    writeFileSync(join(lockDirOf(wal), `g-3.${over}.rel`), "");
+
+    const b = await startChild();
+    const r = await b.run({ op: "lock", wal, diskWaitMs: 1500 });
+    expect({ ok: r.ok, gen: r.gen ?? null, code: r.code }).toEqual({ ok: false, gen: null, code: "WAL_LOCK_BUSY" });
+    expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n))).toEqual(["g-1", "g-2", "g-3"]);
+    expect(() => process.kill(a.pid, 0)).not.toThrow(); // A lived all the while
+
+    // Once A's process is gone, the ticket that cannot be judged is what is left below the top: now it is the answer.
+    await a.kill();
+    for (let i = 0; i < 250; i++) {
+      try {
+        process.kill(a.pid, 0);
+      } catch {
+        break;
+      }
+      await sleep(20);
+    }
+    await sleep(100);
+    const after = await b.run({ op: "lock", wal, diskWaitMs: 1000 });
+    expect({ ok: after.ok, code: after.code }).toEqual({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
   }, 40_000);
 
   it("(e2) a release marker written by another instance does not release the live holder's ticket", async () => {

@@ -215,6 +215,9 @@ describe.each([
     expect(String(answer.error)).toContain(`attempt ${c.attemptId}`);
     // The record is in the WAL, closed. A refusal that called it "no longer in the WAL" would be about another record.
     expect(String(answer.error)).not.toContain("no longer in the WAL");
+    // build-33 (relay 49, B2): and the record the refusal carries is that record as it is now, not the copy this call
+    // took before it asked the chain (which was still undecided).
+    expect({ id: answer.attempt?.attemptId, state: answer.attempt?.state }).toEqual({ id: c.attemptId, state: "RECONCILED_NOT_SETTLED" });
     expect(await states(wal)).toEqual([[c.attemptId, "RECONCILED_NOT_SETTLED"]]);
     expect((await call(b)).isError).toBe(false);
     expect(w.signed, "signed requests were sent to").toHaveLength(1);
@@ -331,9 +334,29 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
     ["capitals against a dot (neither is the normal form)", `https://${HOST.toUpperCase()}`, `https://${HOST}.`],
     ["a path, against the same path with the host in capitals and a slash at the end", `https://${HOST}/base`, `https://${HOST.toUpperCase()}/base/`],
     ["http with :80 written out, against http with no port", `http://${HOST}:80`, `http://${HOST}`],
+    // build-33 (relay 49, B3 and B7). More than one dot after the host; and an address with a space or a line break
+    // around it, as a line of a settings file can leave it (a URL is read without them, so the bridge works with such
+    // a setting, and up to 0.4.7 its records were under a digest of their own). The record keeps the address as it
+    // was written, and its digest is made from exactly those letters.
+    ["two dots after the host", `https://${HOST}`, `https://${HOST}..`],
+    ["a space before the address", `https://${HOST}`, ` https://${HOST}`],
+    ["a line break after the address", `https://${HOST}`, `https://${HOST}\n`],
+    ["a tab before and a Windows line break after the address, the host in capitals", `https://${HOST}`, `\thttps://${HOST.toUpperCase()}\r\n`],
   ])("(one address: %s) the call is not paid again through the other bridge, whichever was first", async (_n, a, b) => {
     expect(await lostThenAgain(a, b)).toEqual({ signed: 1, isError: true, digests: 1 });
     expect(await lostThenAgain(b, a)).toEqual({ signed: 1, isError: true, digests: 1 });
+  });
+
+  // build-33 (relay 49, B7): what such a bridge writes is what 0.4.7 wrote for the same setting: the address with its
+  // space or line break in it, and the digest of the call with those letters.
+  it.each([
+    ["a space before the address", ` https://${HOST}`],
+    ["a line break after the address", `https://${HOST}\n`],
+  ])("(%s) the record carries the address as it was written, and the digest 0.4.7 made of it", async (_n, origin) => {
+    const wal = newWal();
+    const w = world();
+    expect((await call(bridge(w, wal, origin))).isError).toBe(false);
+    expect((await records(wal)).map((r) => [r.requestDigest, r.targetUrl])).toEqual([[digestAsWritten(origin), `${origin}/mcp`]]);
   });
 
   // Not one address by the SDK's rule. These pin where the rule ends (the README's limit): each bridge pays.
@@ -341,6 +364,13 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
     ["another port", `https://${HOST}`, `https://${HOST}:8443`],
     ["http against https", `https://${HOST}`, `http://${HOST}`],
     ["a path in capitals against the same path in small letters", `https://${HOST}/base`, `https://${HOST}/BASE`],
+    // build-33 (relay 49, section 3): spellings a server is likely to answer as one path, and the rule does not take
+    // as one, in this version as in 0.4.7. Foundry's own address has no path. (Not in this table, the same by the
+    // rule: an IPv4 address against the same address written as IPv6, [::ffff:...].)
+    ["a letter of the path written with %, against the letter", `https://${HOST}/base`, `https://${HOST}/%62ase`],
+    ["%7E against ~ in the path", `https://${HOST}/~base`, `https://${HOST}/%7Ebase`],
+    ["the two hex digits after a % in small letters against capitals", `https://${HOST}/%e3%81%82`, `https://${HOST}/%E3%81%82`],
+    ["a line break after a slash at the end (the endpoint is then //mcp)", `https://${HOST}`, `https://${HOST}/\n`],
   ])("(two addresses: %s) each bridge's call is its own", async (_n, a, b) => {
     expect(await lostThenAgain(a, b)).toEqual({ signed: 2, isError: false, digests: 2 });
   });
@@ -357,9 +387,9 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
   // store in memory within one bridge; this is outside it). Such a store shows a call no copy of itself, so an
   // undecided record reaches the call through the list of unresolved records alone: this holds that list being read
   // by the wider rule as well.
-  // Not held on such a store, with this version as before: the wait after a record was found paid on chain is asked
-  // for under the call's own digest (a bridge remembers its own), so a bridge spelled a third way pays within it;
-  // and two such bridges called at once are not held apart, with one spelling or two: each has its own queue.
+  // Since build-33 the wait after a record was found paid on chain holds on such a store too, under any of these
+  // spellings (test/p03CooldownSpelling.test.ts). Not held on such a store, with this version as before: two such
+  // bridges called at once are not held apart, with one spelling or two: each has its own queue.
   it("two bridges on one store in memory: a call whose answer was lost through one is not paid again through the other", async () => {
     const attemptStore = new InMemoryPaymentAttemptStore();
     const w = world({ loseAnswerOf: 1 });

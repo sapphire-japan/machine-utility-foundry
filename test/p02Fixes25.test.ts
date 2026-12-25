@@ -325,12 +325,13 @@ const STORE_NAMES = [
   "updateAttemptState",
   "listUnresolved",
   "findRecentReconciledSettled",
+  "listRecentReconciledSettled", // build-33 (1.4)
   "patchIfUnchanged",
   "listAttemptsOfRequest",
   "walView",
   "isPaymentLockHeld",
 ];
-const twice = async (call: () => Promise<boolean>) => (await Promise.all([call(), call()].map((c) => c.catch(() => false)))).filter(Boolean).length;
+const twice =async (call: () => Promise<boolean>) => (await Promise.all([call(), call()].map((c) => c.catch(() => false)))).filter(Boolean).length;
 
 describe.each(ENTRIES)("build-26, %s: the gate after the review of build-25", { timeout: 30_000 }, (name, entry) => {
   // 1: `if (!store) return` let every falsy value through as "no store".
@@ -452,6 +453,37 @@ describe("build-32: createSafeX402Fetch with no paymentAdapter", () => {
     for (const value of [undefined, null]) expect(make(value), String(value)).toThrow("attemptStore requires paymentAdapter");
     expect(typeof make(false)()).toBe("function");
     expect(w.seen.asked).toBe(0);
+  });
+});
+
+// build-33 (relay 49, B8). The store createSafeX402Fetch makes when nothing (or null) is written is the store in
+// memory as it is made by default: it keeps a payment found on chain for the wait after it (settledRetryCooldownMs,
+// 120 s by default). The test above holds "one record for two calls at once"; a default store that kept that and
+// dropped a record once it is found paid would pass it, and pay the same call again within the wait.
+describe("build-33: the default store of createSafeX402Fetch keeps a payment found on chain for the wait after it", { timeout: 30_000 }, () => {
+  it.each<[string, unknown]>([["nothing written", undefined], ["null", null]])("(attemptStore: %s) the answer is lost, the chain shows it paid: the same call is not signed again within the wait", async (_shown, value) => {
+    const w = world();
+    let lost = 0;
+    const rawFetch: World["rawFetch"] = async (input, init = {}) => {
+      const answer = await w.rawFetch(input, init);
+      if (String(input) === TARGET && new Headers(init.headers).get("payment-signature") && lost++ === 0) {
+        throw new TypeError("fetch failed (the answer was lost; the test)");
+      }
+      return answer;
+    };
+    const f = createSafeX402Fetch({ ...sdkOptions(w, { attemptStore: value }), rawFetch });
+    const outcome = () =>
+      f(TARGET, { method: "POST", body: "{}" }).then(
+        (r) => `answered ${r.status}`,
+        (e: { name?: string; message?: string }) => `${e.name}: ${/cooldown/.test(String(e.message)) ? "cooldown" : /RECONCILED_SETTLED/.test(String(e.message)) ? "RECONCILED_SETTLED" : "-"}`,
+      );
+    // 1: signed, the answer is lost. 2: the chain is asked, and shows it paid. 3: within the wait after that.
+    expect([await outcome(), await outcome(), await outcome()]).toEqual([
+      "X402OutcomeUnknownError: -",
+      "X402OutcomeUnknownError: RECONCILED_SETTLED",
+      "X402OutcomeUnknownError: cooldown",
+    ]);
+    expect(w.seen.paid, "signed requests that reached the payee").toBe(1);
   });
 });
 

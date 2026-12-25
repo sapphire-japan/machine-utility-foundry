@@ -5,10 +5,12 @@
 // and more easily where os.uptime() comes in whole seconds, which was not looked for). This preload takes that away
 // for the process that loads it: os.uptime() answers so that the boot time reads as exactly P03_BOOT_SEC, every time.
 // The quarter second keeps the reading away from the rounding edge.
+// build-33 ((c7)): P03_BOOT_MS puts the reading another number of milliseconds past the whole second. 750 is past the
+// half: read to the nearest second it is the next second, cut off it is not.
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 
-const bootMs = Number(process.env.P03_BOOT_SEC) * 1000 + 250;
+const bootMs = Number(process.env.P03_BOOT_SEC) * 1000 + Number(process.env.P03_BOOT_MS ?? 250);
 if (!Number.isFinite(bootMs)) throw new Error("boot-sec-preload: P03_BOOT_SEC is not a number");
 os.uptime = () => (Date.now() - bootMs) / 1000;
 syncBuiltinESMExports();
