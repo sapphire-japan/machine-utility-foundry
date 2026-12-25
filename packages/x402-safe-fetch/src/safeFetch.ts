@@ -305,6 +305,33 @@ export function normalizeUrlForRequestDigest(rawUrl: string): string {
   }
 }
 
+/**
+ * 0.4.8 (build-33): whether the answer to the unpaid request came from another address than the one that was called.
+ * Two things tell it, and either is enough: the answer is marked `redirected`; or the answer names its own address
+ * (`url`) and that is not the address called (a fetch built on XMLHttpRequest gives `url` but not `redirected`). The
+ * two addresses are compared as the runtime writes them, without the fragment. Returns the host that answered ("" if
+ * the answer does not name it), or null if nothing says the answer came from elsewhere. An answer with neither
+ * (a `rawFetch` of the caller's that builds its own Response) says nothing, and is taken as before.
+ */
+function answeredElsewhere(res: Response, calledUrl: string): string | null {
+  let host = "";
+  let another = false;
+  const named: unknown = res.url;
+  if (typeof named === "string" && named !== "") {
+    try {
+      const answered = new URL(named);
+      const called = new URL(calledUrl);
+      answered.hash = "";
+      called.hash = "";
+      host = answered.host;
+      another = answered.href !== called.href;
+    } catch {
+      // An address that cannot be read names nothing.
+    }
+  }
+  return res.redirected === true || another ? host : null;
+}
+
 async function serializeBodyForRequestDigest(
   body: BodyInit | null | undefined,
 ): Promise<string> {
@@ -991,6 +1018,23 @@ export function wrapFetchWithSafeX402(
         });
       }
       return challengeRes;
+    }
+
+    // 0.4.8 (build-33). The unpaid request is the caller's own and follows redirects as the caller asked; an answer
+    // that is not a 402 was returned above, as it always was. A 402 that came back through a redirect is the 402 of
+    // another address. Up to build-32 it was taken for this one's: the Oracle's fee was paid for an address that
+    // asks for nothing itself, and, where the Oracle is not asked (Foundry's own origin, a price under
+    // paidProbeThresholdUsd), a payment on another address's terms was signed and sent here. Such a payment could
+    // never be delivered: a signed request does not follow redirects. So it is refused here, before the Oracle is
+    // asked and before anything is signed. fetchWithSafeFailover goes on to its next address.
+    const answeredBy = answeredElsewhere(challengeRes, prepared.url);
+    if (answeredBy !== null) {
+      await challengeRes.body?.cancel().catch(() => {});
+      throw new X402BlockedError({
+        reasonCode: "PAYMENT_REQUIRED_AFTER_REDIRECT",
+        message: `Blocked payment to ${prepared.url}: its HTTP 402 came back through a redirect${answeredBy ? ` (answered by ${answeredBy})` : ""}, so it is not this address that asks for payment. Nothing was signed and the Oracle was not asked. Call the address that asks for payment itself.`,
+        targetUrl: prepared.url,
+      });
     }
 
     const challenge = await parseX402Challenge(challengeRes);

@@ -358,7 +358,12 @@ export type X402BlockReasonCode =
   | "ORACLE_SIGNATURE_INVALID"
   | "SPLIT_HORIZON_BAIT_AND_SWITCH"
   /** The call's own `signal` was aborted before this payment was signed: nothing was signed or recorded for it. */
-  | "ABORTED_BEFORE_SIGNING";
+  | "ABORTED_BEFORE_SIGNING"
+  /**
+   * 0.4.8: the HTTP 402 came back through a redirect, so it is not the 402 of the address that was called. Nothing
+   * was signed and the Oracle was not asked. Call the address that asks for payment itself.
+   */
+  | "PAYMENT_REQUIRED_AFTER_REDIRECT";
 
 export class X402BlockedError extends Error {
   public readonly reasonCode: X402BlockReasonCode;
