@@ -28,6 +28,19 @@ export function usdToMicroUsdc(usd: number): bigint {
   return BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, "0").slice(0, 6));
 }
 
+/**
+ * 0.4.8 (build-33): `s` without the run of `letter` at its end. The answer is, letter for letter, the one
+ * `s.replace(/<letter>+$/, "")` gives; the time grows with the length of `s`. The regular expression starts again
+ * at every letter of a run that is followed by something else, so its time grew with the square of the run: a run
+ * of 120,000 "/" or "." in an address took 6 s and more (test/p03LongAddress.test.ts).
+ */
+export function withoutTrailing(s: string, letter: "/" | "."): string {
+  const code = letter.charCodeAt(0);
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === code) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
 export function normalizeEndpointKey(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);

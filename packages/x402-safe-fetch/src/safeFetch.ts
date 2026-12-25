@@ -40,6 +40,7 @@ import {
   normalizeEndpointKey,
   parseX402Challenge,
   usdToMicroUsdc,
+  withoutTrailing,
 } from "./x402Headers.js";
 
 interface CachedVerdictEntry {
@@ -275,19 +276,22 @@ async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
  * 0.4.8 (P0-3 C): exported inside the package, because the MCP bridge tells by this same rule whether two spellings
  * of Foundry's address are one address (mcpStdioBridge.ts). It is not part of the package's API (index.ts does not
  * export it), and the rule itself is as it was.
+ * 0.4.8 (build-33): the bridge applies it to the address of every record in the WAL, which anything may have
+ * written, so the dots after the host and the slashes after the path are cut in time that grows with the length
+ * (`withoutTrailing`), not with its square. The letters that come out are the same.
  */
 export function normalizeUrlForRequestDigest(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     u.hash = "";
     const proto = u.protocol.toLowerCase();
-    const cleanHost = u.hostname.toLowerCase().replace(/\.+$/, "");
+    const cleanHost = withoutTrailing(u.hostname.toLowerCase(), ".");
     const cleanPort =
       u.port &&
       !((proto === "https:" && u.port === "443") || (proto === "http:" && u.port === "80"))
         ? `:${u.port}`
         : "";
-    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    const cleanPath = withoutTrailing(u.pathname, "/") || "/";
     let sortedSearch = "";
     if (u.search && u.search.length > 1) {
       const sp = new URLSearchParams(u.search);
