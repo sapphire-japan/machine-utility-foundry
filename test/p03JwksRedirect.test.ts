@@ -74,8 +74,8 @@ describe("P0-3 JWKS: the Oracle's keys are taken from the pinned URL itself, nev
     // 0.4.7: the other host is asked, and its keys make the signature good (accepted: true).
     expect(w.otherGot, "requests the other host got").toEqual([]);
     expect(r.accepted).toBe(false);
-    // It is refused with an error that says why, and that carries nothing of the 3xx answer's body.
-    expect(r.error?.message).toMatch(/^Failed to fetch Foundry JWKS: .*redirect/);
+    // It is refused with an error that names the 3xx status, and that carries nothing of the 3xx answer's body.
+    expect(r.error?.message).toMatch(/^Failed to fetch Foundry JWKS \(307\)$/);
     expect(allText(r.error)).not.toContain(BODY_OF_THE_3XX);
   });
 
@@ -92,6 +92,21 @@ describe("P0-3 JWKS: the Oracle's keys are taken from the pinned URL itself, nev
     expect(r.accepted).toBe(false);
     expect(r.error?.message).toMatch(why);
     expect(allText(r.error)).not.toContain(BODY_OF_THE_3XX);
+  });
+
+  it("(as in 0.4.7) when the request for the keys itself fails, the caller gets that very error, not one made out of it", async () => {
+    // "manual" was chosen over "error" for this: with "error", a 3xx could only be told to the caller by wrapping
+    // every failure of the request, and the errors a caller sorts by (a timeout, no connection) changed shape.
+    const w = await world("its own keys");
+    const itsOwn = new RangeError("the caller's rawFetch failed (the test)");
+    const failing: FetchLike = async () => {
+      throw itsOwn;
+    };
+    const verifier = new JwksVerdictVerifier({ foundryOrigin: w.pinned, rawFetch: failing });
+    const r = await ended(verifier.verifyAttestation(await w.signedWith(PINNED_SEED), DIGEST));
+    expect(r.accepted).toBe(false);
+    expect(r.error).toBe(itsOwn);
+    expect(w.pinnedGot).toEqual([]);
   });
 
   it("(control) the pinned host's own keys: its signature is accepted, a signature made with another key is not", async () => {

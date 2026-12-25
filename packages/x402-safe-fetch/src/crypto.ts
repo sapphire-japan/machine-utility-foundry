@@ -161,22 +161,14 @@ export class JwksVerdictVerifier {
       fetchTask = (async () => {
         try {
           // 0.4.8: the keys are taken from the pinned URL itself, never from where a 3xx points. Up to 0.4.7 no
-          // redirect mode was named, so fetch followed, and the keys of the host it reached were accepted.
-          let res: Response;
-          try {
-            res = await this.rawFetch(jwksUrl, {
-              method: "GET",
-              headers: { Accept: "application/json" },
-              redirect: "error",
-              signal: AbortSignal.timeout(4000),
-            });
-          } catch (err) {
-            // With "error", fetch rejects on a 3xx and does not say that this was why; its own error is the cause.
-            throw new Error(
-              "Failed to fetch Foundry JWKS: the request failed, or it was answered with a redirect (a redirect is never followed)",
-              { cause: err },
-            );
-          }
+          // redirect mode was named, so fetch followed, and the keys of the host it reached were accepted. With
+          // "manual" a 3xx answer is handed back as it is, and the check of res.ok below refuses it by its status.
+          const res = await this.rawFetch(jwksUrl, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            redirect: "manual",
+            signal: AbortSignal.timeout(4000),
+          });
           if (res.redirected) {
             // a rawFetch of the caller's own that followed anyway
             throw new Error("Failed to fetch Foundry JWKS: the request was redirected (a redirect is never followed)");
