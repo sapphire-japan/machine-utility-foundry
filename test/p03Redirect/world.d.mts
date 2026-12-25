@@ -7,7 +7,7 @@ export interface RedirectSeen {
   signed: string[];
 }
 export interface RedirectWorld {
-  urls: { old: string; paid: string; openRedirect: string; moved: string };
+  urls: { old: string; paid: string; alias: string; openRedirect: string; moved: string };
   fetchOf(path: RedirectPath, more?: Record<string, unknown>): (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
   seen(): RedirectSeen;
   reset(): void;

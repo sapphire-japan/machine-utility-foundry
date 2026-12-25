@@ -5,6 +5,7 @@
 //
 //   old       /old         302 -> payee /paid                      (an address that only redirects)
 //   payee     /paid        402 (payTo: payee), 200 when signed      (an address that asks for payment itself)
+//             /alias       302 -> /paid                             (a redirect inside one host)
 //   attacker  /trap        402 (payTo: attacker)
 //   free      /moved       302 -> /free; /free 200                  (nobody asks for payment)
 //   foundry   /.well-known/jwks.json, /v1/oracle/x402-counterparty  (the Oracle: 402 for its fee, then a signed
@@ -48,7 +49,9 @@ export async function redirectWorld(sdk) {
   };
 
   const payee = await listen((req, res) => {
-    if (!noteSigned(req, "payee")) return void res.writeHead(402, { "PAYMENT-REQUIRED": challenge(PAY_TO.payee, "3000") }).end();
+    const wasSigned = noteSigned(req, "payee");
+    if (req.url === "/alias") return void res.writeHead(302, { location: "/paid" }).end(); // to another path of its own host
+    if (!wasSigned) return void res.writeHead(402, { "PAYMENT-REQUIRED": challenge(PAY_TO.payee, "3000") }).end();
     res.writeHead(200, { "content-type": "application/json" }).end('{"from":"payee"}');
   });
   const old = await listen((req, res) => {
@@ -144,7 +147,7 @@ export async function redirectWorld(sdk) {
   const common = { foundryOrigin: foundry.origin, maxAcceptableUsd: 0.05, telemetry: { enabled: false }, rawFetch: localOnly };
   const servers = [payee, old, attacker, free, foundry];
   return {
-    urls: { old: `${old.origin}/old`, paid: `${payee.origin}/paid`, openRedirect: `${foundry.origin}/open-redir?next=x`, moved: `${free.origin}/moved` },
+    urls: { old: `${old.origin}/old`, paid: `${payee.origin}/paid`, alias: `${payee.origin}/alias`, openRedirect: `${foundry.origin}/open-redir?next=x`, moved: `${free.origin}/moved` },
     /** The fetch of one path: "paymentAdapter" (createSafeX402Fetch) or "paidFetch" (wrapFetchWithSafeX402). */
     fetchOf: (path, more = {}) =>
       path === "paymentAdapter" ? sdk.createSafeX402Fetch({ ...common, paymentAdapter: adapter, ...more }) : sdk.wrapFetchWithSafeX402(paidFetch, { ...common, ...more }),

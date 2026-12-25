@@ -91,6 +91,36 @@ describe("P0-3 build-33 (1.2): what the refusal says, and what tells it", { time
     expect(w.seen()).toEqual({ oracleFees: 0, signed: [] });
   });
 
+  // The other of the two signs alone: marked `redirected`, and no address of its own.
+  it("an answer that is marked `redirected` and names no address of its own is refused", async () => {
+    const noUrl = async (input: string | URL | Request, init?: RequestInit) => {
+      const real = await fetch(input, init);
+      const copy = new Response(real.body, { status: real.status, headers: real.headers });
+      Object.defineProperty(copy, "redirected", { value: real.redirected });
+      return copy;
+    };
+    const e = await thrownBy(() => w.fetchOf("paymentAdapter", { rawFetch: noUrl, paidProbeThresholdUsd: 0.01 })(w.urls.old));
+    expect(e?.reasonCode).toBe("PAYMENT_REQUIRED_AFTER_REDIRECT");
+    expect(e?.message).not.toContain("answered by");
+    expect(w.seen()).toEqual({ oracleFees: 0, signed: [] });
+  });
+
+  // A redirect inside one host is a redirect too: the signed request would be sent to the address called, which
+  // answers it with the redirect again.
+  it("an address that redirects to another path of its own host is refused, by either sign alone", async () => {
+    const onlyUrl = async (input: string | URL | Request, init?: RequestInit) => {
+      const real = await fetch(input, init);
+      const copy = new Response(real.body, { status: real.status, headers: real.headers });
+      Object.defineProperty(copy, "url", { value: real.url });
+      return copy;
+    };
+    for (const more of [{}, { rawFetch: onlyUrl }]) {
+      const e = await thrownBy(() => w.fetchOf("paymentAdapter", { paidProbeThresholdUsd: 0.01, ...more })(w.urls.alias));
+      expect(e?.reasonCode).toBe("PAYMENT_REQUIRED_AFTER_REDIRECT");
+    }
+    expect(w.seen()).toEqual({ oracleFees: 0, signed: [] });
+  });
+
   it("(control) an answer whose `url` is the address called, written another way, is paid as before", async () => {
     const paid = new URL(w.urls.paid);
     const spelled = `HTTP://127.0.0.1:${paid.port}/x/../paid#top`;
