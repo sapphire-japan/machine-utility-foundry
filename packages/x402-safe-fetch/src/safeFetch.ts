@@ -1519,7 +1519,7 @@ function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: 
   // - an adapter that answered the wrapper with null or undefined: this asks the payee once more without a
   //   signature, and the adapter a second time. If the adapter signs now, this sends the signed request, never
   //   following a redirect (test (6) of build-22 in p02Fixes22 comes through here); if it answers with nothing again,
-  //   the payee's 402 is handed back.
+  //   this asks the payee a third time without a signature and hands that answer back.
   const directAdapterFetch: FetchLike = async (input, init) => {
     const prepared = await prepareReplayableRequest(input, init);
     const first = await rawFetch(prepared.url, prepared.buildInit());
