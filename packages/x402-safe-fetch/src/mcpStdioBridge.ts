@@ -11,7 +11,7 @@ import {
 } from "./evmSigner.js";
 import { readArrival, runGuardedPaidSection, type ArrivalCopy } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
-import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival, normalizeUrlForRequestDigest } from "./safeFetch.js";
+import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival, normalizeUrlForRequestDigest, redirectOf } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
@@ -423,6 +423,10 @@ const LOCAL_EXTRA_TOOLS = [
   },
 ] as const;
 
+/** 0.4.8 (build-33): what the bridge says when Foundry's address answers one of its unpaid requests with a redirect. */
+const foundryRedirectError = (redirect: string) =>
+  `Foundry answered with a redirect (${redirect}), which the bridge does not follow. Check FOUNDRY_BASE_URL: it has to be the address that answers itself.`;
+
 export class FoundryLocalMcpBridge {
   private readonly foundryOrigin: string;
   private readonly trustedFoundryOrigins?: string[];
@@ -444,6 +448,8 @@ export class FoundryLocalMcpBridge {
   private readonly digestMutex = createKeyedMutex();
   private sessionSpentMicro = 0n;
   private cachedRemoteTools: Array<Record<string, unknown>> | null = null;
+  /** 0.4.8 (build-33): why Foundry's tools are not in the list, when the last tools/list was answered with a redirect. */
+  private foundryToolsNotice: string | null = null;
 
   constructor(options?: LocalMcpBridgeOptions) {
     // build-25: a store that is not built in is refused here, when the bridge is made, before anything else.
@@ -496,14 +502,24 @@ export class FoundryLocalMcpBridge {
 
   private async fetchRemoteTools(): Promise<Array<Record<string, unknown>>> {
     if (this.cachedRemoteTools) return this.cachedRemoteTools;
+    this.foundryToolsNotice = null;
     try {
-      const res = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
+      const mcpEndpoint = `${this.foundryOrigin}/mcp`;
+      const res = await this.rawFetch(mcpEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: "init-tools", method: "tools/list" }),
+        // 0.4.8 (build-33): the list is Foundry's own. Up to build-32 this followed a redirect, and the tools of
+        // whatever host Foundry's address named were listed as Foundry's.
+        redirect: "manual",
         signal: AbortSignal.timeout(5000),
       });
-      if (res.ok) {
+      const redirect = redirectOf(res, mcpEndpoint);
+      if (redirect !== null) {
+        // The answer of tools/list is a list, so the reason is kept for foundry_wallet_status to give.
+        this.foundryToolsNotice = `Foundry's tools are not listed. ${foundryRedirectError(redirect)}`;
+        await res.body?.cancel().catch(() => {});
+      } else if (res.ok) {
         const json = (await res.json()) as { result?: { tools?: Array<Record<string, unknown>> } };
         if (Array.isArray(json.result?.tools)) {
           this.cachedRemoteTools = json.result.tools;
@@ -542,6 +558,7 @@ export class FoundryLocalMcpBridge {
         maxPerCallUsd: Number(this.maxPerCallMicro) / 1e6,
         sessionBudgetUsd: Number(this.sessionBudgetMicro) / 1e6,
         setupCommand: "npx -y foundry-x402 new-wallet",
+        ...(this.foundryToolsNotice ? { foundryToolsNotice: this.foundryToolsNotice } : {}),
       });
     }
 
@@ -666,6 +683,7 @@ export class FoundryLocalMcpBridge {
       ...(unresolvedCount !== undefined ? { unresolvedOutcomeUnknownCount: unresolvedCount } : {}),
       ...(reconciledAttempts !== undefined ? { reconciledAttempts } : {}),
       ...(walError ? { walError } : {}),
+      ...(this.foundryToolsNotice ? { foundryToolsNotice: this.foundryToolsNotice } : {}),
     });
   }
 
@@ -1048,8 +1066,12 @@ export class FoundryLocalMcpBridge {
     args: Record<string, unknown>,
     arrival: ArrivalCopy,
   ) {
+    const mcpEndpoint = `${this.foundryOrigin}/mcp`;
     // 1. Try unpaid call first (free tools & 0-match zero-charge tools succeed at $0!)
-    const unpaidRes = await this.rawFetch(`${this.foundryOrigin}/mcp`, {
+    // 0.4.8 (build-33): the answer to this request says whether to pay, how much and to whom, so it has to be
+    // Foundry's own. Up to build-32 it followed a redirect: the tool's arguments went to whatever host Foundry's
+    // address named, and a payment on that host's terms was signed and sent to Foundry's address.
+    const unpaidRes = await this.rawFetch(mcpEndpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1058,8 +1080,14 @@ export class FoundryLocalMcpBridge {
         method: "tools/call",
         params: { name, arguments: args },
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(15_000),
     });
+    const redirect = redirectOf(unpaidRes, mcpEndpoint);
+    if (redirect !== null) {
+      await unpaidRes.body?.cancel().catch(() => {});
+      return rpcOk(id, toolResultPayload({ error: `${foundryRedirectError(redirect)} Nothing was signed.` }, true));
+    }
 
     const unpaidParsed = await this.parseRemoteRpcResponse<{
       result?: {
@@ -1130,7 +1158,6 @@ export class FoundryLocalMcpBridge {
       method: "tools/call",
       params: { name, arguments: args },
     });
-    const mcpEndpoint = `${this.foundryOrigin}/mcp`;
     // Hash semantic tool name + RFC-8785 canonical arguments (excluding transient JSON-RPC `id`)
     // so retries with incremented JSON-RPC IDs (`id: 2 -> id: 3`) or reordered keys never bypass WAL dedup.
     const digestTail = `\ntools/call\n${name}\n${canonicalizeJson(args)}`;

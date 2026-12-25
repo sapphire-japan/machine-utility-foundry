@@ -502,6 +502,31 @@ async function evaluateDeliveryHealth(
   return { outcome: "DELIVERED_VALID" };
 }
 
+/**
+ * 0.4.8 (build-33): for a request of the package's own to Foundry's address that carries no payment and is sent with
+ * redirect: "manual" (the bridge's tools/list and unpaid tools/call, the delivery feedback below). If the answer is a
+ * redirect, what there is to say of it, "HTTP 307, to <host>" (the host only if the answer names an address that can
+ * be read); otherwise null. A redirect is: one of the statuses fetch follows, handed back as it is; the browser's
+ * "opaqueredirect", which shows neither status nor address; or an answer marked `redirected`, from a `rawFetch` of
+ * the caller's that followed whatever it was told.
+ */
+export function redirectOf(res: Response, requestUrl: string): string | null {
+  const status = [301, 302, 303, 307, 308].includes(res.status) ? res.status : null;
+  // (`type` is read as a string: the types this is compiled against do not all list "opaqueredirect".)
+  if (status === null && (res.type as string) !== "opaqueredirect" && res.redirected !== true) return null;
+  const named = status !== null ? res.headers.get("location") : res.redirected === true ? res.url : null;
+  let host = "";
+  if (named) {
+    try {
+      host = new URL(named, requestUrl).host;
+    } catch {
+      // An address that cannot be read names no host.
+    }
+  }
+  const how = status !== null ? `HTTP ${status}` : res.redirected === true ? "followed by the fetch in use" : "not shown by the browser";
+  return `${how}${host ? `, to ${host}` : ""}`;
+}
+
 async function postDeliveryFeedbackWithRetry(params: {
   rawFetch: FetchLike;
   foundryOrigin: string;
@@ -516,8 +541,18 @@ async function postDeliveryFeedbackWithRetry(params: {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params.payload),
+      // 0.4.8 (build-33): the report is for Foundry. Up to build-32 it followed a redirect, and the report, signed
+      // by the payer, went to whatever host Foundry's address named; that host's answer was handed on as Foundry's.
+      redirect: "manual",
       signal: AbortSignal.timeout(params.timeoutMs),
     });
+    const redirect = redirectOf(res, endpoint);
+    if (redirect !== null) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(
+        `Foundry answered the delivery feedback with a redirect (${redirect}), which is not followed. The report was not delivered. Check foundryOrigin: it has to be the address that answers itself.`,
+      );
+    }
     const body = (await res.json().catch(() => null)) as DeliveryFeedbackResult | null;
     return { status: res.status, body };
   };
