@@ -8,6 +8,15 @@ export const LEGACY_FOUNDRY_ORIGINS = [
 export const OFFICIAL_BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 export const OFFICIAL_POLYGON_JPYC = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29";
 
+/**
+ * 0.4.8 (P0-3): this package as `npx` is told to run it, with this very version. Every command the package prints
+ * or returns for a user to run names it (the config of `new-wallet` since build-32; `--help`, the error of a missing
+ * key and the bridge's `howToFix` and `setupCommand` since build-33): without a version `npx` may run an older copy
+ * it has cached. Kept equal to package.json's version by test/p03CliVersionPin.test.ts. Not part of the package's
+ * exports.
+ */
+export const NPX_PACKAGE_SPEC = "foundry-x402@0.4.7";
+
 export type CounterpartyVerdict = "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY";
 export type SafeX402Policy =
   | "block-do-not-pay"

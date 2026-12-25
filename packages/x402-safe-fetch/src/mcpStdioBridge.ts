@@ -13,7 +13,7 @@ import { readArrival, runGuardedPaidSection, type ArrivalCopy } from "./paidSect
 import { WalLockError } from "./walLock.js";
 import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival, normalizeUrlForRequestDigest, redirectOf } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
-import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, NPX_PACKAGE_SPEC, OFFICIAL_BASE_USDC, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
   FileWriteAheadPaymentStore,
   InMemoryPaymentAttemptStore,
@@ -540,7 +540,7 @@ export class FoundryLocalMcpBridge {
           ? `Local x402 wallet private key (\`EVM_PRIVATE_KEY\`) is invalid (${this.privateKeyConfigError}).`
           : "Local x402 wallet private key (`EVM_PRIVATE_KEY`) is not configured.",
         howToFix: [
-          "1. Run `npx -y foundry-x402 new-wallet` in your terminal to generate an isolated micro-wallet.",
+          `1. Run \`npx -y ${NPX_PACKAGE_SPEC} new-wallet\` in your terminal to generate an isolated micro-wallet.`,
           "2. Fund it with $1.00 - $3.00 USDC on Base Mainnet (0 ETH gas required via EIP-3009).",
           "3. Add `\"env\": { \"EVM_PRIVATE_KEY\": \"0x<64-hex-chars>\" }` to your Claude Desktop / Cursor MCP config.",
         ],
@@ -557,7 +557,7 @@ export class FoundryLocalMcpBridge {
         network: "eip155:8453 (Base Mainnet USDC)",
         maxPerCallUsd: Number(this.maxPerCallMicro) / 1e6,
         sessionBudgetUsd: Number(this.sessionBudgetMicro) / 1e6,
-        setupCommand: "npx -y foundry-x402 new-wallet",
+        setupCommand: `npx -y ${NPX_PACKAGE_SPEC} new-wallet`,
         ...(this.foundryToolsNotice ? { foundryToolsNotice: this.foundryToolsNotice } : {}),
       });
     }

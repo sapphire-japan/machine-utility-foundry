@@ -7,7 +7,7 @@ import type {
   ParsedX402Challenge,
   X402PaymentAdapter,
 } from "./types.js";
-import { OFFICIAL_BASE_USDC } from "./types.js";
+import { NPX_PACKAGE_SPEC, OFFICIAL_BASE_USDC } from "./types.js";
 
 const DEFAULT_BASE_RPC_URLS = [
   "https://mainnet.base.org",
@@ -400,7 +400,7 @@ export function createBaseUsdcPaymentAdapter(
 ): X402PaymentAdapter & { readonly address: `0x${string}` } {
   if (typeof privateKeyHex !== "string" || !privateKeyHex.trim()) {
     throw new Error(
-      "EVM private key is required (set EVM_PRIVATE_KEY=0x...; generate an isolated micro-wallet with `npx -y foundry-x402 new-wallet`)",
+      `EVM private key is required (set EVM_PRIVATE_KEY=0x...; generate an isolated micro-wallet with \`npx -y ${NPX_PACKAGE_SPEC} new-wallet\`)`,
     );
   }
   const normalizedKey = privateKeyHex.trim().startsWith("0x")

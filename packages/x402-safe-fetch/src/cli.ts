@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { generateRandomEvmWallet } from "./evmSigner.js";
 import { FoundryLocalMcpBridge, type JsonRpcMessage } from "./mcpStdioBridge.js";
-import { DEFAULT_FOUNDRY_ORIGIN } from "./types.js";
+import { DEFAULT_FOUNDRY_ORIGIN, NPX_PACKAGE_SPEC } from "./types.js";
 
 interface MinimalNodeProcess {
   argv: string[];
@@ -28,7 +28,7 @@ function printNewWalletGuide(): void {
           command: "npx",
           // 0.4.8 (P0-3): the config names this very version, as the README's does. Without a version `npx` may
           // run an older copy it has cached. Kept equal to package.json's version by test/p03CliVersionPin.test.ts.
-          args: ["-y", "foundry-x402@0.4.7", "mcp"],
+          args: ["-y", NPX_PACKAGE_SPEC, "mcp"],
           env: {
             EVM_PRIVATE_KEY: wallet.privateKey,
             MAX_PAYMENT_USD: "0.05",
@@ -69,8 +69,8 @@ function printHelp(): void {
     "foundry-x402 — Safe x402 Fetch SDK & Local Auto-Paying MCP Bridge",
     "",
     "Commands:",
-    "  npx -y foundry-x402 mcp          Start local MCP stdio bridge for Claude Desktop / Cursor",
-    "  npx -y foundry-x402 new-wallet   Generate a dedicated micro-wallet & print MCP config JSON",
+    `  npx -y ${NPX_PACKAGE_SPEC} mcp          Start local MCP stdio bridge for Claude Desktop / Cursor`,
+    `  npx -y ${NPX_PACKAGE_SPEC} new-wallet   Generate a dedicated micro-wallet & print MCP config JSON`,
     "",
     "Environment Variables (for `mcp` mode):",
     "  EVM_PRIVATE_KEY      0x... private key of isolated low-balance Base Mainnet USDC wallet",
