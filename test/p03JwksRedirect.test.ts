@@ -33,8 +33,11 @@ describe("P0-3 JWKS: the Oracle's keys are taken from the pinned URL itself, nev
       s.listen(0, "127.0.0.1", () => res(`http://127.0.0.1:${(s.address() as AddressInfo).port}`));
     });
 
-  /** The pinned host, and another host with keys of its own. The pinned host answers with its keys, or with a 307 to the other. */
-  async function world(pinnedAnswers: "its own keys" | "a 307 to the other host") {
+  /**
+   * The pinned host, and another host with keys of its own. The pinned host answers with its keys, or with a 307 to
+   * the other; the body of that 307 is a line of text, or (the third kind) the other host's key set itself.
+   */
+  async function world(pinnedAnswers: "its own keys" | "a 307 to the other host" | "a 307 to the other host, with that host's keys as its body") {
     const pinnedGot: string[] = [];
     const otherGot: string[] = [];
     const pinnedKeys = JSON.stringify(await getFoundryPublicJwks(PINNED_SEED));
@@ -46,7 +49,7 @@ describe("P0-3 JWKS: the Oracle's keys are taken from the pinned URL itself, nev
     const pinned = await listen((req, res) => {
       pinnedGot.push(req.url ?? "");
       if (pinnedAnswers === "its own keys") res.writeHead(200, { "content-type": "application/json" }).end(pinnedKeys);
-      else res.writeHead(307, { location: `${other}${JWKS_PATH}` }).end(BODY_OF_THE_3XX);
+      else res.writeHead(307, { location: `${other}${JWKS_PATH}` }).end(pinnedAnswers === "a 307 to the other host" ? BODY_OF_THE_3XX : otherKeys);
     });
     /** A signature over DIGEST that names the pinned URL as the place of its keys, made with one of the two keys. */
     const signedWith = async (seed: string) => (await signFoundryVerdictDigest(DIGEST, pinned, seed))!;
@@ -92,6 +95,28 @@ describe("P0-3 JWKS: the Oracle's keys are taken from the pinned URL itself, nev
     expect(r.accepted).toBe(false);
     expect(r.error?.message).toMatch(why);
     expect(allText(r.error)).not.toContain(BODY_OF_THE_3XX);
+  });
+
+  // build-31c. Each test above asks its verifier once, so none of them sees whether the keys of a refused answer were
+  // kept. If they were (the check of res.redirected moved below the line that stores the keys), the first call would
+  // still be refused, and the second would find the other host's keys stored and accept its signature.
+  // The 307 here carries the other host's key set as its own body: with Node's fetch the 3xx is handed back, and it
+  // is this body that would be stored if the check of the status (res.ok) moved below the line that stores the keys.
+  // With a line of text as the body, that change would only fail at reading the body, and no test would see it.
+  it.each([
+    ["a rawFetch of your own that follows whatever it is asked", followsAnyway, /^Failed to fetch Foundry JWKS: .*redirect/],
+    ["Node's fetch", undefined, /^Failed to fetch Foundry JWKS \(307\)$/],
+  ] as const)("(%s) the keys of a refused answer are not kept: the same verifier, asked again, refuses again and asks the pinned host again", async (_n, rawFetch, why) => {
+    const w = await world("a 307 to the other host, with that host's keys as its body");
+    const verifier = new JwksVerdictVerifier({ foundryOrigin: w.pinned, ...(rawFetch ? { rawFetch } : {}) });
+    const attestation = await w.signedWith(OTHER_SEED);
+    for (const call of ["first", "second"]) {
+      const r = await ended(verifier.verifyAttestation(attestation, DIGEST));
+      expect(r.accepted, `${call} call`).toBe(false);
+      expect(r.error?.message, `${call} call`).toMatch(why);
+    }
+    // nothing was stored after the first call: the second one asked the pinned host again
+    expect(w.pinnedGot).toEqual([JWKS_PATH, JWKS_PATH]);
   });
 
   it("(as in 0.4.7) when the request for the keys itself fails, the caller gets that very error, not one made out of it", async () => {
