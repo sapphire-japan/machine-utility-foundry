@@ -10,7 +10,7 @@
 //   other     the host the redirect points to. /mcp answers every request with a tool list and with "payment
 //             required" (payTo: other); /v1/oracle/delivery-feedback answers 200
 //   payee     /paid: 402 (payTo: payee), and 200 with a settlement receipt once signed
-//   rpc       answers every JSON-RPC call with "0x0"
+//   rpc       the chain: a newest block of this second, and nothing was ever paid on it
 import { createServer } from "node:http";
 
 const KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
@@ -62,7 +62,14 @@ export async function bridgeWorld(sdk) {
     return `${req.method} ${req.url}${says}`;
   };
 
-  const rpc = await listen((req, res, body) => json(res, { jsonrpc: "2.0", id: JSON.parse(body).id, result: "0x0" }));
+  // The chain: its newest block is of this second, and no authorization was ever used on it (nothing was paid).
+  const rpc = await listen((req, res, body) => {
+    const q = JSON.parse(body);
+    if (q.method === "eth_getBlockByNumber") {
+      return json(res, { jsonrpc: "2.0", id: q.id, result: { number: "0x10", timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}`, hash: `0x${"ab".repeat(32)}` } });
+    }
+    json(res, { jsonrpc: "2.0", id: q.id, result: `0x${"0".repeat(64)}` });
+  });
   const payee = await listen((req, res) => {
     if (!noteSigned(req, "payee")) return void res.writeHead(402, { "PAYMENT-REQUIRED": challenge(PAY_TO.payee, "3000") }).end();
     json(res, { from: "payee" }, { "PAYMENT-RESPONSE": b64({ success: true, transaction: `0x${"ab".repeat(32)}`, network: "eip155:8453" }) });
@@ -101,7 +108,7 @@ export async function bridgeWorld(sdk) {
   const named = (text) => String(text).replaceAll(new URL(other.origin).host, "the-other-host").replaceAll(new URL(foundry.origin).host, "foundry-host");
   const servers = [rpc, payee, other, foundry];
   const w = {
-    urls: { paid: `${payee.origin}/paid` },
+    urls: { paid: `${payee.origin}/paid`, foundry: foundry.origin },
     /** How Foundry's address answers from now on: null (it is Foundry) or a 3xx status. */
     answerWith: (s) => void (status = s),
     bridge: (more = {}) => new sdk.FoundryLocalMcpBridge({ foundryOrigin: foundry.origin, privateKeyHex: KEY, rpcUrls: [rpc.origin], rawFetch: localOnly, ...more }),
@@ -115,6 +122,7 @@ export async function bridgeWorld(sdk) {
         ...more,
       }),
     localOnly,
+    rpcUrl: rpc.origin,
     named,
     seen: () => ({ atOther: [...atOther], atFoundry: [...atFoundry], signed: [...signed] }),
     reset: () => {

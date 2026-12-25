@@ -3,12 +3,14 @@ export interface BridgeLike {
   handleRpcMessage(msg: { jsonrpc: "2.0"; id: number; method: string; params?: Record<string, unknown> }): Promise<unknown>;
 }
 export interface BridgeWorld {
-  urls: { paid: string };
+  urls: { paid: string; foundry: string };
   /** How Foundry's address answers from now on: null (it is Foundry) or a 3xx status, to the other host. */
   answerWith(status: number | null): void;
   bridge(more?: Record<string, unknown>): BridgeLike;
   fetch(more?: Record<string, unknown>): (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
   localOnly(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+  /** The address of the world's chain (JSON-RPC). */
+  rpcUrl: string;
   /** The text with the other host and Foundry's host written by name (their ports differ from run to run). */
   named(text: unknown): string;
   seen(): { atOther: string[]; atFoundry: string[]; signed: string[] };
