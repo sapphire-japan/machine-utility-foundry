@@ -1510,6 +1510,12 @@ export function createSafeX402FetchWithArrival(options: CreateSafeX402FetchOptio
 
 function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: ArrivalCopy | undefined): SafeX402Fetch {
   const rawFetch = options.rawFetch ?? globalThis.fetch.bind(globalThis);
+  // build-33 (relay 49), kept as it is: with a `paymentAdapter` as the types have it, nothing calls this. The wrapper
+  // made below signs with the adapter itself and sends the signed request with `rawFetch`; it asks its `paidFetch`
+  // (this) only when the adapter gave it no headers. That takes what the types do not allow: no `paymentAdapter` at
+  // all with `attemptStore: false` (this throws on the adapter that is not there, and the call ends as "outcome
+  // unknown" with nothing signed), or an adapter that answers with nothing (this asks the payee once more, gets
+  // nothing again, and hands back the 402). Both were the same in 0.4.7.
   const directAdapterFetch: FetchLike = async (input, init) => {
     const prepared = await prepareReplayableRequest(input, init);
     const first = await rawFetch(prepared.url, prepared.buildInit());
