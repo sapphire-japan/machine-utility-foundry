@@ -26,7 +26,9 @@ function printNewWalletGuide(): void {
       mcpServers: {
         "foundry-x402": {
           command: "npx",
-          args: ["-y", "foundry-x402", "mcp"],
+          // 0.4.8 (P0-3): the config names this very version, as the README's does. Without a version `npx` may
+          // run an older copy it has cached. Kept equal to package.json's version by test/p03CliVersionPin.test.ts.
+          args: ["-y", "foundry-x402@0.4.7", "mcp"],
           env: {
             EVM_PRIVATE_KEY: wallet.privateKey,
             MAX_PAYMENT_USD: "0.05",
