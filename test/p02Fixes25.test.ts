@@ -343,12 +343,14 @@ describe.each(ENTRIES)("build-26, %s: the gate after the review of build-25", { 
     },
   );
 
-  it("(1) undefined, null and false are 'no store', each as it was at this entry", async () => {
-    const isBridge = name === "new FoundryLocalMcpBridge";
+  // 0.4.8 (P0-3, build-32): null is the same as undefined at every entry. Up to 0.4.7 createSafeX402Fetch took a
+  // null (from JavaScript; the type does not allow it) as "no record" and paid the same call twice here.
+  it("(1) undefined and null are 'nothing written' (the entry's default), false is 'no record'; none of them is a store of your own", async () => {
+    const byDefault = name === "wrapFetchWithSafeX402" ? 2 : 1; // createSafeX402Fetch and the bridge: an in-memory store; the wrapper: none
     // The same call at once, twice: paid once where a record is kept, twice where none is.
     const paid: Array<[unknown, number]> = [
-      [undefined, name === "wrapFetchWithSafeX402" ? 2 : 1], // createSafeX402Fetch and the bridge: an in-memory store
-      [null, isBridge ? 1 : 2], // the SDK: no record; the bridge: its default in-memory store
+      [undefined, byDefault],
+      [null, byDefault],
       [false, 2], // no record
     ];
     for (const [value, expected] of paid) {

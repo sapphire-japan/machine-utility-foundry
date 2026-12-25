@@ -1440,8 +1440,11 @@ function createSafeX402FetchInner(options: CreateSafeX402FetchOptions, arrival: 
   };
   const wrapOptions = {
     ...options,
+    // 0.4.8 (P0-3): null is the same as nothing written here (the default store in memory), as it is in the bridge.
+    // Up to 0.4.7 a null (which the type does not allow, so from JavaScript only) fell through as "no record".
+    // "No record" is `false` alone.
     attemptStore:
-      options.attemptStore === undefined
+      options.attemptStore === undefined || (options.attemptStore as unknown) === null
         ? new InMemoryPaymentAttemptStore()
         : options.attemptStore,
   };
