@@ -395,17 +395,6 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     let recent = store?.findRecentReconciledSettled
       ? await store.findRecentReconciledSettled(p.requestDigest, p.settledRetryCooldownMs, nowMs)
       : null;
-    // 0.4.8 (build-33): so a store in memory is asked for every record found paid within the wait, and the path says
-    // which of them are records of this call (the newest one counts). Up to build-32 only the question above was
-    // asked, under the call's own digest, and a bridge given the same store with Foundry's address spelled another
-    // way signed the same call again within the wait.
-    if (!recent && p.sameCallDigests && store?.listRecentReconciledSettled && !store.withPaymentLock) {
-      const found = await store.listRecentReconciledSettled(p.settledRetryCooldownMs, nowMs);
-      await learn(found);
-      for (const r of found) {
-        if (digests.has(r.requestDigest) && (!recent || Date.parse(r.updatedAtUtc) > Date.parse(recent.updatedAtUtc))) recent = r;
-      }
-    }
     if (!recent) recent = await p.localCooldownGet(nowMs);
     return recent ? { kind: "cooldown", record: recent } : null;
   };
@@ -413,6 +402,26 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     const all = store?.listUnresolved ? await store.listUnresolved() : [];
     if (p.sameCallDigests) await learn(all);
     return all.filter((u) => digests.has(u.requestDigest) && isUnresolved(u));
+  };
+  /**
+   * 0.4.8 (build-33), a store in memory: the wait after a payment found on chain, for a record of this call that was
+   * written another way. The store is asked for every record found paid within the wait, and the path says which of
+   * them are records of this call (the newest one counts). Up to build-32 the store was asked under the call's own
+   * digest alone (in `cooldownBlock`), and a bridge given the same store with Foundry's address spelled another way
+   * signed the same call again within the wait.
+   * It is asked each time straight after the unresolved records were read, never before: a record that goes from
+   * undecided to found-paid is then seen in one of the two lists whenever that happens (undecided when the first
+   * was read, or found paid when the second is).
+   */
+  const waitUnderAnotherSpelling = async (): Promise<PaidSectionBlock | null> => {
+    if (p.settledRetryCooldownMs <= 0 || !p.sameCallDigests || !store?.listRecentReconciledSettled || store.withPaymentLock) return null;
+    const found = await store.listRecentReconciledSettled(p.settledRetryCooldownMs, p.arrival.atMs);
+    await learn(found);
+    let newest: PaymentAttemptRecord | null = null;
+    for (const r of found) {
+      if (digests.has(r.requestDigest) && (!newest || Date.parse(r.updatedAtUtc) > Date.parse(newest.updatedAtUtc))) newest = r;
+    }
+    return newest ? { kind: "cooldown", record: newest } : null;
   };
   const signNow = async (lock: PaymentLock | null): Promise<PassResult<T>> => {
     await lock?.assertHeld();
@@ -428,8 +437,9 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       const block = await cooldownBlock();
       if (block) return { block };
       const matching = await unresolvedOfRequest();
-      if (matching.length === 0) return signNow(lock);
-      return { matching };
+      if (matching.length > 0) return { matching };
+      const waiting = await waitUnderAnotherSpelling();
+      return waiting ? { block: waiting } : signNow(lock);
     });
     if ("block" in first) return p.onBlocked(first.block);
     if ("done" in first) return first.done;
@@ -458,6 +468,8 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       const block = await cooldownBlock();
       if (block) return { block };
       const now = await unresolvedOfRequest();
+      const waiting = await waitUnderAnotherSpelling();
+      if (waiting) return { block: waiting };
       const byId = new Map(now.map((r) => [r.attemptId, r] as const));
       // The records as they are in the WAL now, in any state (shared stores only).
       const current = store?.listAttemptsOfRequest ? new Map<string, PaymentAttemptRecord>() : null;
