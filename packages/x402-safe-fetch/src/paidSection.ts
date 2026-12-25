@@ -50,8 +50,12 @@ export interface GuardedPaidSectionParams<T> {
    * given records the section has just read, and answers, for each record that its writer wrote in another way than
    * this path writes (the MCP bridge: Foundry's address spelled differently), the `requestDigest` this very call has
    * when written that way. From then on the section takes a record under `requestDigest` or under any digest
-   * answered so far as a record of this call, in everything it reads. What the path writes, and what is told apart
-   * inside this process (the digest mutex, callLedger.ts, the local cooldown), stays under `requestDigest` alone.
+   * answered so far as a record of this call, in every list of records it reads: the copy taken when the call
+   * arrived, the WAL inside the lock, the unresolved records, and the records as they are now in pass 2. What the
+   * path writes, and what is told apart inside this process (the digest mutex, callLedger.ts, the local cooldown),
+   * stays under `requestDigest` alone; so does the store's own answer about the wait after a payment found on
+   * chain (`findRecentReconciledSettled`). On a store shared between processes the first two lists cover that wait.
+   * A store in memory lists its unresolved records only, so there the wait is not seen under another spelling.
    * Absent: `requestDigest` alone, as up to 0.4.7.
    */
   sameCallDigests?(records: readonly PaymentAttemptRecord[]): Promise<Iterable<string>>;
@@ -379,7 +383,8 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     if (p.settledRetryCooldownMs <= 0) return null;
     // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
     // 0.4.8 (P0-3 C): asked under the call's own digest only. On a shared store a record of this call written
-    // another way was already judged by ranTogether, from the arrival copy and the WAL as it is now.
+    // another way was already judged by ranTogether, from the arrival copy and the WAL as it is now. A store in
+    // memory has neither: one that several bridges were given does not show this wait under another spelling.
     const nowMs = store && !store.withPaymentLock ? p.arrival.atMs : Date.now();
     let recent = store?.findRecentReconciledSettled
       ? await store.findRecentReconciledSettled(p.requestDigest, p.settledRetryCooldownMs, nowMs)

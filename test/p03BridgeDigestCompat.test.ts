@@ -10,6 +10,8 @@
  *     how), read by this version under another spelling: undecided ones, and decided ones.
  *  2. Which spellings are one address, and which are not (two bridges of this version).
  *  3. What this version writes is what 0.4.7 wrote, so a 0.4.7 client with the same spelling still finds it.
+ *  4. Where "a record of this call" begins and ends: a record under another spelling that appears after this call
+ *     arrived; a record of another call at the same address; records whose address is no address.
  * No network: Foundry's /mcp, the chain and its RPC are the `world` below (as in p03BridgeDigest.test.ts).
  */
 import { createHash } from "node:crypto";
@@ -116,8 +118,8 @@ const bridge = (w: World, wal: string, foundryOrigin: string, more: { settledRet
     walFilePath: wal,
     ...more,
   });
-const call = async (b: FoundryLocalMcpBridge) => {
-  const r = (await b.handleRpcMessage({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: TOOL, arguments: ARGS } })) as any;
+const call = async (b: FoundryLocalMcpBridge, args: Record<string, unknown> = ARGS, name = TOOL) => {
+  const r = (await b.handleRpcMessage({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } })) as any;
   return { isError: r.result.isError === true, ...r.result.structuredContent } as Record<string, any>;
 };
 const records = async (wal: string) => (await new FileWriteAheadPaymentStore(wal).walView()).records;
@@ -242,6 +244,76 @@ describe.each([
   });
 });
 
+describe("P0-3 C (build-32): where 'a record of this call' begins and ends", { timeout: 30_000 }, () => {
+  // The record is not in the WAL when this call arrives, and it is settled before this call is inside the lock: it is
+  // in neither the copy taken at arrival nor the list of unresolved records. Only the WAL as it is read inside the
+  // lock shows it, and that read has to take the other spelling too.
+  it.each(OTHER_SPELLING)("(this call as %s) the same call is signed and answered through a bridge spelled as %s after this call arrived and before it is inside the lock: not signed again", async (mine, other) => {
+    const wal = newWal();
+    const w = world();
+    const theOther = bridge(w, wal, ORIGIN[other]);
+    let started = false;
+    let otherAnswer: Record<string, any> | null = null;
+    // This call's first request (unsigned: "what does it cost?") is held until the other bridge's whole call is over.
+    const held: World = {
+      signed: w.signed,
+      rawFetch: async (input, init = {}) => {
+        if (!started && !String(input).startsWith(RPC) && !new Headers(init.headers).get("payment-signature")) {
+          started = true;
+          otherAnswer = await call(theOther);
+        }
+        return w.rawFetch(input, init);
+      },
+    };
+    const answer = await call(bridge(held, wal, ORIGIN[mine]));
+    expect(otherAnswer!.isError, "the other bridge's call").toBe(false);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.isError).toBe(true);
+    const [[paidId, paidState]] = (await states(wal)) as [[string, string]];
+    expect(String(answer.error)).toContain(`attempt ${paidId}`);
+    expect(String(answer.error)).toContain("while this call was waiting");
+    expect([paidState, (await states(wal)).length]).toEqual(["SETTLED_CONFIRMED", 1]);
+  });
+
+  // The other way round: a record at the same address, under another spelling, that is NOT this call (the same tool
+  // with other arguments, or another tool with the same arguments) is left alone, and this call is paid.
+  it.each(OTHER_SPELLING)("(written as %s, read as %s) an undecided record of another call at the same address is not this call's: this call is signed, and that record is left as it is", async (writer, reader) => {
+    const c = written(writer, "OUTCOME_UNKNOWN");
+    for (const [args, name] of [[{ q: "other" }, TOOL], [ARGS, "another_paid_tool"]] as const) {
+      const wal = walWith(c.lines);
+      const w = world({ onChain: [c.nonce] });
+      const answer = await call(bridge(w, wal, ORIGIN[reader]), args, name);
+      expect(answer.isError, name).toBe(false);
+      expect(w.signed, `${name}: signed requests were sent to`).toHaveLength(1);
+      const after = await records(wal);
+      expect(after.find((r) => r.attemptId === c.attemptId)?.state, name).toBe("OUTCOME_UNKNOWN");
+      expect(after.filter((r) => r.attemptId !== c.attemptId).map((r) => r.state), name).toEqual(["SETTLED_CONFIRMED"]);
+    }
+  });
+
+  // Lines no version of this package writes (a WAL edited by hand, or by something else): the address of a record is
+  // looked at before anything is made of it.
+  it("undecided records whose address is empty, not a URL, not a string, or very long neither stop a call nor are taken for it", async () => {
+    const like = JSON.parse(written("normal", "OUTCOME_UNKNOWN").lines[0]!).record as Record<string, unknown>;
+    const odd: Array<[string, unknown]> = [
+      ["odd-empty", ""],
+      ["odd-words", "not a url at all"],
+      ["odd-number", 5],
+      ["odd-null", null],
+      ["odd-object", { a: 1 }],
+      ["odd-long", `https://${"a".repeat(300_000)}.example/mcp`],
+    ];
+    const wal = walWith(odd.map(([attemptId, targetUrl]) => JSON.stringify({ op: "insert", record: { ...like, attemptId, requestDigest: sha256(attemptId), targetUrl } })));
+    const w = world();
+    const answer = await call(bridge(w, wal, ORIGIN.capitals));
+    expect(answer.isError).toBe(false);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    const after = await records(wal);
+    expect(after.filter((r) => r.attemptId.startsWith("odd-")).map((r) => [r.attemptId, r.state])).toEqual(odd.map(([attemptId]) => [attemptId, like.state]));
+    expect(after.filter((r) => !r.attemptId.startsWith("odd-")).map((r) => r.state)).toEqual(["SETTLED_CONFIRMED"]);
+  });
+});
+
 describe("P0-3 C (build-32): which spellings are one address (two bridges of this version on one WAL)", { timeout: 30_000 }, () => {
   /** A call whose answer was lost through `first`; then the same call through `second`. How many signed requests went out. */
   const lostThenAgain = async (first: string, second: string) => {
@@ -281,9 +353,13 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
     expect(answers.filter((a) => !a.isError)).toHaveLength(1);
   });
 
-  // No WAL file: one store in memory that two bridges of one process were both given. There the only thing a call
-  // reads is the list of unresolved records, so this holds that list being read by the wider rule as well.
-  // (Two such bridges called at once are not held apart, with one spelling or two: each has its own queue.)
+  // No WAL file: one store in memory that two bridges of one process were both given (the README promises the
+  // store in memory within one bridge; this is outside it). Such a store shows a call no copy of itself, so an
+  // undecided record reaches the call through the list of unresolved records alone: this holds that list being read
+  // by the wider rule as well.
+  // Not held on such a store, with this version as before: the wait after a record was found paid on chain is asked
+  // for under the call's own digest (a bridge remembers its own), so a bridge spelled a third way pays within it;
+  // and two such bridges called at once are not held apart, with one spelling or two: each has its own queue.
   it("two bridges on one store in memory: a call whose answer was lost through one is not paid again through the other", async () => {
     const attemptStore = new InMemoryPaymentAttemptStore();
     const w = world({ loseAnswerOf: 1 });
