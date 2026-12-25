@@ -1,0 +1,186 @@
+/**
+ * P0-3, build-33 (relay 49, 1.4): the wait after a payment was found on chain, and a record written under another
+ * spelling of Foundry's address.
+ *
+ * A call whose answer was lost leaves an undecided record. When the chain shows that it was paid, the record becomes
+ * RECONCILED_SETTLED and the same call is not signed again for settledRetryCooldownMs (120 s by default). Since
+ * build-32 the bridge takes a record written under another spelling of its own address (the host in capitals, :443, a
+ * dot after the host) as a record of the same call. On a WAL file that covers this wait as well: it is read from the
+ * records. On one store in memory that two bridges were given it did not:
+ *   - the store was asked for a record found paid under the call's own digest alone, and a store in memory shows
+ *     nothing else of a record that is no longer undecided;
+ *   - the bridge's own memory of the wait was kept under the digest of the record (foundry_wallet_status) and asked
+ *     for under the digest of the call.
+ * So a bridge spelled another way signed the same call again within the wait, even straight after it had found the
+ * payment on chain itself (the outside review of bee9beb, 3-2).
+ *
+ * What is asked for here: within the wait the same call is not signed again through a bridge of any of these
+ * spellings, whoever found the payment and however (its own next call, or foundry_wallet_status). After the wait the
+ * call is a new call, and another call is never held.
+ * No network: Foundry's /mcp, the chain and its RPC are the `world` below (as in p03BridgeDigestCompat.test.ts).
+ */
+import { describe, expect, it } from "vitest";
+import { FoundryLocalMcpBridge, InMemoryPaymentAttemptStore, OFFICIAL_BASE_USDC } from "../packages/x402-safe-fetch/src/index.js";
+
+const KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
+const HOST = "foundry.example.test";
+const RPC = "https://rpc.example.test";
+const TOOL = "paid_tool";
+const ARGS = { q: "same" };
+const b64 = (o: unknown) => btoa(JSON.stringify(o));
+const ORIGIN = {
+  normal: `https://${HOST}`,
+  capitals: `https://${HOST.toUpperCase()}`,
+  port443: `https://${HOST}:443`,
+  dot: `https://${HOST}.`,
+} as const;
+type Spelling = keyof typeof ORIGIN;
+
+/** Foundry's /mcp under any spelling of the one host, the chain (a signed request that arrived is paid), and its RPC. */
+function world(opts: { loseAnswerOf?: number } = {}) {
+  const signed: string[] = []; // the URL each signed request was sent to, as it was written
+  const onChain = new Set<string>();
+  const rawFetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const url = String(input);
+    if (url.startsWith(RPC)) {
+      const q = JSON.parse(String(init.body));
+      if (q.method === "eth_getBlockByNumber") {
+        const timestamp = `0x${Math.floor(Date.now() / 1000).toString(16)}`;
+        return Response.json({ jsonrpc: "2.0", id: q.id, result: { number: "0x10", timestamp, hash: `0x${"ab".repeat(32)}` } });
+      }
+      const used = onChain.has(`0x${String(q.params[0].data).slice(-64)}`);
+      return Response.json({ jsonrpc: "2.0", id: q.id, result: `0x${"0".repeat(63)}${used ? "1" : "0"}` });
+    }
+    const u = new URL(url);
+    if (u.hostname.replace(/\.+$/, "") !== HOST || !u.pathname.endsWith("/mcp")) throw new Error(`the test's world has no ${url}`);
+    const signature = new Headers(init.headers).get("payment-signature");
+    if (!signature) {
+      const required = b64({
+        x402Version: 2,
+        accepts: [{ scheme: "exact", network: "eip155:8453", asset: OFFICIAL_BASE_USDC, payTo: `0x${"11".repeat(20)}`, amount: "2000", maxTimeoutSeconds: 300 }],
+      });
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { structuredContent: { paymentRequired: true, paymentRequiredHeaderBase64: required } } });
+    }
+    const nonce = JSON.parse(atob(signature)).payload.authorization.nonce as string;
+    onChain.add(nonce.toLowerCase());
+    signed.push(url);
+    if (signed.length === opts.loseAnswerOf) throw new TypeError("fetch failed (the answer was lost; the test)");
+    return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [] } });
+  };
+  return { rawFetch, signed };
+}
+type World = ReturnType<typeof world>;
+
+const onStore = (w: World, attemptStore: InMemoryPaymentAttemptStore, spelling: Spelling, more: { settledRetryCooldownMs?: number } = {}) =>
+  new FoundryLocalMcpBridge({ foundryOrigin: ORIGIN[spelling], privateKeyHex: KEY, rpcUrls: [RPC], rawFetch: w.rawFetch, dnsLookup: async () => ["93.184.216.34"], attemptStore, ...more });
+const tool = async (b: FoundryLocalMcpBridge, name: string, args: Record<string, unknown>) => {
+  const r = (await b.handleRpcMessage({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } })) as any;
+  return { isError: r.result.isError === true, ...r.result.structuredContent } as Record<string, any>;
+};
+const call = (b: FoundryLocalMcpBridge, args: Record<string, unknown> = ARGS) => tool(b, TOOL, args);
+/** foundry_wallet_status({ reconcile: true }): what it found for each undecided record. */
+const foundByStatus = async (b: FoundryLocalMcpBridge) => ((await tool(b, "foundry_wallet_status", { reconcile: true })).reconciledAttempts ?? []).map((a: { status: string }) => a.status);
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** [the spelling of the bridge whose answer was lost, the spelling of the bridge that makes the same call afterwards] */
+const PAIRS: Array<[Spelling, Spelling]> = [
+  ["capitals", "normal"],
+  ["normal", "dot"],
+  ["port443", "capitals"],
+  ["dot", "port443"],
+];
+
+describe("P0-3 build-33 (1.4): two bridges on one store in memory, the wait after a payment was found on chain", { timeout: 30_000 }, () => {
+  it.each(PAIRS)("(lost through %s) the bridge spelled %s finds the payment itself by foundry_wallet_status, then makes the same call: not signed again", async (first, second) => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    expect((await call(onStore(w, store, first))).isError).toBe(true);
+    const other = onStore(w, store, second);
+    expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+    const answer = await call(other);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.isError).toBe(true);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  it.each(PAIRS)("(lost through %s) that bridge finds the payment by its own next call, then the bridge spelled %s makes the same call: not signed again", async (first, second) => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    const one = onStore(w, store, first);
+    expect((await call(one)).isError).toBe(true);
+    expect((await call(one)).error).toMatch(/settled on-chain \(RECONCILED_SETTLED\)/);
+    const answer = await call(onStore(w, store, second));
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  it.each(PAIRS)("(lost through %s) that bridge finds the payment by foundry_wallet_status, then the bridge spelled %s makes the same call: not signed again", async (first, second) => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    const one = onStore(w, store, first);
+    expect((await call(one)).isError).toBe(true);
+    expect(await foundByStatus(one)).toEqual(["SETTLED"]);
+    const answer = await call(onStore(w, store, second));
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  // The store in memory drops a record found paid after `retainSettledMs` (the option's own words: keep it at least as
+  // long as the wait). With 0 it is gone at once, and what is left is what the bridge itself remembers.
+  it("the store no longer holds the record (retainSettledMs: 0): the bridge that found the payment itself still waits, under another spelling too", async () => {
+    const store = new InMemoryPaymentAttemptStore({ retainSettledMs: 0 });
+    const w = world({ loseAnswerOf: 1 });
+    expect((await call(onStore(w, store, "capitals"))).isError).toBe(true);
+    const other = onStore(w, store, "normal");
+    expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+    expect(store.getAll(), "records the store still holds").toHaveLength(0);
+    const answer = await call(other);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  describe("(controls: these pass before the fix and must keep passing)", () => {
+    it("one spelling: the bridge that found the payment by foundry_wallet_status does not sign the same call again", async () => {
+      const store = new InMemoryPaymentAttemptStore();
+      const w = world({ loseAnswerOf: 1 });
+      const one = onStore(w, store, "capitals");
+      expect((await call(one)).isError).toBe(true);
+      expect(await foundByStatus(one)).toEqual(["SETTLED"]);
+      expect((await call(one)).error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+      expect(w.signed).toHaveLength(1);
+    });
+
+    it("once the wait is over, the same call through the bridge spelled another way is a new call: signed and answered", async () => {
+      const store = new InMemoryPaymentAttemptStore();
+      const w = world({ loseAnswerOf: 1 });
+      const short = { settledRetryCooldownMs: 300 };
+      expect((await call(onStore(w, store, "capitals", short))).isError).toBe(true);
+      const other = onStore(w, store, "normal", short);
+      expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+      await sleep(400);
+      expect((await call(other)).isError).toBe(false);
+      expect(w.signed).toHaveLength(2);
+    });
+
+    it("another call (other arguments) is not held by the wait: signed and answered", async () => {
+      const store = new InMemoryPaymentAttemptStore();
+      const w = world({ loseAnswerOf: 1 });
+      expect((await call(onStore(w, store, "capitals"))).isError).toBe(true);
+      const other = onStore(w, store, "normal");
+      expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+      expect((await call(other, { q: "another" })).isError).toBe(false);
+      expect(w.signed).toHaveLength(2);
+    });
+
+    it("no wait asked for (settledRetryCooldownMs: 0): the same call is signed again, as with one spelling", async () => {
+      const store = new InMemoryPaymentAttemptStore();
+      const w = world({ loseAnswerOf: 1 });
+      const none = { settledRetryCooldownMs: 0 };
+      expect((await call(onStore(w, store, "capitals", none))).isError).toBe(true);
+      const other = onStore(w, store, "normal", none);
+      expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+      expect((await call(other)).isError).toBe(false);
+      expect(w.signed).toHaveLength(2);
+    });
+  });
+});
