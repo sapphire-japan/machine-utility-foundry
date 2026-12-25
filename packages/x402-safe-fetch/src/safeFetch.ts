@@ -186,7 +186,7 @@ function normalizeEndpointPathOnly(rawUrl: string): string {
 
 function extractNormalizedHostname(rawUrl: string): string {
   try {
-    return new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+    return withoutTrailing(new URL(rawUrl).hostname.toLowerCase(), ".");
   } catch {
     return "";
   }
@@ -218,7 +218,7 @@ function resolveDynamicPriceMultiplier(
       if (normKey === normTargetNoQuery) {
         pathMatchVal = rawMult;
       }
-    } else if (targetHost && keyTrimmed.toLowerCase().replace(/\.+$/, "") === targetHost) {
+    } else if (targetHost && withoutTrailing(keyTrimmed.toLowerCase(), ".") === targetHost) {
       hostMatchVal = rawMult;
     }
   }

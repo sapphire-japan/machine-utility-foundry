@@ -24,6 +24,7 @@ import {
   isValidEvmPayTo,
   parseX402Challenge,
   usdToMicroUsdc,
+  withoutTrailing,
 } from "./x402Headers.js";
 
 export interface JsonRpcMessage {
@@ -181,7 +182,7 @@ export function assertSafeExternalHttpsUrl(rawUrl: string): URL {
     throw new Error("Non-443 HTTPS ports are forbidden");
   }
 
-  const host = u.hostname.trim().toLowerCase().replace(/\.+$/, "");
+  const host = withoutTrailing(u.hostname.trim().toLowerCase(), ".");
   if (!host) {
     throw new Error("Missing hostname");
   }

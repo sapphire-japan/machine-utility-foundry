@@ -45,13 +45,13 @@ export function normalizeEndpointKey(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     u.hash = "";
-    const cleanHost = u.hostname.toLowerCase().replace(/\.+$/, "");
+    const cleanHost = withoutTrailing(u.hostname.toLowerCase(), ".");
     const cleanPort =
       u.port &&
       !((u.protocol === "https:" && u.port === "443") || (u.protocol === "http:" && u.port === "80"))
         ? `:${u.port}`
         : "";
-    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    const cleanPath = withoutTrailing(u.pathname, "/") || "/";
     return `${u.protocol}//${cleanHost}${cleanPort}${cleanPath}${u.search}`;
   } catch {
     return rawUrl.trim();
