@@ -316,6 +316,9 @@ describe("P0-3 build-34 (1): the five lines give the same letters as they did", 
 
     // The bridge reads one message of up to 4 MiB (cli.ts MAX_STDIO_FRAME_BYTES), so a run can be that long. The
     // expression is asked only where it needs no more than one pass: a run that reaches the end.
+    // The four cuts take 0.1 to 0.4 s here; with the square they would take hours. The time asked is 30 s, far from
+    // both, so that a slow or busy machine does not fail it. (What holds a cut that stops early is the answers.)
+    const LONGEST_RUN_MS = 30_000;
     it.each(CUTS)("on a run of %s as long as the longest message the bridge reads (4,200,000 letters)", (letter, expression) => {
       const run = letter.repeat(4_200_000);
       const start = performance.now();
@@ -323,7 +326,7 @@ describe("P0-3 build-34 (1): the five lines give the same letters as they did", 
       const ms = performance.now() - start;
       expect([made[0] === "x", made[1] === "", made[2] === `${run}x`, made[3] === `${run}x`], "the four answers are the expected ones").toEqual([true, true, true, true]);
       expect([made[0] === `x${run}`.replace(expression, ""), made[1] === run.replace(expression, "")], "and the expression's, where the run reaches the end").toEqual([true, true]);
-      expect(ms, "milliseconds for the four").toBeLessThan(RULE_MS);
+      expect(ms, "milliseconds for the four").toBeLessThan(LONGEST_RUN_MS);
     });
   });
 
