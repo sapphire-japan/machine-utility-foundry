@@ -456,11 +456,15 @@ describe("build-32: createSafeX402Fetch with no paymentAdapter", () => {
   });
 });
 
-// build-33 (relay 49, B8). The store createSafeX402Fetch makes when nothing (or null) is written is the store in
-// memory as it is made by default: it keeps a payment found on chain for the wait after it (settledRetryCooldownMs,
-// 120 s by default). The test above holds "one record for two calls at once"; a default store that kept that and
-// dropped a record once it is found paid would pass it, and pay the same call again within the wait.
-describe("build-33: the default store of createSafeX402Fetch keeps a payment found on chain for the wait after it", { timeout: 30_000 }, () => {
+// build-33 (relay 49, B8). With nothing (or null) written for the store, a call whose answer was lost and that the
+// chain then shows paid is not signed again within the wait after it (settledRetryCooldownMs, 120 s by default). The
+// test above holds "one record for two calls at once" only.
+// Two things hold this wait, and either is enough: the record the default store keeps (retainSettledMs), and the
+// fetch's own memory of what it found paid (localCooldownGet in safeFetch.ts). So a default store that dropped such
+// a record at once changes nothing a caller can see, and no test of what the fetch does catches that alone (the
+// outside review's breakage B8: run with it, this test passes and one signed request goes out). It fails when the
+// wait is really gone for null: with that breakage and the fetch's own memory gone as well.
+describe("build-33: createSafeX402Fetch with no store written, or null: a payment found on chain is not signed again within the wait after it", { timeout: 30_000 }, () => {
   it.each<[string, unknown]>([["nothing written", undefined], ["null", null]])("(attemptStore: %s) the answer is lost, the chain shows it paid: the same call is not signed again within the wait", async (_shown, value) => {
     const w = world();
     let lost = 0;
