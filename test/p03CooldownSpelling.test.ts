@@ -177,6 +177,32 @@ describe("P0-3 build-33 (1.4): two bridges on one store in memory, the wait afte
     expect(answer.isError).toBe(true);
   });
 
+  // The second pass: the call first has an undecided record of its own to ask the chain about. That record was never
+  // paid and no longer can be, so it is closed and the call would be signed; but another record of the same call,
+  // written another way, was found paid within the wait.
+  it("an undecided record of the call that was never paid, and one written another way that was found paid within the wait: not signed", async () => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    const one = onStore(w, store, "capitals");
+    expect((await call(one)).isError).toBe(true);
+    expect(await foundByStatus(one)).toEqual(["SETTLED"]);
+    const [paid] = store.getAll();
+    const longAgo = new Date(Date.now() - 3_600_000).toISOString();
+    store.recordSignedInFlight({
+      ...paid!,
+      attemptId: "never-paid",
+      nonce: `0x${"5e".repeat(32)}`, // not on the chain
+      validBefore: String(Math.floor(Date.now() / 1000) - 3_600), // and no longer usable
+      state: "OUTCOME_UNKNOWN",
+      createdAtUtc: longAgo,
+      updatedAtUtc: longAgo,
+    });
+    const answer = await call(onStore(w, store, "normal"));
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+    expect(store.getAll().find((r) => r.attemptId === "never-paid")?.state, "the never-paid record is left as it was").toBe("OUTCOME_UNKNOWN");
+  });
+
   describe("(controls: these pass before the fix and must keep passing)", () => {
     it("one spelling: the bridge that found the payment by foundry_wallet_status does not sign the same call again", async () => {
       const store = new InMemoryPaymentAttemptStore();
