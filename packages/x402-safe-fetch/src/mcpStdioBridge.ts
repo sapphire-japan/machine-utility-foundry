@@ -11,7 +11,7 @@ import {
 } from "./evmSigner.js";
 import { readArrival, runGuardedPaidSection, type ArrivalCopy } from "./paidSection.js";
 import { WalLockError } from "./walLock.js";
-import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival } from "./safeFetch.js";
+import { getPaymentAttemptForResponse, createSafeX402FetchWithArrival, normalizeUrlForRequestDigest } from "./safeFetch.js";
 import type { FetchLike, PaymentAttemptRecord, PaymentAttemptStore } from "./types.js";
 import { DEFAULT_FOUNDRY_ORIGIN, OFFICIAL_BASE_USDC, X402BlockedError, X402OutcomeUnknownError } from "./types.js";
 import {
@@ -1133,9 +1133,31 @@ export class FoundryLocalMcpBridge {
     const mcpEndpoint = `${this.foundryOrigin}/mcp`;
     // Hash semantic tool name + RFC-8785 canonical arguments (excluding transient JSON-RPC `id`)
     // so retries with incremented JSON-RPC IDs (`id: 2 -> id: 3`) or reordered keys never bypass WAL dedup.
-    const requestDigest = await sha256Hex(
-      `POST\n${mcpEndpoint}\ntools/call\n${name}\n${canonicalizeJson(args)}`,
-    );
+    const digestTail = `\ntools/call\n${name}\n${canonicalizeJson(args)}`;
+    const requestDigest = await sha256Hex(`POST\n${mcpEndpoint}${digestTail}`);
+    // 0.4.8 (P0-3 C). The digest carries Foundry's address as it was written (FOUNDRY_BASE_URL), so up to 0.4.7 two
+    // clients on one WAL whose addresses were spelled differently (the host in capitals, :443 written out, a dot
+    // after the host) did not see each other's records of the same call, and both paid. What this bridge writes is
+    // left as it was: a 0.4.7 client with the same spelling still finds it under the digest it looks for. What it
+    // reads is wider: a record whose address is another spelling of this bridge's address, by the rule the fetch's
+    // digest has (normalizeUrlForRequestDigest), and whose digest is the one this very call has under that
+    // spelling, is a record of this call. No digest is computed for a record of another address.
+    const sameAddress = normalizeUrlForRequestDigest(mcpEndpoint);
+    const digestUnderSpelling = new Map<string, string | null>([[mcpEndpoint, requestDigest]]);
+    const sameCallDigests = async (records: readonly PaymentAttemptRecord[]): Promise<Set<string>> => {
+      const found = new Set<string>();
+      for (const r of records) {
+        const spelled: unknown = r.targetUrl;
+        if (typeof spelled !== "string") continue;
+        let d = digestUnderSpelling.get(spelled);
+        if (d === undefined) {
+          d = normalizeUrlForRequestDigest(spelled) === sameAddress ? await sha256Hex(`POST\n${spelled}${digestTail}`) : null;
+          digestUnderSpelling.set(spelled, d);
+        }
+        if (d !== null) found.add(d);
+      }
+      return found;
+    };
 
     const privateKeyHex = this.privateKeyHex;
     const blocked = (record: PaymentAttemptRecord, error: string) =>
@@ -1156,6 +1178,7 @@ export class FoundryLocalMcpBridge {
       store: this.attemptStore,
       digestMutex: this.digestMutex,
       requestDigest,
+      sameCallDigests,
       arrival,
       settledRetryCooldownMs: this.settledRetryCooldownMs,
       localCooldownGet: (nowMs) => {

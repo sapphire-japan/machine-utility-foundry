@@ -271,7 +271,12 @@ async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
     .join("");
 }
 
-function normalizeUrlForRequestDigest(rawUrl: string): string {
+/**
+ * 0.4.8 (P0-3 C): exported inside the package, because the MCP bridge tells by this same rule whether two spellings
+ * of Foundry's address are one address (mcpStdioBridge.ts). It is not part of the package's API (index.ts does not
+ * export it), and the rule itself is as it was.
+ */
+export function normalizeUrlForRequestDigest(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     u.hash = "";

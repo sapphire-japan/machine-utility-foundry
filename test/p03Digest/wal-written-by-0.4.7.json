@@ -1,0 +1,260 @@
+{
+  "what": "WAL lines written by foundry-x402@0.4.7 itself (not by hand) for tools/call paid_tool {\"q\":\"same\"}; made by relay 48's 48-wal-written-by-047.mjs",
+  "madeBy": {
+    "package": "foundry-x402@0.4.7",
+    "npmShasum": "34c1688e3e2b5989b66ca6cc3f357b89b769919a",
+    "tarballSha256": "3a41259facee8f709effb29757a2458e4c770c0d9ebfb352ff4d52af3764464a",
+    "distMcpStdioBridgeSha256": "207025b2189e0255128f24e7b155a63e5e25fe8a526aacdb38175fcd0b6a179b",
+    "distWalStoreSha256": "d803a9645afef4ade30122fc688b7c6bb6a84050dcf40890d4834c3840a08294",
+    "node": "v26.15.1",
+    "platform": "win32",
+    "madeAtUtc": "2026-12-25T02:34:24.085Z"
+  },
+  "key": "the repo tests' never-funded key (0x88 repeated)",
+  "tool": "paid_tool",
+  "args": {
+    "q": "same"
+  },
+  "cases": [
+    {
+      "spelling": "normal",
+      "foundryOrigin": "https://foundry.example.test",
+      "state": "SETTLED_CONFIRMED",
+      "how": "one paid call, answered",
+      "attemptId": "42d14141-b300-415c-a75e-525097cfeb7e",
+      "requestDigest": "457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684",
+      "targetUrl": "https://foundry.example.test/mcp",
+      "nonce": "0xeea124caa2f9236d9ab6d7bc0ec5cd9bc0109b9df6af42914ec8abe5a87dd361",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"42d14141-b300-415c-a75e-525097cfeb7e\",\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"targetUrl\":\"https://foundry.example.test/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xeea124caa2f9236d9ab6d7bc0ec5cd9bc0109b9df6af42914ec8abe5a87dd361\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.368Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.368Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"42d14141-b300-415c-a75e-525097cfeb7e\",\"patch\":{\"state\":\"SETTLED_CONFIRMED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.380Z\",\"httpStatus\":200},\"ref\":{\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xeea124caa2f9236d9ab6d7bc0ec5cd9bc0109b9df6af42914ec8abe5a87dd361\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "normal",
+      "foundryOrigin": "https://foundry.example.test",
+      "state": "OUTCOME_UNKNOWN",
+      "how": "one paid call whose answer was lost",
+      "attemptId": "53da741a-86bd-4c65-a275-5ed3e82bb552",
+      "requestDigest": "457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684",
+      "targetUrl": "https://foundry.example.test/mcp",
+      "nonce": "0x58cc6699abe383c41591c70da9f3bad9672559e605c4a7fd114214151700e87c",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"53da741a-86bd-4c65-a275-5ed3e82bb552\",\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"targetUrl\":\"https://foundry.example.test/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x58cc6699abe383c41591c70da9f3bad9672559e605c4a7fd114214151700e87c\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.414Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.414Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"53da741a-86bd-4c65-a275-5ed3e82bb552\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.425Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x58cc6699abe383c41591c70da9f3bad9672559e605c4a7fd114214151700e87c\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "normal",
+      "foundryOrigin": "https://foundry.example.test",
+      "state": "SIGNED_IN_FLIGHT",
+      "how": "one paid call whose answer was lost; only the first line of its WAL (as if the process had died while the request was out)",
+      "attemptId": "79802d93-ea0e-4413-af8e-6c48b429dfab",
+      "requestDigest": "457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684",
+      "targetUrl": "https://foundry.example.test/mcp",
+      "nonce": "0xbe90fee2a22d161e391c11928f486e29cd06df2013ac2a5b210cdb22236f0371",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"79802d93-ea0e-4413-af8e-6c48b429dfab\",\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"targetUrl\":\"https://foundry.example.test/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xbe90fee2a22d161e391c11928f486e29cd06df2013ac2a5b210cdb22236f0371\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.456Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.456Z\"}}"
+      ]
+    },
+    {
+      "spelling": "normal",
+      "foundryOrigin": "https://foundry.example.test",
+      "state": "RECONCILED_SETTLED",
+      "how": "the answer was lost; the same client made the same call again and found the payment on chain",
+      "attemptId": "5ec27c31-511f-4bab-b22d-11d0a5c53ea1",
+      "requestDigest": "457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684",
+      "targetUrl": "https://foundry.example.test/mcp",
+      "nonce": "0x97a71d91c07c3b994fdec0ea815fd714d3ebe97cd37021b45d83d17480cd7678",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"5ec27c31-511f-4bab-b22d-11d0a5c53ea1\",\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"targetUrl\":\"https://foundry.example.test/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x97a71d91c07c3b994fdec0ea815fd714d3ebe97cd37021b45d83d17480cd7678\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.490Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.490Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"5ec27c31-511f-4bab-b22d-11d0a5c53ea1\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.499Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x97a71d91c07c3b994fdec0ea815fd714d3ebe97cd37021b45d83d17480cd7678\",\"validBefore\":\"1798166123\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"5ec27c31-511f-4bab-b22d-11d0a5c53ea1\",\"patch\":{\"state\":\"RECONCILED_SETTLED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.538Z\"},\"ref\":{\"requestDigest\":\"457363ed05f5829e7c5625c8c6f1d72d8c880aaf116cffe23c89fd6884c27684\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x97a71d91c07c3b994fdec0ea815fd714d3ebe97cd37021b45d83d17480cd7678\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "capitals",
+      "foundryOrigin": "https://FOUNDRY.EXAMPLE.TEST",
+      "state": "SETTLED_CONFIRMED",
+      "how": "one paid call, answered",
+      "attemptId": "0d8795e0-ec06-4bbb-8ddb-9b604797c048",
+      "requestDigest": "0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07",
+      "targetUrl": "https://FOUNDRY.EXAMPLE.TEST/mcp",
+      "nonce": "0x21fb50be59d08c6d14a1bd4fd17acb921a730740aa9401e213fcd97a5c7ec6c7",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"0d8795e0-ec06-4bbb-8ddb-9b604797c048\",\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"targetUrl\":\"https://FOUNDRY.EXAMPLE.TEST/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x21fb50be59d08c6d14a1bd4fd17acb921a730740aa9401e213fcd97a5c7ec6c7\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.574Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.574Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"0d8795e0-ec06-4bbb-8ddb-9b604797c048\",\"patch\":{\"state\":\"SETTLED_CONFIRMED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.586Z\",\"httpStatus\":200},\"ref\":{\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x21fb50be59d08c6d14a1bd4fd17acb921a730740aa9401e213fcd97a5c7ec6c7\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "capitals",
+      "foundryOrigin": "https://FOUNDRY.EXAMPLE.TEST",
+      "state": "OUTCOME_UNKNOWN",
+      "how": "one paid call whose answer was lost",
+      "attemptId": "a8b2438b-7b87-4af0-b2ac-0aa74c28cc70",
+      "requestDigest": "0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07",
+      "targetUrl": "https://FOUNDRY.EXAMPLE.TEST/mcp",
+      "nonce": "0x301a5d7175de6afd8c565e8d2005b11a0301da900fa7720cbf1c19fae47ebf12",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"a8b2438b-7b87-4af0-b2ac-0aa74c28cc70\",\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"targetUrl\":\"https://FOUNDRY.EXAMPLE.TEST/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x301a5d7175de6afd8c565e8d2005b11a0301da900fa7720cbf1c19fae47ebf12\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.613Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.613Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"a8b2438b-7b87-4af0-b2ac-0aa74c28cc70\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.621Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x301a5d7175de6afd8c565e8d2005b11a0301da900fa7720cbf1c19fae47ebf12\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "capitals",
+      "foundryOrigin": "https://FOUNDRY.EXAMPLE.TEST",
+      "state": "SIGNED_IN_FLIGHT",
+      "how": "one paid call whose answer was lost; only the first line of its WAL (as if the process had died while the request was out)",
+      "attemptId": "4d71f39b-3e32-4070-872e-29ae9eb83869",
+      "requestDigest": "0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07",
+      "targetUrl": "https://FOUNDRY.EXAMPLE.TEST/mcp",
+      "nonce": "0xfc03a0e79b0613786dd804e8fc01d9f0d5ab8a02382bc7ebd17c7c757fd1d011",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"4d71f39b-3e32-4070-872e-29ae9eb83869\",\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"targetUrl\":\"https://FOUNDRY.EXAMPLE.TEST/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xfc03a0e79b0613786dd804e8fc01d9f0d5ab8a02382bc7ebd17c7c757fd1d011\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.642Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.642Z\"}}"
+      ]
+    },
+    {
+      "spelling": "capitals",
+      "foundryOrigin": "https://FOUNDRY.EXAMPLE.TEST",
+      "state": "RECONCILED_SETTLED",
+      "how": "the answer was lost; the same client made the same call again and found the payment on chain",
+      "attemptId": "292f4bc0-e174-41d1-865e-c6bb0366d3d1",
+      "requestDigest": "0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07",
+      "targetUrl": "https://FOUNDRY.EXAMPLE.TEST/mcp",
+      "nonce": "0x583cf0c3e742e01f1a679636e4b2d2d8343c08447c601da7fb89c5801eecd09c",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"292f4bc0-e174-41d1-865e-c6bb0366d3d1\",\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"targetUrl\":\"https://FOUNDRY.EXAMPLE.TEST/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x583cf0c3e742e01f1a679636e4b2d2d8343c08447c601da7fb89c5801eecd09c\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.682Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.682Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"292f4bc0-e174-41d1-865e-c6bb0366d3d1\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.694Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x583cf0c3e742e01f1a679636e4b2d2d8343c08447c601da7fb89c5801eecd09c\",\"validBefore\":\"1798166123\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"292f4bc0-e174-41d1-865e-c6bb0366d3d1\",\"patch\":{\"state\":\"RECONCILED_SETTLED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.725Z\"},\"ref\":{\"requestDigest\":\"0c1456b54cedad929c26473f1be8ffab8d1dee830bf75156885137ebc27e7c07\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x583cf0c3e742e01f1a679636e4b2d2d8343c08447c601da7fb89c5801eecd09c\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "port443",
+      "foundryOrigin": "https://foundry.example.test:443",
+      "state": "SETTLED_CONFIRMED",
+      "how": "one paid call, answered",
+      "attemptId": "1bd96ec2-9c8f-4b62-8816-539044663146",
+      "requestDigest": "0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052",
+      "targetUrl": "https://foundry.example.test:443/mcp",
+      "nonce": "0xd2a5d8355883b40f8b0a5e580e3bbea3878106dda5c9367ad9c14cd18522ef2c",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"1bd96ec2-9c8f-4b62-8816-539044663146\",\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"targetUrl\":\"https://foundry.example.test:443/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xd2a5d8355883b40f8b0a5e580e3bbea3878106dda5c9367ad9c14cd18522ef2c\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.755Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.755Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"1bd96ec2-9c8f-4b62-8816-539044663146\",\"patch\":{\"state\":\"SETTLED_CONFIRMED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.766Z\",\"httpStatus\":200},\"ref\":{\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xd2a5d8355883b40f8b0a5e580e3bbea3878106dda5c9367ad9c14cd18522ef2c\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "port443",
+      "foundryOrigin": "https://foundry.example.test:443",
+      "state": "OUTCOME_UNKNOWN",
+      "how": "one paid call whose answer was lost",
+      "attemptId": "8cf722e7-3268-41d9-88e0-280f5a9a3b64",
+      "requestDigest": "0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052",
+      "targetUrl": "https://foundry.example.test:443/mcp",
+      "nonce": "0x7876e2b31ed65baf95c3c33c33fbedbc15bd048c1f2cf92ea3f6304a96a87dc1",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"8cf722e7-3268-41d9-88e0-280f5a9a3b64\",\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"targetUrl\":\"https://foundry.example.test:443/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x7876e2b31ed65baf95c3c33c33fbedbc15bd048c1f2cf92ea3f6304a96a87dc1\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.791Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.791Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"8cf722e7-3268-41d9-88e0-280f5a9a3b64\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.800Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x7876e2b31ed65baf95c3c33c33fbedbc15bd048c1f2cf92ea3f6304a96a87dc1\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "port443",
+      "foundryOrigin": "https://foundry.example.test:443",
+      "state": "SIGNED_IN_FLIGHT",
+      "how": "one paid call whose answer was lost; only the first line of its WAL (as if the process had died while the request was out)",
+      "attemptId": "37b029bc-8a44-4264-8c1b-661f518b9056",
+      "requestDigest": "0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052",
+      "targetUrl": "https://foundry.example.test:443/mcp",
+      "nonce": "0x1d30ebbcf49f594adac1c41876139b6e27dc81c56af3473c4b6fae6b28b22bc4",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"37b029bc-8a44-4264-8c1b-661f518b9056\",\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"targetUrl\":\"https://foundry.example.test:443/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x1d30ebbcf49f594adac1c41876139b6e27dc81c56af3473c4b6fae6b28b22bc4\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.827Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.827Z\"}}"
+      ]
+    },
+    {
+      "spelling": "port443",
+      "foundryOrigin": "https://foundry.example.test:443",
+      "state": "RECONCILED_SETTLED",
+      "how": "the answer was lost; the same client made the same call again and found the payment on chain",
+      "attemptId": "0d95ddd3-3bcb-425a-ba02-e45540026833",
+      "requestDigest": "0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052",
+      "targetUrl": "https://foundry.example.test:443/mcp",
+      "nonce": "0xc7352726f54d684a6ff7c8a2347339708a64b4619cdd52f8f55177956fa61973",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"0d95ddd3-3bcb-425a-ba02-e45540026833\",\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"targetUrl\":\"https://foundry.example.test:443/mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xc7352726f54d684a6ff7c8a2347339708a64b4619cdd52f8f55177956fa61973\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.869Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.869Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"0d95ddd3-3bcb-425a-ba02-e45540026833\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.880Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xc7352726f54d684a6ff7c8a2347339708a64b4619cdd52f8f55177956fa61973\",\"validBefore\":\"1798166123\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"0d95ddd3-3bcb-425a-ba02-e45540026833\",\"patch\":{\"state\":\"RECONCILED_SETTLED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.911Z\"},\"ref\":{\"requestDigest\":\"0408951975449c708e18b9d327ff77f81f37782c94d67a04f778700f6c5c9052\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xc7352726f54d684a6ff7c8a2347339708a64b4619cdd52f8f55177956fa61973\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "dot",
+      "foundryOrigin": "https://foundry.example.test.",
+      "state": "SETTLED_CONFIRMED",
+      "how": "one paid call, answered",
+      "attemptId": "f191d095-289a-4bc0-888c-d96ee10ac2ef",
+      "requestDigest": "9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd",
+      "targetUrl": "https://foundry.example.test./mcp",
+      "nonce": "0xd11c755a4cec0a9518a82b0b0ebc5bebaf13b38ccb63985f14450d581333ca4b",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"f191d095-289a-4bc0-888c-d96ee10ac2ef\",\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"targetUrl\":\"https://foundry.example.test./mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xd11c755a4cec0a9518a82b0b0ebc5bebaf13b38ccb63985f14450d581333ca4b\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.927Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.927Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"f191d095-289a-4bc0-888c-d96ee10ac2ef\",\"patch\":{\"state\":\"SETTLED_CONFIRMED\",\"updatedAtUtc\":\"2026-12-25T02:34:23.935Z\",\"httpStatus\":200},\"ref\":{\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xd11c755a4cec0a9518a82b0b0ebc5bebaf13b38ccb63985f14450d581333ca4b\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "dot",
+      "foundryOrigin": "https://foundry.example.test.",
+      "state": "OUTCOME_UNKNOWN",
+      "how": "one paid call whose answer was lost",
+      "attemptId": "a7560655-edff-46ce-b138-441903fd191c",
+      "requestDigest": "9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd",
+      "targetUrl": "https://foundry.example.test./mcp",
+      "nonce": "0xc9fe548f673bdab53cab1bb93cb97306f352bbd3ea89f7ba822bcffec3ece25a",
+      "validBefore": "1798166123",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"a7560655-edff-46ce-b138-441903fd191c\",\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"targetUrl\":\"https://foundry.example.test./mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xc9fe548f673bdab53cab1bb93cb97306f352bbd3ea89f7ba822bcffec3ece25a\",\"validBefore\":\"1798166123\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:23.966Z\",\"updatedAtUtc\":\"2026-12-25T02:34:23.966Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"a7560655-edff-46ce-b138-441903fd191c\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:23.977Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0xc9fe548f673bdab53cab1bb93cb97306f352bbd3ea89f7ba822bcffec3ece25a\",\"validBefore\":\"1798166123\"}}"
+      ]
+    },
+    {
+      "spelling": "dot",
+      "foundryOrigin": "https://foundry.example.test.",
+      "state": "SIGNED_IN_FLIGHT",
+      "how": "one paid call whose answer was lost; only the first line of its WAL (as if the process had died while the request was out)",
+      "attemptId": "8397bcbf-5924-49b3-bc08-f976b5a252e6",
+      "requestDigest": "9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd",
+      "targetUrl": "https://foundry.example.test./mcp",
+      "nonce": "0xad430820ef22d07a50e1e9572423ca9418c201abea5373aadfe7f36e942092ec",
+      "validBefore": "1798166124",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"8397bcbf-5924-49b3-bc08-f976b5a252e6\",\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"targetUrl\":\"https://foundry.example.test./mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0xad430820ef22d07a50e1e9572423ca9418c201abea5373aadfe7f36e942092ec\",\"validBefore\":\"1798166124\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:24.002Z\",\"updatedAtUtc\":\"2026-12-25T02:34:24.002Z\"}}"
+      ]
+    },
+    {
+      "spelling": "dot",
+      "foundryOrigin": "https://foundry.example.test.",
+      "state": "RECONCILED_SETTLED",
+      "how": "the answer was lost; the same client made the same call again and found the payment on chain",
+      "attemptId": "03be4ac8-734c-4b7e-918f-6df250c61786",
+      "requestDigest": "9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd",
+      "targetUrl": "https://foundry.example.test./mcp",
+      "nonce": "0x4448519eb4db09eb88d6b3c9a1225abda086c0e244916a08e06c263031291362",
+      "validBefore": "1798166124",
+      "lines": [
+        "{\"op\":\"insert\",\"record\":{\"attemptId\":\"03be4ac8-734c-4b7e-918f-6df250c61786\",\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"targetUrl\":\"https://foundry.example.test./mcp\",\"method\":\"POST\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"payTo\":\"0x1111111111111111111111111111111111111111\",\"asset\":\"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\",\"amountAtomic\":\"2000\",\"nonce\":\"0x4448519eb4db09eb88d6b3c9a1225abda086c0e244916a08e06c263031291362\",\"validBefore\":\"1798166124\",\"state\":\"SIGNED_IN_FLIGHT\",\"createdAtUtc\":\"2026-12-25T02:34:24.037Z\",\"updatedAtUtc\":\"2026-12-25T02:34:24.037Z\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"03be4ac8-734c-4b7e-918f-6df250c61786\",\"patch\":{\"state\":\"OUTCOME_UNKNOWN\",\"updatedAtUtc\":\"2026-12-25T02:34:24.043Z\",\"error\":\"fetch failed (the answer was lost; the script)\"},\"ref\":{\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x4448519eb4db09eb88d6b3c9a1225abda086c0e244916a08e06c263031291362\",\"validBefore\":\"1798166124\"}}",
+        "{\"op\":\"patch\",\"attemptId\":\"03be4ac8-734c-4b7e-918f-6df250c61786\",\"patch\":{\"state\":\"RECONCILED_SETTLED\",\"updatedAtUtc\":\"2026-12-25T02:34:24.075Z\"},\"ref\":{\"requestDigest\":\"9b2418f873d979d60adad42571fe88100398b3eb31694807e71896ca496a47fd\",\"authorizer\":\"0x62f94E9AC9349BCCC61Bfe66ddAdE6292702EcB6\",\"nonce\":\"0x4448519eb4db09eb88d6b3c9a1225abda086c0e244916a08e06c263031291362\",\"validBefore\":\"1798166124\"}}"
+      ]
+    }
+  ]
+}

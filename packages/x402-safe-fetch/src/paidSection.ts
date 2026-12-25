@@ -45,6 +45,16 @@ export interface GuardedPaidSectionParams<T> {
    * nothing, and a record proven not settled is left as it is, so the real section proves it again itself.
    */
   lookOnly?: boolean;
+  /**
+   * 0.4.8 (P0-3 C). Other digests under which a record of the store is a record of this same call. The path is
+   * given records the section has just read, and answers, for each record that its writer wrote in another way than
+   * this path writes (the MCP bridge: Foundry's address spelled differently), the `requestDigest` this very call has
+   * when written that way. From then on the section takes a record under `requestDigest` or under any digest
+   * answered so far as a record of this call, in everything it reads. What the path writes, and what is told apart
+   * inside this process (the digest mutex, callLedger.ts, the local cooldown), stays under `requestDigest` alone.
+   * Absent: `requestDigest` alone, as up to 0.4.7.
+   */
+  sameCallDigests?(records: readonly PaymentAttemptRecord[]): Promise<Iterable<string>>;
   /** The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). */
   localCooldownGet(nowMs: number): PaymentAttemptRecord | null;
   localCooldownSet(record: PaymentAttemptRecord): void;
@@ -270,8 +280,18 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     recordSdkDiagnostic("wal_lock_refused", err); // 05z K9
     throw err;
   }
-  const ofRequest = (records: PaymentAttemptRecord[]) =>
-    new Map(records.filter((r) => r.requestDigest === p.requestDigest).map((r) => [r.attemptId, r] as const));
+  // 0.4.8 (P0-3 C): the digests under which a record is a record of this call: the call's own, and the ones the
+  // path answers for the records read so far (`sameCallDigests`). The set only grows, and every list of records is
+  // shown to the path before it is filtered, so a record of this call written another way is never left out of a read.
+  // A path that names no other digests (the SDK's fetch) is not made to wait for anything here.
+  const digests = new Set<string>([p.requestDigest]);
+  const learn = async (records: readonly PaymentAttemptRecord[]) => {
+    for (const d of await p.sameCallDigests!(records)) digests.add(d);
+  };
+  const ofRequest = async (records: readonly PaymentAttemptRecord[]) => {
+    if (p.sameCallDigests) await learn(records);
+    return new Map(records.filter((r) => digests.has(r.requestDigest)).map((r) => [r.attemptId, r] as const));
+  };
 
   // 05r J1 / 05z K3: what the WAL held for this request when this call arrived (no clock is compared). Inside
   // the lock, an attempt that was in flight then, or that is new since, and is settled now ran together with
@@ -291,14 +311,14 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       recordSdkDiagnostic("wal_lock_refused", err);
       throw err;
     }
-    arrival = { byId: ofRequest(p.arrival.view.records), compaction: p.arrival.view.compaction?.id ?? null };
+    arrival = { byId: await ofRequest(p.arrival.view.records), compaction: p.arrival.view.compaction?.id ?? null };
   }
   const readNow = async () => {
     if (store!.walView) {
       const v = await store!.walView();
-      return { byId: ofRequest(v.records), compaction: v.compaction };
+      return { byId: await ofRequest(v.records), compaction: v.compaction };
     }
-    return { byId: ofRequest(await store!.listAttemptsOfRequest!(p.requestDigest)), compaction: undefined };
+    return { byId: await ofRequest(await store!.listAttemptsOfRequest!(p.requestDigest)), compaction: undefined };
   };
   /** The attempts this call saw in flight in pass 1. */
   const seenInFlight = new Set<string>();
@@ -358,6 +378,8 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     if (together) return together;
     if (p.settledRetryCooldownMs <= 0) return null;
     // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
+    // 0.4.8 (P0-3 C): asked under the call's own digest only. On a shared store a record of this call written
+    // another way was already judged by ranTogether, from the arrival copy and the WAL as it is now.
     const nowMs = store && !store.withPaymentLock ? p.arrival.atMs : Date.now();
     let recent = store?.findRecentReconciledSettled
       ? await store.findRecentReconciledSettled(p.requestDigest, p.settledRetryCooldownMs, nowMs)
@@ -367,7 +389,8 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
   };
   const unresolvedOfRequest = async (): Promise<PaymentAttemptRecord[]> => {
     const all = store?.listUnresolved ? await store.listUnresolved() : [];
-    return all.filter((u) => u.requestDigest === p.requestDigest && isUnresolved(u));
+    if (p.sameCallDigests) await learn(all);
+    return all.filter((u) => digests.has(u.requestDigest) && isUnresolved(u));
   };
   const signNow = async (lock: PaymentLock | null): Promise<PassResult<T>> => {
     await lock?.assertHeld();
@@ -415,9 +438,10 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
       const now = await unresolvedOfRequest();
       const byId = new Map(now.map((r) => [r.attemptId, r] as const));
       // The records as they are in the WAL now, in any state (shared stores only).
-      const current = store?.listAttemptsOfRequest
-        ? new Map((await store.listAttemptsOfRequest(p.requestDigest)).map((r) => [r.attemptId, r] as const))
-        : null;
+      const current = store?.listAttemptsOfRequest ? new Map<string, PaymentAttemptRecord>() : null;
+      if (current) {
+        for (const d of digests) for (const r of await store!.listAttemptsOfRequest!(d)) current.set(r.attemptId, r);
+      }
       const asNow = (r: PaymentAttemptRecord) => current?.get(r.attemptId) ?? byId.get(r.attemptId) ?? null;
       const reconIso = new Date().toISOString();
       let notWritten: PaymentAttemptRecord | null = null;
