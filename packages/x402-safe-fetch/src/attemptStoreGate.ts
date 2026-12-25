@@ -26,6 +26,7 @@ const STORE_NAMES = [
   "updateAttemptState",
   "listUnresolved",
   "findRecentReconciledSettled",
+  "listRecentReconciledSettled",
   "patchIfUnchanged",
   "listAttemptsOfRequest",
   "walView",

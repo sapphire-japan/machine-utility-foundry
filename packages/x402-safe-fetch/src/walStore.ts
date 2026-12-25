@@ -215,6 +215,22 @@ export class InMemoryPaymentAttemptStore implements PaymentAttemptStore {
     return latest;
   }
 
+  /**
+   * 0.4.8 (build-33): every record found settled on chain within `withinMs`, of any request. The MCP bridge reads it
+   * to see the wait after such a payment for a record of the same call written under another spelling of Foundry's
+   * address (paidSection.ts); `findRecentReconciledSettled` answers for one digest only.
+   */
+  public listRecentReconciledSettled(withinMs: number, nowMs = Date.now()): PaymentAttemptRecord[] {
+    if (!Number.isFinite(withinMs) || withinMs <= 0) return [];
+    const out: PaymentAttemptRecord[] = [];
+    for (const r of this.records.values()) {
+      if (r.state !== "RECONCILED_SETTLED") continue;
+      const ts = Date.parse(r.updatedAtUtc);
+      if (Number.isFinite(ts) && nowMs - ts < withinMs) out.push({ ...r });
+    }
+    return out;
+  }
+
   // No listAttemptsOfRequest here (05c F3, 05r J1): this store is not shared between processes, and inside one
   // process callLedger.ts tells which calls ran together, whatever this store has dropped (23 §4).
 

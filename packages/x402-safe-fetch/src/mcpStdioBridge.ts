@@ -1208,10 +1208,17 @@ export class FoundryLocalMcpBridge {
       sameCallDigests,
       arrival,
       settledRetryCooldownMs: this.settledRetryCooldownMs,
-      localCooldownGet: (nowMs) => {
+      localCooldownGet: async (nowMs) => {
         const memHit = this.localSettledCooldowns.get(requestDigest);
         if (memHit && nowMs - memHit.atMs < this.settledRetryCooldownMs) return memHit.record;
         if (memHit) this.localSettledCooldowns.delete(requestDigest);
+        // 0.4.8 (build-33): foundry_wallet_status remembers a payment it found on chain under the digest of the
+        // record, which is another digest than this call's when the record's address is spelled another way. Up to
+        // build-32 only the call's own digest was looked up, so that memory did not hold this call.
+        for (const [digest, hit] of this.localSettledCooldowns) {
+          if (nowMs - hit.atMs >= this.settledRetryCooldownMs) continue;
+          if ((await sameCallDigests([hit.record])).has(digest)) return hit.record;
+        }
         return null;
       },
       localCooldownSet: (record) => {

@@ -52,15 +52,22 @@ export interface GuardedPaidSectionParams<T> {
    * when written that way. From then on the section takes a record under `requestDigest` or under any digest
    * answered so far as a record of this call, in every list of records it reads: the copy taken when the call
    * arrived, the WAL inside the lock, the unresolved records, and the records as they are now in pass 2. What the
-   * path writes, and what is told apart inside this process (the digest mutex, callLedger.ts, the local cooldown),
-   * stays under `requestDigest` alone; so does the store's own answer about the wait after a payment found on
-   * chain (`findRecentReconciledSettled`). On a store shared between processes the first two lists cover that wait.
-   * A store in memory lists its unresolved records only, so there the wait is not seen under another spelling.
+   * path writes, and what is told apart inside this process (the digest mutex, callLedger.ts), stays under
+   * `requestDigest` alone.
+   * The wait after a payment found on chain (build-33): on a store shared between processes the first two lists
+   * cover it. A store in memory is asked for every record found paid within the wait
+   * (`listRecentReconciledSettled`), so the wait holds under another spelling for as long as the store keeps the
+   * record (its `retainSettledMs`, 10 minutes by default); after that, and on a store of the user's own without
+   * that function, it holds only where the path's own memory answers (`localCooldownGet`: the MCP bridge that found
+   * the payment itself).
    * Absent: `requestDigest` alone, as up to 0.4.7.
    */
   sameCallDigests?(records: readonly PaymentAttemptRecord[]): Promise<Iterable<string>>;
-  /** The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). */
-  localCooldownGet(nowMs: number): PaymentAttemptRecord | null;
+  /**
+   * The path's in-process cooldown memory (0.4.6 `localSettledCooldowns`). build-33: it may answer later (the MCP
+   * bridge looks through what it remembers for a record of this call written another way).
+   */
+  localCooldownGet(nowMs: number): PaymentAttemptRecord | null | Promise<PaymentAttemptRecord | null>;
   localCooldownSet(record: PaymentAttemptRecord): void;
   /** On-chain reconciliation of one unresolved record; null when it cannot be reconciled (0.4.6 rule). */
   reconcile(dup: PaymentAttemptRecord): Promise<BaseUsdcReconciliationResult> | null;
@@ -382,14 +389,24 @@ async function runGuardedPaidSectionInner<T>(p: GuardedPaidSectionParams<T>): Pr
     if (together) return together;
     if (p.settledRetryCooldownMs <= 0) return null;
     // In memory the wait is judged as of the call's start (23 §4); on a shared store ranTogether did that already.
-    // 0.4.8 (P0-3 C): asked under the call's own digest only. On a shared store a record of this call written
-    // another way was already judged by ranTogether, from the arrival copy and the WAL as it is now. A store in
-    // memory has neither: one that several bridges were given does not show this wait under another spelling.
+    // 0.4.8 (P0-3 C): on a shared store a record of this call written another way was already judged by
+    // ranTogether, from the arrival copy and the WAL as it is now. A store in memory has neither.
     const nowMs = store && !store.withPaymentLock ? p.arrival.atMs : Date.now();
     let recent = store?.findRecentReconciledSettled
       ? await store.findRecentReconciledSettled(p.requestDigest, p.settledRetryCooldownMs, nowMs)
       : null;
-    if (!recent) recent = p.localCooldownGet(nowMs);
+    // 0.4.8 (build-33): so a store in memory is asked for every record found paid within the wait, and the path says
+    // which of them are records of this call (the newest one counts). Up to build-32 only the question above was
+    // asked, under the call's own digest, and a bridge given the same store with Foundry's address spelled another
+    // way signed the same call again within the wait.
+    if (!recent && p.sameCallDigests && store?.listRecentReconciledSettled && !store.withPaymentLock) {
+      const found = await store.listRecentReconciledSettled(p.settledRetryCooldownMs, nowMs);
+      await learn(found);
+      for (const r of found) {
+        if (digests.has(r.requestDigest) && (!recent || Date.parse(r.updatedAtUtc) > Date.parse(recent.updatedAtUtc))) recent = r;
+      }
+    }
+    if (!recent) recent = await p.localCooldownGet(nowMs);
     return recent ? { kind: "cooldown", record: recent } : null;
   };
   const unresolvedOfRequest = async (): Promise<PaymentAttemptRecord[]> => {

@@ -483,6 +483,14 @@ export interface PaymentAttemptStore {
     nowMs?: number,
   ): Promise<PaymentAttemptRecord | null> | PaymentAttemptRecord | null;
   /**
+   * 0.4.8 (build-33). Optional: every record that was found settled on chain within `withinMs`, of any
+   * `requestDigest`. Asked only of a store without `withPaymentLock`, and only by the MCP bridge: it is how the wait
+   * after such a payment is seen for a record of the same call that was written under another spelling of Foundry's
+   * address. The store in memory has it. A store shared between processes does not need it (its records are read
+   * through `walView`).
+   */
+  listRecentReconciledSettled?(withinMs: number, nowMs?: number): Promise<PaymentAttemptRecord[]> | PaymentAttemptRecord[];
+  /**
    * Writes `patch` only if the record is still in `expected.state` with the same nonce, re-reading under the
    * store's lock; returns whether it wrote (03-design 4.3). Stores without it get a plain update.
    */
