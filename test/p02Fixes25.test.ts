@@ -331,7 +331,7 @@ const STORE_NAMES = [
   "walView",
   "isPaymentLockHeld",
 ];
-const twice =async (call: () => Promise<boolean>) => (await Promise.all([call(), call()].map((c) => c.catch(() => false)))).filter(Boolean).length;
+const twice = async (call: () => Promise<boolean>) => (await Promise.all([call(), call()].map((c) => c.catch(() => false)))).filter(Boolean).length;
 
 describe.each(ENTRIES)("build-26, %s: the gate after the review of build-25", { timeout: 30_000 }, (name, entry) => {
   // 1: `if (!store) return` let every falsy value through as "no store".
