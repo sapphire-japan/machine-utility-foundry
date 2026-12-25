@@ -5,7 +5,8 @@
  * The paying path is as it was in build-24.
  * build-26 (relay 36, 1 to 5), at the end of this file: what the review of build-25 found in the gate.
  *  1  only `undefined`, `null` and `false` are "no store of your own"; `""`, `0` and `NaN` are refused
- *     (0.4.8, build-32: null is the same as undefined at every entry; "no record" is `false` alone)
+ *     (0.4.8, build-32: null is the same as undefined at every entry. At the two entries that have a default
+ *     store, createSafeX402Fetch and the bridge, "no record" is `false` alone; wrapFetchWithSafeX402 has none)
  *  2  the MCP bridge looks at its store once, when it is made, and passes no flag of its own to its fetch
  *  3  a name of the class or of the store's interface on the store itself, also as a getter, is seen; no getter is run
  *  4  a store of another copy of the package: the refusal says that the package is loaded twice
@@ -444,7 +445,7 @@ describe.each(ENTRIES)("build-26, %s: the gate after the review of build-25", { 
 // needs a paymentAdapter, as it always did when nothing was written. Up to 0.4.7 a null with no paymentAdapter made
 // a fetch that kept no record; now it is refused when the fetch is made. `false` makes that fetch, as before.
 describe("build-32: createSafeX402Fetch with no paymentAdapter", () => {
-  it("undefined and null are refused when the fetch is made (the default store needs a paymentAdapter); false makes a fetch that keeps no record", () => {
+  it("undefined and null are refused when the fetch is made (the default store needs a paymentAdapter); with false the fetch is made", () => {
     const w = world();
     const make = (attemptStore: unknown) => () =>
       createSafeX402Fetch({ ...sdkOptions(w, { attemptStore }), paymentAdapter: undefined } as unknown as Parameters<typeof createSafeX402Fetch>[0]);
