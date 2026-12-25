@@ -36,6 +36,7 @@ const FAKE_LINUX = join(HERE, "walLock", "fake-linux-preload.mjs");
 const CLOCK_BACK = join(HERE, "walLock", "clock-back-preload.mjs");
 const PIPE_ANSWER = join(HERE, "p03Lock", "pipe-answer-preload.mjs");
 const KILL_ANSWER = join(HERE, "p03Lock", "kill-answer-preload.mjs");
+const BOOT_SEC = join(HERE, "p03Lock", "boot-sec-preload.mjs");
 const IS_WIN = process.platform === "win32";
 
 let BUILD = "";
@@ -424,6 +425,38 @@ describe("P0-2 stage 1: cross-process WAL lock", { timeout: 30_000 }, () => {
     expect(r).toMatchObject({ ok: false, code: "WAL_LOCK_HOLDER_UNVERIFIABLE" });
     rmSync(lockDirOf(after.wal), { recursive: true, force: true }); // the person's recovery step
     expect((await b.run({ op: "lock", wal: after.wal, diskWaitMs: 300 })).ok).toBe(true);
+  }, 60_000);
+
+  // 0.4.8 (build-31c). (c4) and (c5) set the clock by 10 minutes, so they pass with any small allowance: with 0 as
+  // well as with 2. This one holds the allowance itself (WIN_BOOT_TOLERANCE_SEC = 2): a ticket whose boot time is up
+  // to 2 seconds off is still "from this place", one that is 3 seconds off is not. The waiter's own reading of the
+  // boot time is fixed by the preload, and the tickets are written by hand: a real reading is the rounded difference
+  // of two clocks, so two readings could come out one second apart by themselves (see the preload; not seen on the PC
+  // this was written on), and with real readings the edge between 2 and 3 seconds could flicker.
+  it.runIf(IS_WIN)("(c6) Windows: a boot time up to 2 seconds off is still this place (a dead holder's ticket is passed over); 3 seconds off is not (refused)", async () => {
+    const id = await realIdentity();
+    const bootSec = id.bootSec as number;
+    expect(Number.isInteger(bootSec)).toBe(true);
+    const b = await startChild({ execArgv: ["--import", pathToFileURL(BOOT_SEC).href], env: { P03_BOOT_SEC: String(bootSec) } });
+    const got: Record<string, string> = {};
+    for (const off of [0, 1, -1, 2, -2, 3, -3]) {
+      const wal = newWal(`boot-off-${off}`);
+      await b.run({ op: "paths", wals: [wal] });
+      const inst = "e".repeat(32);
+      writeTicket(wal, 3, { ...id, pid: await deadPid(), instanceId: inst, pipe: `\\\\.\\pipe\\foundry-x402-${inst}`, bootSec: bootSec + off });
+      const r = await b.run({ op: "lock", wal, diskWaitMs: Math.abs(off) <= 2 ? 3000 : 600 });
+      got[String(off)] = r.ok ? `taken as g-${r.gen}` : r.code;
+      if (!r.ok) expect(ticketNames(wal).filter((n) => /^g-\d+$/.test(n)), `off by ${off}`).toEqual(["g-3"]);
+    }
+    expect(got).toEqual({
+      "0": "taken as g-4",
+      "1": "taken as g-4",
+      "-1": "taken as g-4",
+      "2": "taken as g-4",
+      "-2": "taken as g-4",
+      "3": "WAL_LOCK_HOLDER_UNVERIFIABLE",
+      "-3": "WAL_LOCK_HOLDER_UNVERIFIABLE",
+    });
   }, 60_000);
 
   it("(c3) a process that cannot learn its own identity still pays, but never declares another holder dead", async () => {
