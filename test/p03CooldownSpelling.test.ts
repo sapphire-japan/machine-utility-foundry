@@ -19,7 +19,7 @@
  * call is a new call, and another call is never held.
  * No network: Foundry's /mcp, the chain and its RPC are the `world` below (as in p03BridgeDigestCompat.test.ts).
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FoundryLocalMcpBridge, InMemoryPaymentAttemptStore, OFFICIAL_BASE_USDC, type PaymentAttemptStore } from "../packages/x402-safe-fetch/src/index.js";
 
 const KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
@@ -37,7 +37,8 @@ const ORIGIN = {
 type Spelling = keyof typeof ORIGIN;
 
 /** Foundry's /mcp under any spelling of the one host, the chain (a signed request that arrived is paid), and its RPC. */
-function world(opts: { loseAnswerOf?: number } = {}) {
+function world(opts: { loseAnswerOf?: number | number[] } = {}) {
+  const lost = new Set([opts.loseAnswerOf ?? []].flat()); // the signed requests (the first is 1) whose answer is lost
   const signed: string[] = []; // the URL each signed request was sent to, as it was written
   const onChain = new Set<string>();
   const rawFetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
@@ -64,7 +65,7 @@ function world(opts: { loseAnswerOf?: number } = {}) {
     const nonce = JSON.parse(atob(signature)).payload.authorization.nonce as string;
     onChain.add(nonce.toLowerCase());
     signed.push(url);
-    if (signed.length === opts.loseAnswerOf) throw new TypeError("fetch failed (the answer was lost; the test)");
+    if (lost.has(signed.length)) throw new TypeError("fetch failed (the answer was lost; the test)");
     return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [] } });
   };
   return { rawFetch, signed };
@@ -246,5 +247,106 @@ describe("P0-3 build-33 (1.4): two bridges on one store in memory, the wait afte
       expect((await call(other)).isError).toBe(false);
       expect(w.signed).toHaveLength(2);
     });
+  });
+});
+
+// build-34 (relay 50, 2): four details of the same wait that no test held. The outside review of a92c326 (6) changed
+// each of them and the tests above still passed (its numbers 8, 9, 6 and 7).
+describe("P0-3 build-34 (2): details of the wait under another spelling", { timeout: 30_000 }, () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 8: the bridge's own memory of the wait holds one payment for each record it found paid. They are gone through in
+  // the order they were found, and one whose wait is over is passed by, not taken as the end of the list. (The store
+  // holds no record here, retainSettledMs: 0, so the memory is all there is to stop a second signature.)
+  it("the bridge remembers an older payment whose wait is over, and after it this call's, found under another spelling: not signed again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); // the date stands still, and moves only where the test moves it
+    const store = new InMemoryPaymentAttemptStore({ retainSettledMs: 0 });
+    const w = world({ loseAnswerOf: [1, 2] });
+    const one = onStore(w, store, "capitals");
+    const other = onStore(w, store, "normal");
+    // An older call (other arguments): its answer is lost, the other bridge finds it paid, and its wait (120 s) runs out.
+    expect((await call(one, { q: "older" })).isError).toBe(true);
+    expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+    vi.setSystemTime(Date.now() + 121_000);
+    // This call: its answer is lost, the other bridge finds it paid.
+    expect((await call(one)).isError).toBe(true);
+    expect(await foundByStatus(other)).toEqual(["SETTLED"]);
+    expect(store.getAll(), "records the store still holds").toHaveLength(0);
+    const answer = await call(other);
+    expect(w.signed, "signed requests were sent to").toHaveLength(2);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  // 9: the wait is for a payment that was found on chain after its answer was lost. A call that was simply paid and
+  // answered leaves no wait: the same call again is a new purchase, under the same spelling and under another.
+  it.each(PAIRS)("(paid and answered through %s) the bridge spelled %s makes the same call: no wait, signed and answered", async (first, second) => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world();
+    expect((await call(onStore(w, store, first))).isError).toBe(false);
+    expect(store.getAll().map((r) => r.state), "the record of the first call").toEqual(["SETTLED_CONFIRMED"]);
+    expect(store.listRecentReconciledSettled(120_000), "records the store lists as found paid on chain").toEqual([]);
+    const answer = await call(onStore(w, store, second));
+    expect(answer.isError).toBe(false);
+    expect(w.signed, "signed requests were sent to").toHaveLength(2);
+  });
+
+  // 6: when more than one record of the call was found paid within the wait, the answer names the newest one,
+  // whichever the store lists first. The second record is put into the store after the one the bridge found.
+  it.each([
+    ["60 s older than the first", -60_000],
+    ["1 s newer than the first", 1_000],
+  ])("two records of the call found paid within the wait, the second %s: the answer names the newest", async (_what, shiftMs) => {
+    const store = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    const one = onStore(w, store, "capitals");
+    expect((await call(one)).isError).toBe(true);
+    expect(await foundByStatus(one)).toEqual(["SETTLED"]);
+    const [found] = store.getAll();
+    store.recordSignedInFlight({ ...found!, attemptId: "the-second-record", nonce: `0x${"5e".repeat(32)}`, updatedAtUtc: new Date(Date.parse(found!.updatedAtUtc) + shiftMs).toISOString() });
+    expect(store.getAll().map((r) => r.state)).toEqual(["RECONCILED_SETTLED", "RECONCILED_SETTLED"]);
+    const answer = await call(onStore(w, store, "normal"));
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+    expect(answer.attempt.attemptId, "the record the answer names").toBe(shiftMs < 0 ? found!.attemptId : "the-second-record");
+  });
+
+  // 7: whether a payment was found within the wait is judged by when the call arrived, not by when the store was
+  // read. Here the call arrives within the wait (120 s), and the wait is over by the time the store has answered
+  // for the unresolved records. (A store of the test's own around the store in memory: the date moves on by 121 s
+  // while it answers.)
+  it("the call arrives within the wait and the store answers after the wait is over: judged by its arrival, not signed again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); // the date stands still, and moves only where the test moves it
+    const inner = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    const one = onStore(w, inner, "capitals");
+    expect((await call(one)).isError).toBe(true);
+    expect(await foundByStatus(one)).toEqual(["SETTLED"]);
+    let asked = 0;
+    const slow: PaymentAttemptStore = {
+      recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
+      updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
+      findRecentReconciledSettled: (digest, withinMs, nowMs) => inner.findRecentReconciledSettled(digest, withinMs, nowMs),
+      listUnresolved: async () => {
+        asked += 1;
+        vi.setSystemTime(Date.now() + 121_000);
+        return inner.listUnresolved();
+      },
+      listRecentReconciledSettled: (withinMs, nowMs) => inner.listRecentReconciledSettled(withinMs, nowMs),
+    };
+    const other = new FoundryLocalMcpBridge({
+      foundryOrigin: ORIGIN.normal,
+      privateKeyHex: KEY,
+      rpcUrls: [RPC],
+      rawFetch: w.rawFetch,
+      dnsLookup: async () => ["93.184.216.34"],
+      attemptStore: slow,
+      allowCustomAttemptStore: true,
+    });
+    const answer = await call(other);
+    expect(asked, "times the store was asked for the unresolved records (the date moved on each time)").toBe(1);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
   });
 });
