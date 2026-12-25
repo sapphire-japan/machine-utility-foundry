@@ -20,7 +20,7 @@
  * No network: Foundry's /mcp, the chain and its RPC are the `world` below (as in p03BridgeDigestCompat.test.ts).
  */
 import { describe, expect, it } from "vitest";
-import { FoundryLocalMcpBridge, InMemoryPaymentAttemptStore, OFFICIAL_BASE_USDC } from "../packages/x402-safe-fetch/src/index.js";
+import { FoundryLocalMcpBridge, InMemoryPaymentAttemptStore, OFFICIAL_BASE_USDC, type PaymentAttemptStore } from "../packages/x402-safe-fetch/src/index.js";
 
 const KEY = `0x${"88".repeat(32)}`; // the repo tests' never-funded key
 const HOST = "foundry.example.test";
@@ -137,6 +137,44 @@ describe("P0-3 build-33 (1.4): two bridges on one store in memory, the wait afte
     const answer = await call(other);
     expect(w.signed, "signed requests were sent to").toHaveLength(1);
     expect(answer.error).toMatch(/already settled on-chain; automatic retry paused during cooldown/);
+  });
+
+  // The store in memory has no lock, so another caller (foundry_wallet_status, or the other bridge) can find the
+  // payment while this call is between two reads of the store. The two lists this call reads are the undecided
+  // records and the records found paid. Here the record goes from the one to the other straight after the first of
+  // the two was read, whichever that is. It has to be seen in one of them: undecided in the first, or found paid in
+  // the second. (A store of the test's own around the store in memory, to place that moment.)
+  it("the record goes from undecided to found-paid between the two lists being read: it is seen in one of them, and the call is not signed again", async () => {
+    const inner = new InMemoryPaymentAttemptStore();
+    const w = world({ loseAnswerOf: 1 });
+    expect((await call(onStore(w, inner, "capitals"))).isError).toBe(true);
+    const [undecided] = inner.listUnresolved();
+    let reads = 0;
+    const thenFound = <T>(answer: T): T => {
+      reads += 1;
+      if (reads === 1) inner.updateAttemptState(undecided!.attemptId, { state: "RECONCILED_SETTLED", updatedAtUtc: new Date().toISOString() });
+      return answer;
+    };
+    const watched: PaymentAttemptStore = {
+      recordSignedInFlight: (r) => inner.recordSignedInFlight(r),
+      updateAttemptState: (id, patch) => inner.updateAttemptState(id, patch),
+      findRecentReconciledSettled: (digest, withinMs, nowMs) => inner.findRecentReconciledSettled(digest, withinMs, nowMs),
+      listUnresolved: () => thenFound(inner.listUnresolved()),
+      listRecentReconciledSettled: (withinMs, nowMs) => thenFound(inner.listRecentReconciledSettled(withinMs, nowMs)),
+    };
+    const other = new FoundryLocalMcpBridge({
+      foundryOrigin: ORIGIN.normal,
+      privateKeyHex: KEY,
+      rpcUrls: [RPC],
+      rawFetch: w.rawFetch,
+      dnsLookup: async () => ["93.184.216.34"],
+      attemptStore: watched,
+      allowCustomAttemptStore: true,
+    });
+    const answer = await call(other);
+    expect(reads, "reads of the two lists").toBeGreaterThanOrEqual(2);
+    expect(w.signed, "signed requests were sent to").toHaveLength(1);
+    expect(answer.isError).toBe(true);
   });
 
   describe("(controls: these pass before the fix and must keep passing)", () => {
