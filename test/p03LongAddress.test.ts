@@ -4,7 +4,7 @@
  * The rule that makes one address of two spellings (safeFetch.ts normalizeUrlForRequestDigest) cut the dots after the
  * host and the slashes after the path with two regular expressions, /\.+$/ and /\/+$/. On a run that does not reach
  * the end of the string they try again from every letter of the run, so the time grows with the square of its length
- * (measured on Node 26: 40,000 letters take 0.7 s, and twice the length takes four times as long). Up to 0.4.7 the
+ * (measured on Node 26: 40,000 letters took 1.9 s, and twice the length took three to four times as long). Up to 0.4.7 the
  * rule only met the address of the call itself. Since build-32 the MCP bridge applies it to the address of every
  * record in the WAL, on every paid Foundry tool call: one such record held up every later call.
  *
@@ -16,11 +16,15 @@
  *     when it pays at such an address, with the address as it is. (Passes before and after: it holds how such a
  *     record gets there. The time of the calls that meet such records is held by 3.) Its address is shorter than
  *     the others here, and no time is asked of it: the address of a call itself still meets regular expressions of
- *     the same kind, in 0.4.7 and now. With 120,000 letters they held that one call for 16 s and more before it
+ *     the same kind, in 0.4.7 and now. With 120,000 letters they held that one call for some 16 s before it
  *     signed, and the bridge gives the tool 30 s, after which it answers ABORTED_BEFORE_SIGNING and signs nothing
- *     (seen with 220,000 letters). So with 120,000 letters this test passed or failed with the speed of the machine.
- * The times asked for are far from both sides: a run of 120,000 letters took 6 s and more per address before the fix,
- * and takes well under a millisecond after it.
+ *     (seen with 220,000 letters). So with 120,000 letters this test was near that limit, and it failed once in a
+ *     run on a busy machine. With 20,000 letters it is further from the limit, not free of it: the call takes 1 to
+ *     2 s on a quiet machine, and took 15 s once on a busy one.
+ * The times asked of the rule are far from both sides: a run of 120,000 letters took 6 s and more per address before
+ * the fix, and takes a few milliseconds at most after it. 3 asks that one tool call end within 4 s: with three such
+ * records that call took 48 s before the fix; after it the whole test takes 1 to 2 s on a quiet machine, and took
+ * 5 s once on a busy one.
  * No network: Foundry's /mcp, a payee, the chain and its RPC are the `world` below.
  */
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
