@@ -342,6 +342,8 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
     ["a space before the address", `https://${HOST}`, ` https://${HOST}`],
     ["a line break after the address", `https://${HOST}`, `https://${HOST}\n`],
     ["a tab before and a Windows line break after the address, the host in capitals", `https://${HOST}`, `\thttps://${HOST.toUpperCase()}\r\n`],
+    // A % in the host is read as the letter (in the path it is not: the table of two addresses below).
+    ["a letter of the host written with %", `https://${HOST}`, `https://${HOST.replace("e", "%65")}`],
   ])("(one address: %s) the call is not paid again through the other bridge, whichever was first", async (_n, a, b) => {
     expect(await lostThenAgain(a, b)).toEqual({ signed: 1, isError: true, digests: 1 });
     expect(await lostThenAgain(b, a)).toEqual({ signed: 1, isError: true, digests: 1 });
