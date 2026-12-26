@@ -149,3 +149,24 @@ describe("P0-3 (relay 52): the commands the two READMEs give to copy name this v
     expect(unpinned.map((c) => `${c.at}: ${c.words.join(" ")}`)).toEqual([]);
   });
 });
+
+// Relay 53: the same for the MCP Registry entry (server.json). A version of an entry cannot be changed once it is
+// published, and the description of EVM_PRIVATE_KEY in it names the `new-wallet` command. Every `npx` command of this
+// package anywhere in server.json is held to the version the entry itself installs (packages[0].version), so that a
+// release that raises that version and leaves a command behind fails here. (This comment stands here, not in the
+// header, so that the lines of the tests above keep their numbers.)
+describe("P0-3 (relay 53): the commands inside the MCP Registry entry (server.json) name the version the entry installs", () => {
+  it("every `npx` command of this package in server.json is `npx -y foundry-x402@<packages[0].version>`", () => {
+    const text = readFileSync(join(HERE, "..", "server.json"), "utf8");
+    const entry = JSON.parse(text) as { packages: { identifier: string; version: string }[] };
+    expect(entry.packages[0]!.identifier).toBe(PKG.name);
+    const pinned = `npx -y foundry-x402@${entry.packages[0]!.version}`;
+    // `npx`, its flags, the package, and the version when one follows it; wherever in a line it stands.
+    const commands = text
+      .split(/\r?\n/)
+      .flatMap((line, i) => [...line.matchAll(/npx\s+(?:-\S+\s+)*foundry-x402(?![\w-])(?:@\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)?/g)].map((m) => ({ at: `server.json:${i + 1}`, command: m[0] })));
+    // An entry with no such command would make this test look at nothing.
+    expect(commands.length).toBeGreaterThan(0);
+    expect(commands.filter((c) => c.command !== pinned).map((c) => `${c.at}: ${c.command}`)).toEqual([]);
+  });
+});
