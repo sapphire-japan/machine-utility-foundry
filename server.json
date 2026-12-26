@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "foundry-x402",
-      "version": "0.4.7",
+      "version": "0.4.8",
       "runtimeHint": "npx",
       "packageArguments": [
         {

@@ -1509,7 +1509,7 @@ export class FoundryLocalMcpBridge {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "foundry-x402-local-bridge",
-            version: "0.4.7",
+            version: "0.4.8",
           },
           instructions: this.walletAddress
             ? `Local Base USDC auto-signing wallet active (${this.walletAddress}; cap $${(Number(this.maxPerCallMicro) / 1e6).toFixed(3)}/call, $${(Number(this.sessionBudgetMicro) / 1e6).toFixed(2)}/session). All Foundry tools and universal safe_x402_request settle automatically.`

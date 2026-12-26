@@ -692,7 +692,7 @@ export function buildX402Manifest(cfg: DiscoveryConfig) {
     mcp: `${cfg.origin}/mcp`,
     clientSdk: {
       npm: "foundry-x402",
-      version: "0.4.7",
+      version: "0.4.8",
       mcpStdioBridge: "npx -y foundry-x402 mcp",
       walletGenerator: "npx -y foundry-x402 new-wallet",
       description:
@@ -1167,7 +1167,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
         registryType: "npm",
         registryBaseUrl: "https://registry.npmjs.org",
         identifier: "foundry-x402",
-        version: "0.4.7",
+        version: "0.4.8",
         runtimeHint: "npx",
         packageArguments: [
           {
@@ -1251,7 +1251,7 @@ export function buildLlmsTxt(cfg: DiscoveryConfig): string {
     `- GET ${cfg.origin}/v1/verify/{receiptId} - Verify any immutable IC Mainnet attestation receipt`,
     `- POST ${cfg.origin}/v1/oracle/delivery-feedback - Free Base Mainnet tx-receipt verified post-payment delivery & 402-honeypot slashing oracle`,
     "",
-    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (`foundry-x402@0.4.7`)",
+    "## Drop-In Client Safety SDK & Claude/Cursor Auto-Pay MCP Bridge (`foundry-x402@0.4.8`)",
     "- Package: `foundry-x402` (`npm install foundry-x402` or local MCP bridge `npx -y foundry-x402 mcp`)",
     "- Wallet Generator: `npx -y foundry-x402 new-wallet` (generates an isolated Base Mainnet USDC wallet in memory and prints ready-to-paste Claude Desktop / Cursor `mcpServers` JSON with `EVM_PRIVATE_KEY`, `MAX_PAYMENT_USD`, and `SESSION_BUDGET_USD`; fund $1-$3 Base USDC with 0 ETH gas needed)",
     "- Fail-Closed Ambiguous Settlement (`OUTCOME_UNKNOWN`): `fetchWithSafeFailover` throws `X402OutcomeUnknownError` and halts before touching any fallback endpoint whenever a post-sign request drops or returns HTTP non-2xx (even if `PAYMENT-RESPONSE` is present). `createSafeX402Fetch` and `FoundryLocalMcpBridge` enable `InMemoryPaymentAttemptStore` by default to block duplicate retries.",

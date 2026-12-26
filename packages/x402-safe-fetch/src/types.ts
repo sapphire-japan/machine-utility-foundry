@@ -15,7 +15,7 @@ export const OFFICIAL_POLYGON_JPYC = "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29
  * it has cached. Kept equal to package.json's version by test/p03CliVersionPin.test.ts. Not part of the package's
  * exports.
  */
-export const NPX_PACKAGE_SPEC = "foundry-x402@0.4.7";
+export const NPX_PACKAGE_SPEC = "foundry-x402@0.4.8";
 
 export type CounterpartyVerdict = "SAFE_TO_PAY" | "CAUTION" | "DO_NOT_PAY";
 export type SafeX402Policy =
