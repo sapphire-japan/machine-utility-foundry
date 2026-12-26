@@ -2,7 +2,7 @@
 
 [![Machine Utility Foundry (x402 + ICP Trust & Safety Oracles) MCP on mcprush](https://mcprush.com/badge/machine-utility-foundry-x402-icp-trust-safety-mcp/score.svg)](https://mcprush.com/to/machine-utility-foundry-x402-icp-trust-safety-mcp?ref=badge)
 
-**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.5` / `foundry-x402@0.4.8`).**
+**Safe Auto-Paying x402 Wallet & Counterparty Trust Oracle for Claude Desktop, Cursor, and Autonomous AI Agents (`Worker v1.2.6` / `foundry-x402@0.4.8`).**
 
 Autonomous agents and desktop AI clients face three blockers when consuming **x402** paid APIs on Base Mainnet (`eip155:8453` USDC):
 1. **Desktop MCP clients cannot sign EIP-3009 payments natively.**

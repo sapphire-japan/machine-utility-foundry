@@ -1,4 +1,4 @@
-# Machine Utility Foundry (v1.2.5)
+# Machine Utility Foundry (v1.2.6)
 
 > 4 free discovery/verification/feedback endpoints + 8 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).
 

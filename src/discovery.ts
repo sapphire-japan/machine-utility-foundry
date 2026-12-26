@@ -750,8 +750,8 @@ export function buildOpenApiSpec(cfg: DiscoveryConfig) {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Machine Utility Foundry v1.2.5 (x402 + ICP Stateful & Trust Oracles)",
-      version: "1.2.5",
+      title: "Machine Utility Foundry v1.2.6 (x402 + ICP Stateful & Trust Oracles)",
+      version: "1.2.6",
       description:
         "8 hardened, pre-settled x402 services + 4 free discovery/verification/feedback endpoints built exclusively for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
       contact: {
@@ -1149,7 +1149,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
     title: "Machine Utility Foundry (Safe x402 Wallet & Trust Oracles)",
     description:
       "Auto-paying x402 MCP wallet bridge, honeypot & wash-trade oracle, route failover & ICP guardrails.",
-    version: "1.2.5",
+    version: "1.2.6",
     websiteUrl: cfg.origin,
     repository: {
       url: "https://github.com/sapphire-japan/machine-utility-foundry",
@@ -1234,7 +1234,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
 
 export function buildLlmsTxt(cfg: DiscoveryConfig): string {
   return [
-    "# Machine Utility Foundry (v1.2.5)",
+    "# Machine Utility Foundry (v1.2.6)",
     "",
     "> 4 free discovery/verification/feedback endpoints + 8 hardened, pre-settled, fail-closed x402 utilities for autonomous AI agents on Base Mainnet USDC (plus optional Polygon JPYC) and Internet Computer (ICP).",
     "",
