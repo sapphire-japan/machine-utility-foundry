@@ -405,6 +405,68 @@ describe("P0-3 C (build-32): which spellings are one address (two bridges of thi
   });
 });
 
+// Relay 51b (an outside reading of the product diff, its item 1). The order: the bridge whose answer was lost finds the
+// payment on chain ITSELF, and within the wait after that (settledRetryCooldownMs, 120 s by default) a bridge spelled
+// another way makes the same call. On a WAL file, with records this version wrote. The tests above hold the same wait
+// for a record 0.4.7 wrote (the fixture), and test/p03CooldownSpelling.test.ts holds this order on a store in memory;
+// this is the order itself on a file.
+// What refuses the second bridge is the copy of the WAL it took when its call arrived (paidSection.ts, ranTogether: a
+// record of this call that was found paid, within the wait). That copy is read by the wider rule. The store's own
+// findRecentReconciledSettled is asked under the call's own digest alone, and the bridge's memory of the wait is not
+// asked on a WAL file: neither would refuse it.
+describe("P0-3 C (relay 51b): on a WAL file, the bridge that lost the answer finds the payment itself; within the wait a bridge spelled another way is not signed", { timeout: 30_000 }, () => {
+  const byStatus = (b: FoundryLocalMcpBridge) => call(b, { reconcile: true }, "foundry_wallet_status");
+  const byItsNextCall = (b: FoundryLocalMcpBridge) => call(b);
+  /** The answer of the call through `first` is lost; that bridge finds the payment; then the same call through `second`. */
+  const lostFoundThenOther = async (first: string, second: string, find: (a: FoundryLocalMcpBridge) => Promise<unknown>, otherMadeFirst: boolean) => {
+    const wal = newWal();
+    const w = world({ loseAnswerOf: 1 });
+    const a = bridge(w, wal, first);
+    // A process that was already running when the first call was made, or one started after the payment was found.
+    const early = otherMadeFirst ? bridge(w, wal, second) : null;
+    expect((await call(a)).isError).toBe(true);
+    expect((await states(wal)).map(([, state]) => state), "after the answer was lost").toEqual(["OUTCOME_UNKNOWN"]);
+    await find(a);
+    expect((await states(wal)).map(([, state]) => state), "after the first bridge found the payment").toEqual(["RECONCILED_SETTLED"]);
+    const answer = await call(early ?? bridge(w, wal, second));
+    return { signed: w.signed.length, isError: answer.isError, error: String(answer.error), attempt: answer.attempt?.state, states: (await states(wal)).map(([, state]) => state) };
+  };
+  const notSignedAgain = { signed: 1, isError: true, attempt: "RECONCILED_SETTLED", states: ["RECONCILED_SETTLED"] };
+
+  it.each(OTHER_SPELLING)("(lost through %s) that bridge finds the payment by foundry_wallet_status, then the bridge spelled %s makes the same call: not signed again", async (first, second) => {
+    for (const otherMadeFirst of [false, true]) {
+      const r = await lostFoundThenOther(ORIGIN[first], ORIGIN[second], byStatus, otherMadeFirst);
+      expect(r, `the other bridge was made ${otherMadeFirst ? "before the first call" : "after the payment was found"}`).toMatchObject(notSignedAgain);
+      expect(r.error).toContain("cooldown");
+    }
+  });
+
+  it.each(OTHER_SPELLING)("(lost through %s) that bridge finds the payment by its own next call, then the bridge spelled %s makes the same call: not signed again", async (first, second) => {
+    for (const otherMadeFirst of [false, true]) {
+      const r = await lostFoundThenOther(ORIGIN[first], ORIGIN[second], byItsNextCall, otherMadeFirst);
+      expect(r, `the other bridge was made ${otherMadeFirst ? "before the first call" : "after the payment was found"}`).toMatchObject(notSignedAgain);
+      expect(r.error).toContain("cooldown");
+    }
+  });
+
+  it.each(SAME_SPELLING)("(control, lost through %s) one spelling: the same order is not signed again, as in 0.4.7", async (first, second) => {
+    for (const find of [byStatus, byItsNextCall]) {
+      const r = await lostFoundThenOther(ORIGIN[first], ORIGIN[second], find, false);
+      expect(r).toMatchObject(notSignedAgain);
+      expect(r.error).toContain("cooldown");
+    }
+  });
+
+  // By the rule this is another address (the table of two addresses above), so the call through it is another call:
+  // the wait does not hold it. This also shows that this world lets a second signed request through.
+  it("(control) the other bridge at another address (http for https): its call is its own, signed and answered", async () => {
+    for (const find of [byStatus, byItsNextCall]) {
+      const r = await lostFoundThenOther(`https://${HOST}`, `http://${HOST}`, find, false);
+      expect(r).toMatchObject({ signed: 2, isError: false, states: ["RECONCILED_SETTLED", "SETTLED_CONFIRMED"] });
+    }
+  });
+});
+
 describe("P0-3 C (build-32): what this version writes is what 0.4.7 wrote", { timeout: 30_000 }, () => {
   // So a 0.4.7 client on the same WAL, with the address spelled the same way, still finds this version's record
   // (0.4.7 looks under its own digest only). A version that wrote one digest for every spelling would hide its
