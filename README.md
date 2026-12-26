@@ -20,7 +20,7 @@ Autonomous agents and desktop AI clients face three blockers when consuming **x4
 Generate an isolated Base Mainnet USDC micro-wallet in memory (never written to disk), fund it with `$1–$3` Base USDC (0 ETH gas required — EIP-3009 settlement is gas-sponsored), and paste the printed `mcpServers` JSON into your client config:
 
 ```bash
-npx -y foundry-x402 new-wallet
+npx -y foundry-x402@0.4.8 new-wallet
 ```
 
 Gives your AI assistant:
@@ -88,7 +88,7 @@ Give Claude/Cursor users and autonomous TypeScript agents a spend-capped, honeyp
 
 **Claude Desktop / Cursor Wallet Setup (fund `$1–$3` Base USDC & paste printed JSON into MCP config):**
 ```bash
-npx -y foundry-x402 new-wallet
+npx -y foundry-x402@0.4.8 new-wallet
 ```
 
 **TypeScript / Node Safe Client:**

@@ -11,7 +11,7 @@ Pre-settlement **x402** safety gate, parallel failover client, write-ahead payme
 Desktop AI apps do not natively sign Base Mainnet USDC (EIP-3009) payments. Generate an isolated micro-wallet in memory (not written to disk), fund it with `$1–$3` Base Mainnet USDC (**0 ETH gas needed**), and paste the printed JSON into `claude_desktop_config.json` or `.cursor/mcp.json`:
 
 ```bash
-npx -y foundry-x402 new-wallet
+npx -y foundry-x402@0.4.8 new-wallet
 ```
 
 ```json
@@ -330,7 +330,7 @@ Drop these into your API documentation so AI assistants (Claude Desktop, Cursor,
 
 **Call with Claude Desktop / Cursor (fund `$1–$3` Base USDC & paste printed JSON into MCP config):**
 ```bash
-npx -y foundry-x402 new-wallet
+npx -y foundry-x402@0.4.8 new-wallet
 ```
 > Then ask your AI assistant to call your endpoint via `safe_x402_request` (adjust `MAX_PAYMENT_USD` if your endpoint costs above `$0.05`).
 
