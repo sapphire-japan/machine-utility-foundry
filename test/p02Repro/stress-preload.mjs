@@ -69,11 +69,22 @@ if (LOCAL) {
   };
   syncBuiltinESMExports();
 }
+// (relay 51; build-33) This preload stands in for DNS: the payee's name is served by the test's own 127.0.0.1 server.
+// An answer that came through DNS names the address that was called (Response.url). The routed answer named
+// 127.0.0.1 instead, and from build-33 the package takes an answer that names another address for one that came
+// back through a redirect and does not pay it (PAYMENT_REQUIRED_AFTER_REDIRECT): the safe and oracle paths paid
+// nothing. So the routed answer is given the address it was called by, without the fragment, as the runtime writes
+// it. Nothing else of the answer changes, and no other answer is touched.
+const asCalled = (res, calledAs) => (calledAs === null ? res : Object.defineProperty(res, "url", { value: calledAs, configurable: true }));
 globalThis.fetch = async (input, init) => {
   let href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  let calledAs = null;
   if (LOCAL && !(input instanceof Request)) {
     const u = new URL(href);
     if (u.hostname === PAYEE_HOST) {
+      const called = new URL(u.href);
+      called.hash = "";
+      calledAs = called.href;
       href = `${LOCAL}/payee${u.pathname}${u.search}`;
       input = href;
     } else if (u.origin === new URL(LOCAL).origin && u.pathname === "/v1/oracle/x402-counterparty" && !new Headers(init?.headers).has("payment-signature")) {
@@ -87,7 +98,7 @@ globalThis.fetch = async (input, init) => {
     const headers = new Headers(init?.headers);
     headers.set("x-p02-proc", LABEL);
     if (DELAYS && headers.has("payment-signature") && Math.random() < 1 / 3) await sleep(400);
-    return inner(input, { ...init, headers });
+    return asCalled(await inner(input, { ...init, headers }), calledAs);
   }
   return inner(input, init);
 };
