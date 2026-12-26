@@ -14,6 +14,11 @@
  * build-33 (relay 49, section 2, B4 and B5): `--new-wallet` is the same command, and the config carries the key of
  * the wallet it names.
  *
+ * Relay 52: the same for the commands the two READMEs give to copy (the lines inside their fenced blocks that run
+ * this package with `npx`). The READMEs tell the reader to name the version, and the package's own commands do;
+ * the README's `new-wallet` line did not. Held to package.json, so that a release that raises the version and leaves
+ * a README command behind fails here. Text outside the fenced blocks is not looked at.
+ *
  * The CLI is run in this process (its command is read from process.argv when the module is loaded), with stdout
  * caught: what it prints holds a key made for that one run. That key is never shown: where a test looks at it, it
  * says yes or no, so that a failure prints no key either. One test derives its address from it, in this process;
@@ -119,5 +124,28 @@ describe("P0-3 build-33 (1.6): every command the package tells a user to run nam
     const refused = await tool(bridgeWithoutKey(), "safe_x402_request", { url: "https://payee.example.test/paid" });
     expect(refused.isError).toBe(true);
     expect(refused.howToFix[0]).toContain(`\`${NEW_WALLET}\``);
+  });
+});
+
+/** The lines inside a README's fenced blocks that run this package with `npx` (`npx`, its flags, then the package). */
+function npxCommandsIn(readme: string): { at: string; words: string[] }[] {
+  const found: { at: string; words: string[] }[] = [];
+  let fenced = false;
+  readFileSync(join(HERE, "..", readme), "utf8")
+    .split(/\r?\n/)
+    .forEach((line, i) => {
+      if (line.trimStart().startsWith("```")) fenced = !fenced;
+      else if (fenced && /^\s*npx\s+(?:-\S+\s+)*foundry-x402(?![\w-])/.test(line)) found.push({ at: `${readme}:${i + 1}`, words: line.trim().split(/\s+/) });
+    });
+  return found;
+}
+
+describe("P0-3 (relay 52): the commands the two READMEs give to copy name this very version", () => {
+  it.each(["README.md", "packages/x402-safe-fetch/README.md"])("%s: every `npx` command of this package inside a fenced block starts `npx -y foundry-x402@<version>`", (readme) => {
+    const commands = npxCommandsIn(readme);
+    // A README with no such line would make this test look at nothing.
+    expect(commands.length).toBeGreaterThan(0);
+    const unpinned = commands.filter((c) => c.words.slice(0, 3).join(" ") !== `npx -y foundry-x402@${PKG.version}`);
+    expect(unpinned.map((c) => `${c.at}: ${c.words.join(" ")}`)).toEqual([]);
   });
 });
