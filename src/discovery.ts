@@ -1179,7 +1179,7 @@ export function buildMcpServerCard(cfg: DiscoveryConfig) {
           {
             name: "EVM_PRIVATE_KEY",
             description:
-              "Optional isolated Base Mainnet USDC micro-wallet private key (0x...) from `npx -y foundry-x402 new-wallet` for automatic EIP-3009 payment.",
+              "Optional isolated Base Mainnet USDC micro-wallet private key (0x...) from `npx -y foundry-x402@0.4.8 new-wallet` for automatic EIP-3009 payment.",
             isRequired: false,
             isSecret: true,
           },
